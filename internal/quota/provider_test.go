@@ -1,0 +1,758 @@
+package quota
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+
+	"github.com/raven-van/cpamp-workbuddy/internal/authstore"
+	"github.com/raven-van/cpamp-workbuddy/internal/config"
+	"github.com/raven-van/cpamp-workbuddy/internal/hostclient"
+	"github.com/raven-van/cpamp-workbuddy/internal/region"
+)
+
+// recordingCall captures one outgoing host HTTP request.
+type recordingCall struct {
+	Method  string
+	URL     string
+	Headers http.Header
+	Body    []byte
+}
+
+// fakeHTTPClient is a deterministic in-memory hostclient.HTTPClient.
+type fakeHTTPClient struct {
+	mu       sync.Mutex
+	calls    []recordingCall
+	handlers []func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error)
+}
+
+func (f *fakeHTTPClient) HTTPDo(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, recordingCall{
+		Method:  req.Method,
+		URL:     req.URL,
+		Headers: req.Headers.Clone(),
+		Body:    append([]byte(nil), req.Body...),
+	})
+	f.mu.Unlock()
+	var last pluginapi.HTTPResponse
+	for _, h := range f.handlers {
+		resp, err := h(req)
+		if err != nil {
+			return pluginapi.HTTPResponse{}, err
+		}
+		if resp.StatusCode != 0 {
+			return resp, nil
+		}
+		last = resp
+	}
+	if last.StatusCode == 0 {
+		last.StatusCode = http.StatusNotFound
+	}
+	return last, nil
+}
+
+func (f *fakeHTTPClient) HTTPDoStream(context.Context, pluginapi.HTTPRequest) (*hostclient.HTTPStream, error) {
+	return nil, errors.New("streaming not used by quota provider")
+}
+
+func (f *fakeHTTPClient) snapshot() []recordingCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]recordingCall, len(f.calls))
+	copy(out, f.calls)
+	return out
+}
+
+func okJSON(body string) func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	return func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		return pluginapi.HTTPResponse{
+			StatusCode: http.StatusOK,
+			Headers:    http.Header{"Content-Type": []string{"application/json"}},
+			Body:       []byte(body),
+		}, nil
+	}
+}
+
+func fixedClock(t time.Time) func() time.Time {
+	return func() time.Time { return t }
+}
+
+func newTestProvider(client *fakeHTTPClient, now time.Time) *Provider {
+	p := New(client, nil, func() config.Config { return config.Default() })
+	p.SetClock(fixedClock(now))
+	return p
+}
+
+func cnCredential() authstore.Credential {
+	return authstore.Credential{
+		Type:        region.ProviderCN,
+		Realm:       "cn",
+		Region:      "cn",
+		AccessToken: "cn-token",
+		UID:         "uid-cn-1",
+	}
+}
+
+func globalCredential() authstore.Credential {
+	return authstore.Credential{
+		Type:        region.ProviderGlobal,
+		Realm:       "global",
+		Region:      "global",
+		AccessToken: "global-token",
+		UID:         "uid-global-1",
+	}
+}
+
+func TestIdentifierDescribeReset(t *testing.T) {
+	p := newTestProvider(&fakeHTTPClient{}, time.Now())
+	if got := p.Identifier(); got != "workbuddy" {
+		t.Fatalf("Identifier() = %q, want %q", got, "workbuddy")
+	}
+
+	desc, err := p.DescribeQuota(context.Background(), pluginapi.QuotaDescribeRequest{})
+	if err != nil {
+		t.Fatalf("DescribeQuota: %v", err)
+	}
+	if desc.DisplayName != "WorkBuddy Credits" {
+		t.Errorf("DisplayName = %q", desc.DisplayName)
+	}
+	if desc.SupportsReset {
+		t.Errorf("SupportsReset = true, want false")
+	}
+	if len(desc.SupportedProviders) != 2 ||
+		desc.SupportedProviders[0] != region.ProviderCN ||
+		desc.SupportedProviders[1] != region.ProviderGlobal {
+		t.Errorf("SupportedProviders = %v", desc.SupportedProviders)
+	}
+
+	reset, err := p.ResetQuota(context.Background(), pluginapi.QuotaResetRequest{})
+	if err != nil {
+		t.Fatalf("ResetQuota: %v", err)
+	}
+	if reset.Success {
+		t.Errorf("ResetQuota Success = true")
+	}
+	if reset.Message != "WorkBuddy credit quota cannot be reset manually" {
+		t.Errorf("ResetQuota Message = %q", reset.Message)
+	}
+}
+
+func TestCNPersonalCreditPackages(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	// Packages:
+	// - "Base": credits, CycleCapacitySize=1000/Remain=1200 (clamped to 1000), CycleUsed=0
+	// - "Points": non-credit unit, must be filtered out
+	// - "Bonus": credits, CapacitySize=300/Remain=100/Used=200 (fallback fields, CycleSize=0)
+	// - "Soon": credits, CycleCapacitySize=50/Remain=50, expires in 2 days (UTC+8 wall clock)
+	// - "Far": credits, CycleCapacitySize=200/Remain=150, expires in 30 days
+	body := `{
+		"code": 0,
+		"msg": "ok",
+		"data": {
+			"Response": {
+				"Data": {
+					"TotalDosage": 1600,
+					"Accounts": [
+						{
+							"PackageName": "Base",
+							"CapacityUnit": "credits",
+							"OriginUnit": "credits",
+							"CycleEndTime": "2026-12-20 00:00:00",
+							"CapacitySize": 500,
+							"CapacityRemain": 500,
+							"CapacityUsed": 0,
+							"CycleCapacitySize": 1000,
+							"CycleCapacityRemain": 1200,
+							"CycleCapacityUsed": 0
+						},
+						{
+							"PackageName": "Points",
+							"CapacityUnit": "points",
+							"OriginUnit": "points",
+							"CycleCapacitySize": 99999,
+							"CycleCapacityRemain": 99999
+						},
+						{
+							"PackageName": "Bonus",
+							"CapacitySize": 300,
+							"CapacityRemain": 100,
+							"CapacityUsed": 200,
+							"CycleEndTime": "2027-06-01 00:00:00"
+						},
+						{
+							"PackageName": "Soon",
+							"CapacityUnit": "CREDITS",
+							"CycleCapacitySize": 50,
+							"CycleCapacityRemain": 50,
+							"CycleEndTime": "2026-12-18 20:00:00"
+						},
+						{
+							"PackageName": "Far",
+							"CapacityUnit": "credits",
+							"CycleCapacitySize": 200,
+							"CycleCapacityRemain": 150,
+							"CycleEndTime": "2027-01-15 20:00:00"
+						}
+					]
+				}
+			}
+		}
+	}`
+
+	client := &fakeHTTPClient{handlers: []func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error){okJSON(body)}}
+	p := newTestProvider(client, now)
+
+	summary, err := p.FetchBalance(context.Background(), cnCredential())
+	if err != nil {
+		t.Fatalf("FetchBalance: %v", err)
+	}
+
+	calls := client.snapshot()
+	if len(calls) != 1 {
+		t.Fatalf("calls = %d, want 1", len(calls))
+	}
+	call := calls[0]
+	if call.Method != http.MethodPost {
+		t.Errorf("method = %s, want POST", call.Method)
+	}
+	if !strings.HasSuffix(call.URL, "/v2/billing/meter/get-user-resource") {
+		t.Errorf("url = %s, want CN /v2 path", call.URL)
+	}
+	if !strings.HasPrefix(call.URL, region.DefaultBillingBaseCN) {
+		t.Errorf("url = %s, want CN billing base", call.URL)
+	}
+	if got := call.Headers.Get("Authorization"); got != "Bearer cn-token" {
+		t.Errorf("Authorization = %q", got)
+	}
+	if got := call.Headers.Get("X-User-Id"); got != "uid-cn-1" {
+		t.Errorf("X-User-Id = %q", got)
+	}
+
+	var reqBody map[string]any
+	if err := json.Unmarshal(call.Body, &reqBody); err != nil {
+		t.Fatalf("unmarshal request body: %v", err)
+	}
+	if reqBody["PageNumber"] != float64(1) || reqBody["PageSize"] != float64(100) {
+		t.Errorf("paging = %v / %v", reqBody["PageNumber"], reqBody["PageSize"])
+	}
+	if reqBody["ProductCode"] != "p_tcaca" {
+		t.Errorf("ProductCode = %v", reqBody["ProductCode"])
+	}
+	status, ok := reqBody["Status"].([]any)
+	if !ok || len(status) != 2 || status[0] != float64(0) || status[1] != float64(3) {
+		t.Errorf("Status = %v", reqBody["Status"])
+	}
+	if got, want := reqBody["PackageEndTimeRangeBegin"], "2026-12-16 20:00:00"; got != want {
+		t.Errorf("RangeBegin = %v, want %v (UTC+8 wall clock)", got, want)
+	}
+	endStr, _ := reqBody["PackageEndTimeRangeEnd"].(string)
+	if !strings.HasPrefix(endStr, "2127-") {
+		t.Errorf("RangeEnd = %q, want +101y horizon", endStr)
+	}
+
+	// Points package excluded => 4 active packages.
+	if summary.ActivePackages != 4 {
+		t.Errorf("ActivePackages = %d, want 4", summary.ActivePackages)
+	}
+	if len(summary.Packages) != 4 {
+		t.Fatalf("Packages = %d, want 4", len(summary.Packages))
+	}
+	if summary.Region != region.RegionCN {
+		t.Errorf("Region = %q", summary.Region)
+	}
+	if summary.FetchedAt != now {
+		t.Errorf("FetchedAt = %v, want %v", summary.FetchedAt, now)
+	}
+
+	// Remaining: 1000 + 100 + 50 + 150 = 1300.
+	if summary.Remaining != 1300 {
+		t.Errorf("Remaining = %v, want 1300", summary.Remaining)
+	}
+	// Used: sum = 0 + 200 + 0 + 50 = 250, then TotalDosage floor makes
+	// derived = 1600 - 1300 = 300 > 250 => 300.
+	if summary.Used != 300 {
+		t.Errorf("Used = %v, want 300", summary.Used)
+	}
+	// Total: sum sizes = 1000 + 300 + 50 + 200 = 1550; TotalDosage=1600 > 1550 => 1600.
+	if summary.Total != 1600 {
+		t.Errorf("Total = %v, want 1600 (TotalDosage floor)", summary.Total)
+	}
+	// ExpiringSoon: "Soon" expires within 7 days => 50. "Base" ends 2026-12-20 00:00 UTC+8 = 2026-12-19 16:00Z, 3d16h => 1000.
+	// "Base" also expires within 7 days of now (2026-12-16 12:00Z + 7d = 2026-12-23 12:00Z).
+	if summary.ExpiringSoon != 1050 {
+		t.Errorf("ExpiringSoon = %v, want 1050", summary.ExpiringSoon)
+	}
+
+	// Base: clamp remain 1200 -> 1000, fraction 1.0.
+	var base PackageInfo
+	for _, pkg := range summary.Packages {
+		if pkg.Name == "Base" {
+			base = pkg
+		}
+	}
+	if base.Remaining != 1000 || base.Total != 1000 || base.RemainingFraction != 1 {
+		t.Errorf("Base package = %+v", base)
+	}
+	// Base CycleEndTime "2026-12-20 00:00:00" UTC+8 => 2026-12-19T16:00:00Z.
+	wantBaseEnd := time.Date(2026, 12, 19, 16, 0, 0, 0, time.UTC)
+	if !base.CycleEndTime.Equal(wantBaseEnd) {
+		t.Errorf("Base CycleEndTime = %v, want %v", base.CycleEndTime, wantBaseEnd)
+	}
+
+	// CPAMP mapping checks.
+	resp, err := p.FetchQuota(context.Background(), pluginapi.QuotaFetchRequest{
+		Provider:    region.ProviderCN,
+		StorageJSON: []byte(`{"type":"workbuddy-cn","realm":"cn","access_token":"cn-token","uid":"uid-cn-1"}`),
+	})
+	if err != nil {
+		t.Fatalf("FetchQuota: %v", err)
+	}
+	if resp.Subscription == nil {
+		t.Fatalf("Subscription is nil")
+	}
+	if resp.Subscription.Plan != "WorkBuddy CN" || resp.Subscription.TierID != "cn" {
+		t.Errorf("Subscription = %+v", resp.Subscription)
+	}
+	if len(resp.Summary) != 4 {
+		t.Fatalf("Summary len = %d, want 4", len(resp.Summary))
+	}
+	if resp.Summary[0].Key != "credits_remaining" || resp.Summary[0].Value != 1300 {
+		t.Errorf("credits_remaining = %+v", resp.Summary[0])
+	}
+	if resp.Summary[1].Key != "credits_used" || resp.Summary[1].Value != 300 {
+		t.Errorf("credits_used = %+v", resp.Summary[1])
+	}
+	if resp.Summary[2].Key != "credits_total" || resp.Summary[2].Value != 1600 {
+		t.Errorf("credits_total = %+v", resp.Summary[2])
+	}
+	if resp.Summary[3].Key != "active_packages" || resp.Summary[3].Value != 4 {
+		t.Errorf("active_packages = %+v", resp.Summary[3])
+	}
+	if len(resp.Groups) != 2 {
+		t.Fatalf("Groups len = %d, want 2", len(resp.Groups))
+	}
+	if resp.Groups[0].DisplayName != "Credits Overview" {
+		t.Errorf("Group 0 DisplayName = %q", resp.Groups[0].DisplayName)
+	}
+	if len(resp.Groups[0].Buckets) != 1 {
+		t.Fatalf("Group 0 buckets = %d", len(resp.Groups[0].Buckets))
+	}
+	overview := resp.Groups[0].Buckets[0]
+	if overview.Window != "Total Credits" {
+		t.Errorf("overview window = %q", overview.Window)
+	}
+	if overview.RemainingFraction != 1300.0/1600.0 {
+		t.Errorf("overview fraction = %v, want %v", overview.RemainingFraction, 1300.0/1600.0)
+	}
+	// Earliest non-zero reset: Base 2026-12-19T16:00:00Z (Soon is 2026-12-18 20:00 UTC+8 => 2026-12-18T12:00:00Z, which is earlier).
+	wantEarliest := "2026-12-18T12:00:00Z"
+	if overview.ResetTime != wantEarliest {
+		t.Errorf("overview ResetTime = %q, want %q", overview.ResetTime, wantEarliest)
+	}
+	if overview.Description != "1300.00 / 1600.00 credits remaining" {
+		t.Errorf("overview Description = %q", overview.Description)
+	}
+	if _, err := time.Parse(time.RFC3339, overview.ResetTime); err != nil {
+		t.Errorf("overview ResetTime not RFC3339: %v", err)
+	}
+
+	if resp.Groups[1].DisplayName != "Active Packages" {
+		t.Errorf("Group 1 DisplayName = %q", resp.Groups[1].DisplayName)
+	}
+	if len(resp.Groups[1].Buckets) != 4 {
+		t.Fatalf("Group 1 buckets = %d, want 4", len(resp.Groups[1].Buckets))
+	}
+	for _, b := range resp.Groups[1].Buckets {
+		if b.RemainingFraction < 0 || b.RemainingFraction > 1 {
+			t.Errorf("bucket %q fraction %v out of [0,1]", b.Window, b.RemainingFraction)
+		}
+		if b.ResetTime != "" {
+			if _, err := time.Parse(time.RFC3339, b.ResetTime); err != nil {
+				t.Errorf("bucket %q ResetTime %q not RFC3339: %v", b.Window, b.ResetTime, err)
+			}
+		}
+	}
+}
+
+func TestGlobalPrimaryAnd404Fallback(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	body := `{"code":0,"data":{"Response":{"Data":{"TotalDosage":0,"Accounts":[
+		{"PackageName":"Global Pack","CapacityUnit":"credits","CycleCapacitySize":400,"CycleCapacityRemain":100,"CycleEndTime":"2027-01-01 08:00:00"}
+	]}}}}`
+
+	t.Run("primary path succeeds", func(t *testing.T) {
+		client := &fakeHTTPClient{handlers: []func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error){okJSON(body)}}
+		p := newTestProvider(client, now)
+		summary, err := p.FetchBalance(context.Background(), globalCredential())
+		if err != nil {
+			t.Fatalf("FetchBalance: %v", err)
+		}
+		calls := client.snapshot()
+		if len(calls) != 1 {
+			t.Fatalf("calls = %d, want 1", len(calls))
+		}
+		if !strings.HasPrefix(calls[0].URL, region.DefaultBillingBaseGlobal) {
+			t.Errorf("url = %s, want global billing base", calls[0].URL)
+		}
+		if !strings.HasSuffix(calls[0].URL, "/billing/meter/get-user-resource") || strings.Contains(calls[0].URL, "/v2/billing") {
+			t.Errorf("url = %s, want /billing/meter/get-user-resource", calls[0].URL)
+		}
+		if summary.Remaining != 100 || summary.Total != 400 || summary.ActivePackages != 1 {
+			t.Errorf("summary = %+v", summary)
+		}
+	})
+
+	t.Run("404 falls back to v2 path", func(t *testing.T) {
+		notFound := func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.HasSuffix(req.URL, "/v2/billing/meter/get-user-resource") {
+				return okJSON(body)(req)
+			}
+			return pluginapi.HTTPResponse{StatusCode: http.StatusNotFound, Body: []byte(`{"code":404,"msg":"not found"}`)}, nil
+		}
+		client := &fakeHTTPClient{handlers: []func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error){notFound}}
+		p := newTestProvider(client, now)
+		summary, err := p.FetchBalance(context.Background(), globalCredential())
+		if err != nil {
+			t.Fatalf("FetchBalance: %v", err)
+		}
+		calls := client.snapshot()
+		if len(calls) != 2 {
+			t.Fatalf("calls = %d, want 2 (primary + fallback)", len(calls))
+		}
+		if !strings.HasSuffix(calls[0].URL, "/billing/meter/get-user-resource") {
+			t.Errorf("first url = %s", calls[0].URL)
+		}
+		if !strings.HasSuffix(calls[1].URL, "/v2/billing/meter/get-user-resource") {
+			t.Errorf("second url = %s", calls[1].URL)
+		}
+		if summary.Remaining != 100 || summary.ActivePackages != 1 {
+			t.Errorf("summary = %+v", summary)
+		}
+	})
+}
+
+func TestEnterpriseFallbackFinite(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	emptyPersonal := `{"code":0,"data":{"Response":{"Data":{"TotalDosage":0,"Accounts":[]}}}}`
+	enterprise := `{"code":0,"data":{"limitNum":1000,"credit":325.35,"cycleEndTime":"2027-01-10 00:00:00"}}`
+
+	handler := func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		if strings.HasSuffix(req.URL, region.EnterpriseUsagePath) {
+			if strings.TrimSpace(string(req.Body)) != "{}" {
+				t.Errorf("enterprise request body = %q, want {}", string(req.Body))
+			}
+			return okJSON(enterprise)(req)
+		}
+		return okJSON(emptyPersonal)(req)
+	}
+	client := &fakeHTTPClient{handlers: []func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error){handler}}
+	p := newTestProvider(client, now)
+
+	cred := cnCredential()
+	cred.EnterpriseID = "ent-123"
+	summary, err := p.FetchBalance(context.Background(), cred)
+	if err != nil {
+		t.Fatalf("FetchBalance: %v", err)
+	}
+	calls := client.snapshot()
+	if len(calls) != 2 {
+		t.Fatalf("calls = %d, want 2 (personal + enterprise)", len(calls))
+	}
+	if !strings.HasSuffix(calls[1].URL, "/v2/billing/meter/get-enterprise-user-usage") {
+		t.Errorf("enterprise url = %s", calls[1].URL)
+	}
+	if got := calls[1].Headers.Get("X-Enterprise-Id"); got != "ent-123" {
+		t.Errorf("X-Enterprise-Id = %q", got)
+	}
+	if summary.Remaining != 674.65 {
+		t.Errorf("Remaining = %v, want 674.65", summary.Remaining)
+	}
+	if summary.Total != 1000 {
+		t.Errorf("Total = %v, want 1000", summary.Total)
+	}
+	if summary.Used != 325.35 {
+		t.Errorf("Used = %v, want 325.35", summary.Used)
+	}
+	if summary.ActivePackages != 1 {
+		t.Errorf("ActivePackages = %d, want 1", summary.ActivePackages)
+	}
+	if len(summary.Packages) != 1 {
+		t.Fatalf("Packages = %d, want 1", len(summary.Packages))
+	}
+	wantEnd := time.Date(2027, 1, 9, 16, 0, 0, 0, time.UTC)
+	if !summary.Packages[0].CycleEndTime.Equal(wantEnd) {
+		t.Errorf("CycleEndTime = %v, want %v", summary.Packages[0].CycleEndTime, wantEnd)
+	}
+}
+
+func TestEnterpriseFallbackUnlimited(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	emptyPersonal := `{"code":0,"data":{"Response":{"Data":{"TotalDosage":0,"Accounts":[]}}}}`
+	enterprise := `{"code":0,"data":{"limitNum":-1,"credit":42.5,"cycleEndTime":"2027-01-10 00:00:00"}}`
+
+	handler := func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		if strings.HasSuffix(req.URL, region.EnterpriseUsagePath) {
+			return okJSON(enterprise)(req)
+		}
+		return okJSON(emptyPersonal)(req)
+	}
+	client := &fakeHTTPClient{handlers: []func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error){handler}}
+	p := newTestProvider(client, now)
+
+	cred := cnCredential()
+	cred.EnterpriseID = "ent-unlimited"
+	summary, err := p.FetchBalance(context.Background(), cred)
+	if err != nil {
+		t.Fatalf("FetchBalance: %v", err)
+	}
+	if summary.Plan != "Enterprise Unlimited" {
+		t.Errorf("Plan = %q, want Enterprise Unlimited", summary.Plan)
+	}
+	if summary.ActivePackages != 1 {
+		t.Errorf("ActivePackages = %d, want 1", summary.ActivePackages)
+	}
+	if !summary.Unlimited {
+		t.Errorf("summary.Unlimited = false, want true")
+	}
+	if summary.Used != 42.5 {
+		t.Errorf("summary.Used = %v, want 42.5", summary.Used)
+	}
+	if len(summary.Packages) != 1 || summary.Packages[0].RemainingFraction != 1 || !summary.Packages[0].Unlimited || summary.Packages[0].Used != 42.5 {
+		t.Errorf("Packages = %+v", summary.Packages)
+	}
+	resp := buildFetchResponse(summary)
+	if resp.Subscription == nil || resp.Subscription.TierName != "Enterprise Unlimited" {
+		t.Errorf("Subscription = %+v", resp.Subscription)
+	}
+	if got := resp.Summary[1]; got.Key != "credits_used" || got.Value != 42.5 {
+		t.Errorf("credits_used = %+v", got)
+	}
+	if len(resp.Groups) < 2 || len(resp.Groups[0].Buckets) != 1 || len(resp.Groups[1].Buckets) != 1 {
+		t.Fatalf("Groups = %+v", resp.Groups)
+	}
+	overview := resp.Groups[0].Buckets[0]
+	if overview.RemainingFraction != 1 {
+		t.Errorf("overview RemainingFraction = %v, want 1", overview.RemainingFraction)
+	}
+	if overview.Description != "Unlimited (42.50 credits used)" {
+		t.Errorf("overview Description = %q", overview.Description)
+	}
+	pkgBucket := resp.Groups[1].Buckets[0]
+	if pkgBucket.RemainingFraction != 1 {
+		t.Errorf("package RemainingFraction = %v, want 1", pkgBucket.RemainingFraction)
+	}
+	if pkgBucket.Description != "Unlimited (42.50 credits used)" {
+		t.Errorf("package Description = %q", pkgBucket.Description)
+	}
+}
+
+func TestFinalPath404ReturnsStructuredError(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name string
+		cred authstore.Credential
+	}{
+		{"cn single path", cnCredential()},
+		{"global both paths", globalCredential()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &fakeHTTPClient{handlers: []func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error){
+				func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+					return pluginapi.HTTPResponse{StatusCode: http.StatusNotFound, Body: []byte(`{"msg":"missing"}`)}, nil
+				},
+			}}
+			p := newTestProvider(client, now)
+			_, err := p.FetchBalance(context.Background(), tc.cred)
+			var abiErr *pluginabi.Error
+			if !errors.As(err, &abiErr) {
+				t.Fatalf("err = %T %v, want *pluginabi.Error", err, err)
+			}
+			if abiErr.HTTPStatus != http.StatusNotFound {
+				t.Errorf("HTTPStatus = %d, want 404", abiErr.HTTPStatus)
+			}
+			if abiErr.Code != "upstream_http_404" {
+				t.Errorf("Code = %q, want upstream_http_404", abiErr.Code)
+			}
+			if abiErr.Message != `{"msg":"missing"}` {
+				t.Errorf("Message = %q", abiErr.Message)
+			}
+		})
+	}
+}
+
+func TestMissingStorageJSONReturns400(t *testing.T) {
+	p := newTestProvider(&fakeHTTPClient{}, time.Now())
+	for _, req := range []pluginapi.QuotaFetchRequest{
+		{},
+		{Provider: region.ProviderCN},
+		{Provider: region.ProviderGlobal, StorageJSON: []byte("   ")},
+	} {
+		_, err := p.FetchQuota(context.Background(), req)
+		var abiErr *pluginabi.Error
+		if !errors.As(err, &abiErr) {
+			t.Fatalf("req %+v: err = %T %v, want *pluginabi.Error", req, err, err)
+		}
+		if abiErr.HTTPStatus != http.StatusBadRequest {
+			t.Errorf("req %+v: HTTPStatus = %d, want 400", req, abiErr.HTTPStatus)
+		}
+		if abiErr.Code != "request_scoped" {
+			t.Errorf("req %+v: Code = %q, want request_scoped", req, abiErr.Code)
+		}
+		if abiErr.Message != "missing WorkBuddy credential payload" {
+			t.Errorf("req %+v: Message = %q", req, abiErr.Message)
+		}
+	}
+}
+
+func TestExpiredPackagesExcludedFromExpiringSoon(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	// "Expired" ended yesterday (UTC+8) and must not count as expiring soon;
+	// "Future" expires in 2 days and must count.
+	body := `{"code":0,"data":{"Response":{"Data":{"TotalDosage":0,"Accounts":[
+		{"PackageName":"Expired","CapacityUnit":"credits","CycleCapacitySize":100,"CycleCapacityRemain":40,"CycleEndTime":"2026-12-15 12:00:00"},
+		{"PackageName":"Future","CapacityUnit":"credits","CycleCapacitySize":50,"CycleCapacityRemain":20,"CycleEndTime":"2026-12-18 12:00:00"}
+	]}}}}`
+	client := &fakeHTTPClient{handlers: []func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error){okJSON(body)}}
+	p := newTestProvider(client, now)
+	summary, err := p.FetchBalance(context.Background(), cnCredential())
+	if err != nil {
+		t.Fatalf("FetchBalance: %v", err)
+	}
+	if summary.ActivePackages != 2 {
+		t.Errorf("ActivePackages = %d, want 2", summary.ActivePackages)
+	}
+	if summary.ExpiringSoon != 20 {
+		t.Errorf("ExpiringSoon = %v, want 20", summary.ExpiringSoon)
+	}
+}
+
+func TestEmptyPackagesStillValidResponse(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	client := &fakeHTTPClient{handlers: []func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error){
+		okJSON(`{"code":0,"data":{"Response":{"Data":{"TotalDosage":0,"Accounts":[]}}}}`),
+	}}
+	p := newTestProvider(client, now)
+
+	resp, err := p.FetchQuota(context.Background(), pluginapi.QuotaFetchRequest{
+		Provider:    region.ProviderCN,
+		StorageJSON: []byte(`{"type":"workbuddy-cn","realm":"cn","access_token":"cn-token","uid":"uid-cn-1"}`),
+	})
+	if err != nil {
+		t.Fatalf("FetchQuota: %v", err)
+	}
+	if resp.Subscription == nil || resp.Subscription.Plan != "WorkBuddy CN" {
+		t.Errorf("Subscription = %+v", resp.Subscription)
+	}
+	if len(resp.Summary) != 4 {
+		t.Errorf("Summary len = %d, want 4", len(resp.Summary))
+	}
+	if len(resp.Groups) != 1 {
+		t.Fatalf("Groups len = %d, want 1", len(resp.Groups))
+	}
+	if resp.Groups[0].DisplayName != "Credits Overview" {
+		t.Errorf("Group DisplayName = %q", resp.Groups[0].DisplayName)
+	}
+	if len(resp.Groups[0].Buckets) != 1 {
+		t.Fatalf("Buckets = %d, want 1", len(resp.Groups[0].Buckets))
+	}
+	b := resp.Groups[0].Buckets[0]
+	if b.RemainingFraction != 0 {
+		t.Errorf("RemainingFraction = %v, want 0", b.RemainingFraction)
+	}
+	if b.ResetTime != "" {
+		t.Errorf("ResetTime = %q, want empty", b.ResetTime)
+	}
+	if b.Description != "0.00 / 0.00 credits remaining" {
+		t.Errorf("Description = %q", b.Description)
+	}
+}
+
+func TestAuthErrorHTTP401(t *testing.T) {
+	client := &fakeHTTPClient{handlers: []func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error){
+		func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			return pluginapi.HTTPResponse{StatusCode: http.StatusUnauthorized, Body: []byte(`{"code":401,"msg":"unauthorized"}`)}, nil
+		},
+	}}
+	p := newTestProvider(client, time.Now())
+	_, err := p.FetchBalance(context.Background(), cnCredential())
+	var abiErr *pluginabi.Error
+	if !errors.As(err, &abiErr) {
+		t.Fatalf("err = %T %v, want *pluginabi.Error", err, err)
+	}
+	if abiErr.HTTPStatus != http.StatusUnauthorized {
+		t.Errorf("HTTPStatus = %d, want 401", abiErr.HTTPStatus)
+	}
+	if abiErr.Code != "authentication_error" {
+		t.Errorf("Code = %q, want authentication_error", abiErr.Code)
+	}
+	if !abiErr.CredentialScoped {
+		t.Errorf("CredentialScoped = false, want true")
+	}
+}
+
+func TestAuthErrorBusiness12153(t *testing.T) {
+	client := &fakeHTTPClient{handlers: []func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error){
+		okJSON(`{"code":12153,"msg":"token expired"}`),
+	}}
+	p := newTestProvider(client, time.Now())
+	_, err := p.FetchBalance(context.Background(), cnCredential())
+	var abiErr *pluginabi.Error
+	if !errors.As(err, &abiErr) {
+		t.Fatalf("err = %T %v, want *pluginabi.Error", err, err)
+	}
+	if abiErr.HTTPStatus != http.StatusUnauthorized {
+		t.Errorf("HTTPStatus = %d, want 401", abiErr.HTTPStatus)
+	}
+	if abiErr.Code != "authentication_error" {
+		t.Errorf("Code = %q, want authentication_error", abiErr.Code)
+	}
+	if !abiErr.CredentialScoped {
+		t.Errorf("CredentialScoped = false, want true")
+	}
+}
+
+func TestRateLimitError429(t *testing.T) {
+	client := &fakeHTTPClient{handlers: []func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error){
+		func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			return pluginapi.HTTPResponse{StatusCode: http.StatusTooManyRequests, Body: []byte(`{"code":429}`)}, nil
+		},
+	}}
+	p := newTestProvider(client, time.Now())
+	_, err := p.FetchBalance(context.Background(), cnCredential())
+	var abiErr *pluginabi.Error
+	if !errors.As(err, &abiErr) {
+		t.Fatalf("err = %T %v, want *pluginabi.Error", err, err)
+	}
+	if abiErr.HTTPStatus != http.StatusTooManyRequests {
+		t.Errorf("HTTPStatus = %d, want 429", abiErr.HTTPStatus)
+	}
+	if abiErr.Code != pluginabi.ErrorCodeTransientRateLimit {
+		t.Errorf("Code = %q, want %q", abiErr.Code, pluginabi.ErrorCodeTransientRateLimit)
+	}
+}
+
+func TestStringEncodedNumbersAccepted(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	body := `{"code":"0","data":{"Response":{"Data":{"TotalDosage":"600","Accounts":[
+		{"PackageName":"Str","CapacityUnit":"credits","CycleCapacitySize":"500","CycleCapacityRemain":"300","CycleCapacityUsed":"150"}
+	]}}}}`
+	client := &fakeHTTPClient{handlers: []func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error){okJSON(body)}}
+	p := newTestProvider(client, now)
+	summary, err := p.FetchBalance(context.Background(), cnCredential())
+	if err != nil {
+		t.Fatalf("FetchBalance: %v", err)
+	}
+	if summary.Remaining != 300 || summary.Used != 300 || summary.Total != 600 {
+		t.Errorf("summary = %+v", summary)
+	}
+}

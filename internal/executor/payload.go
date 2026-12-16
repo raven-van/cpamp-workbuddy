@@ -1,0 +1,526 @@
+package executor
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+
+	"github.com/raven-van/cpamp-workbuddy/internal/config"
+	"github.com/raven-van/cpamp-workbuddy/internal/region"
+)
+
+var effortRank = map[string]int{
+	"off":     0,
+	"minimal": 1,
+	"low":     2,
+	"medium":  3,
+	"high":    4,
+	"xhigh":   5,
+	"max":     6,
+}
+
+// PrepareRequest normalizes an OpenAI chat-completions request body for the
+// WorkBuddy upstream and returns the prepared bytes plus any conversation ID
+// extracted from request metadata/headers.
+func PrepareRequest(rawPayload []byte, reg region.Region, resolved ModelResolution, cfg config.Config) ([]byte, string, error) {
+	trimmed := strings.TrimSpace(string(rawPayload))
+	if trimmed == "" {
+		return nil, "", &pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "request body is empty",
+			HTTPStatus: http.StatusBadRequest,
+		}
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &body); err != nil || body == nil {
+		return nil, "", &pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "invalid JSON request body",
+			HTTPStatus: http.StatusBadRequest,
+		}
+	}
+
+	conversationID := extractConversationID(body)
+
+	// Model + streaming enforcement.
+	upstreamModel := strings.TrimSpace(resolved.UpstreamID)
+	if upstreamModel == "" {
+		upstreamModel = strings.TrimSpace(resolved.ExternalID)
+	}
+	if upstreamModel != "" {
+		body["model"] = upstreamModel
+	}
+	body["stream"] = true
+	if _, ok := body["stream_options"]; !ok {
+		body["stream_options"] = map[string]any{"include_usage": true}
+	}
+
+	// max_completion_tokens -> max_tokens.
+	if _, ok := body["max_completion_tokens"]; ok {
+		if _, hasMax := body["max_tokens"]; !hasMax {
+			body["max_tokens"] = body["max_completion_tokens"]
+		}
+		delete(body, "max_completion_tokens")
+	}
+
+	// Messages normalization.
+	if rawMsgs, ok := body["messages"]; ok {
+		if msgs, ok := rawMsgs.([]any); ok {
+			msgs = normalizeMessages(msgs, cfg.SanitizePrompts)
+			if reg == region.RegionGlobal {
+				msgs = ensureGlobalSystem(msgs)
+			}
+			body["messages"] = msgs
+		}
+	}
+
+	// Tool schema normalization.
+	normalizeToolChoice(body)
+	normalizeTools(body)
+
+	// DeepSeek & reasoning effort handling.
+	applyReasoning(body, upstreamModel, resolved)
+
+	out, err := json.Marshal(body)
+	if err != nil {
+		return nil, "", &pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "failed to encode prepared request: " + err.Error(),
+			HTTPStatus: http.StatusBadRequest,
+		}
+	}
+	return out, conversationID, nil
+}
+
+func extractConversationID(body map[string]any) string {
+	if meta, ok := body["metadata"].(map[string]any); ok {
+		for _, k := range []string{"conversation_id", "conversationId", "session_id", "sessionId"} {
+			if s, ok := meta[k].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	for _, k := range []string{"conversation_id", "conversationId"} {
+		if s, ok := body[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+// ExtractConversationIDFromHeaders pulls an optional conversation ID from
+// inbound request headers.
+func ExtractConversationIDFromHeaders(h http.Header) string {
+	if h == nil {
+		return ""
+	}
+	for _, k := range []string{"X-Conversation-ID", "X-Conversation-Id", "Conversation-Id", "X-Session-ID"} {
+		if v := strings.TrimSpace(h.Get(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func normalizeMessages(msgs []any, sanitize bool) []any {
+	for i := range msgs {
+		m, ok := msgs[i].(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := m["role"].(string)
+		if role == "developer" {
+			m["role"] = "system"
+			role = "system"
+		}
+		normalizeContent(m)
+		if role == "system" && sanitize {
+			sanitizeSystemContent(m)
+		}
+	}
+	msgs = repairToolCalls(msgs)
+	return msgs
+}
+
+func normalizeContent(m map[string]any) {
+	content, ok := m["content"].([]any)
+	if !ok {
+		return
+	}
+	for i := range content {
+		part, ok := content[i].(map[string]any)
+		if !ok {
+			continue
+		}
+		if img, ok := part["image_url"]; ok {
+			if s, ok := img.(string); ok {
+				part["image_url"] = map[string]any{"url": s}
+			}
+		}
+	}
+}
+
+func sanitizeSystemContent(m map[string]any) {
+	switch c := m["content"].(type) {
+	case string:
+		m["content"] = stripFingerprintLines(c)
+	case []any:
+		for i, part := range c {
+			switch pm := part.(type) {
+			case map[string]any:
+				if t, ok := pm["text"].(string); ok {
+					pm["text"] = stripFingerprintLines(t)
+				}
+			case string:
+				c[i] = stripFingerprintLines(pm)
+			}
+		}
+	}
+}
+
+func stripFingerprintLines(text string) string {
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if isFingerprintLine(line) {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func isFingerprintLine(line string) bool {
+	low := strings.ToLower(line)
+	return strings.Contains(low, "x-anthropic-billing-header") ||
+		strings.Contains(low, "cc_entrypoint=") ||
+		strings.Contains(low, "you are claude code")
+}
+
+func ensureGlobalSystem(msgs []any) []any {
+	if len(msgs) == 0 {
+		return msgs
+	}
+	first, ok := msgs[0].(map[string]any)
+	if ok {
+		if role, _ := first["role"].(string); role == "system" {
+			return msgs
+		}
+	}
+	sys := map[string]any{"role": "system", "content": "You are a helpful assistant."}
+	return append([]any{sys}, msgs...)
+}
+
+// repairToolCalls pairs assistant tool_calls with following tool responses.
+// Orphan tool responses are dropped; unmatched tool_calls receive synthetic
+// empty tool results so upstream 11148 never triggers.
+func repairToolCalls(msgs []any) []any {
+	out := make([]any, 0, len(msgs))
+	for i := 0; i < len(msgs); i++ {
+		m, ok := msgs[i].(map[string]any)
+		if !ok {
+			out = append(out, msgs[i])
+			continue
+		}
+		role, _ := m["role"].(string)
+		if role == "tool" {
+			// Orphan tool message (no preceding assistant tool_calls handled) — drop.
+			continue
+		}
+		if role != "assistant" {
+			out = append(out, m)
+			continue
+		}
+		toolCalls, _ := m["tool_calls"].([]any)
+		if len(toolCalls) == 0 {
+			out = append(out, m)
+			continue
+		}
+		// Collect the IDs requested by this assistant turn.
+		requested := make([]string, 0, len(toolCalls))
+		for _, tc := range toolCalls {
+			tcm, ok := tc.(map[string]any)
+			if !ok {
+				continue
+			}
+			id, _ := tcm["id"].(string)
+			requested = append(requested, id)
+		}
+		// Consume following tool responses, keeping only those matching requested IDs.
+		answered := make(map[string]bool, len(requested))
+		j := i + 1
+		var toolResponses []any
+		for j < len(msgs) {
+			tm, ok := msgs[j].(map[string]any)
+			if !ok {
+				break
+			}
+			r, _ := tm["role"].(string)
+			if r != "tool" {
+				break
+			}
+			id, _ := tm["tool_call_id"].(string)
+			if id == "" || matchesID(requested, id) {
+				if id == "" && len(requested) > 0 {
+					// Assign to first unanswered requested ID.
+					for _, rid := range requested {
+						if !answered[rid] {
+							tm["tool_call_id"] = rid
+							id = rid
+							break
+						}
+					}
+				}
+				if id != "" {
+					answered[id] = true
+				}
+				toolResponses = append(toolResponses, tm)
+			}
+			j++
+		}
+		out = append(out, m)
+		out = append(out, toolResponses...)
+		for _, rid := range requested {
+			if rid == "" || answered[rid] {
+				continue
+			}
+			out = append(out, map[string]any{
+				"role":         "tool",
+				"tool_call_id": rid,
+				"content":      "",
+			})
+		}
+		i = j - 1
+	}
+	return out
+}
+
+func matchesID(ids []string, target string) bool {
+	for _, id := range ids {
+		if id == target {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeToolChoice(body map[string]any) {
+	tc, ok := body["tool_choice"].(map[string]any)
+	if !ok {
+		return
+	}
+	// OpenAI accepts {"type":"function","function":{"name":"..."}}. Some clients
+	// send {"type":"function","name":"..."} — move name into function.
+	if _, hasFn := tc["function"]; !hasFn {
+		if name, ok := tc["name"].(string); ok && strings.TrimSpace(name) != "" {
+			if t, _ := tc["type"].(string); t == "" || t == "function" {
+				tc["type"] = "function"
+				tc["function"] = map[string]any{"name": name}
+				delete(tc, "name")
+			}
+		}
+	}
+}
+
+func normalizeTools(body map[string]any) {
+	tools, ok := body["tools"].([]any)
+	if !ok {
+		return
+	}
+	for _, t := range tools {
+		tm, ok := t.(map[string]any)
+		if !ok {
+			continue
+		}
+		fn, ok := tm["function"].(map[string]any)
+		if !ok {
+			continue
+		}
+		params, ok := fn["parameters"].(map[string]any)
+		if !ok {
+			continue
+		}
+		inferEnumTypes(params)
+	}
+}
+
+func inferEnumTypes(node map[string]any) {
+	if props, ok := node["properties"].(map[string]any); ok {
+		for _, pv := range props {
+			pm, ok := pv.(map[string]any)
+			if !ok {
+				continue
+			}
+			if _, hasEnum := pm["enum"]; hasEnum {
+				if _, hasType := pm["type"]; !hasType {
+					pm["type"] = "string"
+				}
+			}
+			inferEnumTypes(pm)
+		}
+	}
+	if items, ok := node["items"].(map[string]any); ok {
+		inferEnumTypes(items)
+	}
+}
+
+func applyReasoning(body map[string]any, upstreamModel string, resolved ModelResolution) {
+	isDeepSeek := strings.HasPrefix(strings.ToLower(upstreamModel), "deepseek")
+
+	// Extract client-requested effort.
+	requested := ""
+	if v, ok := body["reasoning_effort"].(string); ok {
+		requested = strings.TrimSpace(v)
+	}
+	if requested == "" {
+		if r, ok := body["reasoning"].(map[string]any); ok {
+			if e, ok := r["effort"].(string); ok {
+				requested = strings.TrimSpace(e)
+			}
+		}
+	}
+
+	// thinking.type == "disabled" strips effort.
+	if thinking, ok := body["thinking"].(map[string]any); ok {
+		if t, _ := thinking["type"].(string); strings.EqualFold(strings.TrimSpace(t), "disabled") {
+			delete(body, "reasoning_effort")
+			delete(body, "reasoningEffort")
+			delete(body, "reasoning")
+			return
+		}
+	}
+
+	if !isDeepSeek && !resolved.SupportsReasoning && len(resolved.SupportedEfforts) == 0 {
+		// Non-reasoning model: leave any explicit effort untouched.
+		return
+	}
+
+	thinkingEnabled := true
+	if thinking, ok := body["thinking"].(map[string]any); ok {
+		if t, _ := thinking["type"].(string); strings.EqualFold(strings.TrimSpace(t), "enabled") {
+			thinkingEnabled = true
+		} else if strings.EqualFold(strings.TrimSpace(t), "disabled") {
+			thinkingEnabled = false
+		}
+	}
+
+	if isDeepSeek && thinkingEnabled {
+		if _, ok := body["thinking"]; !ok {
+			body["thinking"] = map[string]any{"type": "enabled"}
+		}
+	}
+
+	if requested == "" {
+		if resolved.DefaultEffort != "" {
+			requested = resolved.DefaultEffort
+		} else if isDeepSeek {
+			requested = "high"
+		}
+	}
+
+	if requested != "" && len(resolved.SupportedEfforts) > 0 {
+		requested = clampEffort(requested, resolved.SupportedEfforts)
+	}
+
+	if requested != "" {
+		body["reasoning_effort"] = requested
+		delete(body, "reasoning")
+	}
+
+	if isDeepSeek && thinkingEnabled {
+		backfillReasoningContent(body)
+	}
+}
+
+func clampEffort(requested string, supported []string) string {
+	reqLow := strings.ToLower(strings.TrimSpace(requested))
+	// Exact match kept.
+	for _, s := range supported {
+		if strings.EqualFold(strings.TrimSpace(s), reqLow) {
+			return strings.TrimSpace(s)
+		}
+	}
+	reqRank, ok := effortRank[reqLow]
+	if !ok {
+		// Unknown effort tier: return lowest supported.
+		return lowestEffort(supported)
+	}
+	best := ""
+	bestRank := -1
+	lowest := ""
+	lowestRank := 1 << 30
+	for _, s := range supported {
+		r, ok := effortRank[strings.ToLower(strings.TrimSpace(s))]
+		if !ok {
+			continue
+		}
+		if r < lowestRank {
+			lowestRank = r
+			lowest = strings.TrimSpace(s)
+		}
+		if r <= reqRank && r > bestRank {
+			bestRank = r
+			best = strings.TrimSpace(s)
+		}
+	}
+	if best != "" {
+		return best
+	}
+	if lowest != "" {
+		return lowest
+	}
+	return requested
+}
+
+func lowestEffort(supported []string) string {
+	lowest := ""
+	lowestRank := 1 << 30
+	for _, s := range supported {
+		r, ok := effortRank[strings.ToLower(strings.TrimSpace(s))]
+		if !ok {
+			continue
+		}
+		if r < lowestRank {
+			lowestRank = r
+			lowest = strings.TrimSpace(s)
+		}
+	}
+	if lowest != "" {
+		return lowest
+	}
+	if len(supported) > 0 {
+		return strings.TrimSpace(supported[0])
+	}
+	return ""
+}
+
+func backfillReasoningContent(body map[string]any) {
+	msgs, ok := body["messages"].([]any)
+	if !ok {
+		return
+	}
+	for _, raw := range msgs {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if role, _ := m["role"].(string); role != "assistant" {
+			continue
+		}
+		if _, ok := m["reasoning_content"]; !ok {
+			m["reasoning_content"] = ""
+		}
+	}
+}
+
+// FormatBadRequest is a small helper for constructing 400 request-scoped errors.
+func FormatBadRequest(format string, args ...any) *pluginabi.Error {
+	return &pluginabi.Error{
+		Code:       pluginabi.ErrorCodeRequestScoped,
+		Message:    fmt.Sprintf(format, args...),
+		HTTPStatus: http.StatusBadRequest,
+	}
+}

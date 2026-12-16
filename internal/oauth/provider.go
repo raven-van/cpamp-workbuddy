@@ -1,0 +1,1105 @@
+// Package oauth implements CPA v8 AuthProvider flows for both WorkBuddy regions.
+package oauth
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+
+	"github.com/raven-van/cpamp-workbuddy/internal/authstore"
+	"github.com/raven-van/cpamp-workbuddy/internal/config"
+	"github.com/raven-van/cpamp-workbuddy/internal/hostclient"
+	"github.com/raven-van/cpamp-workbuddy/internal/region"
+)
+
+// ErrSessionDead classifies an upstream refresh failure whose refresh token is
+// no longer usable (for example code 12153 / "Offline user session not found").
+var ErrSessionDead = errors.New("workbuddy session dead")
+
+// ErrAuthRejected classifies an upstream refresh rejection that requires the
+// user to sign in again (for example HTTP 401 without a session-dead marker).
+var ErrAuthRejected = errors.New("workbuddy auth rejected")
+
+// RateLimitError classifies an upstream refresh throttling response (HTTP 429).
+type RateLimitError struct {
+	RetryAfter time.Duration
+	Message    string
+}
+
+func (e *RateLimitError) Error() string {
+	msg := strings.TrimSpace(e.Message)
+	if msg == "" {
+		msg = "upstream rate limited"
+	}
+	return msg
+}
+
+const (
+	loginSessionTTL = 15 * time.Minute
+	maxExpiresIn    = int64(10 * 365 * 24 * 60 * 60) // 10 years
+	defaultRetry    = 60 * time.Second
+)
+
+// Provider implements CPA v8 AuthProvider/MultiAuthProvider/AuthProviderEntries
+// for both workbuddy-cn and workbuddy-global.
+type Provider struct {
+	httpClient hostclient.HTTPClient
+	logger     hostclient.Logger
+	cfgFn      func() config.Config
+	flight     *authstore.RefreshFlight
+
+	clockMu sync.RWMutex
+	clockFn func() time.Time
+
+	sessionsMu sync.Mutex
+	sessions   map[string]*loginSession
+}
+
+type loginSession struct {
+	provider      region.Region
+	upstreamState string
+	expiresAt     time.Time
+	countryRegion string
+}
+
+// New constructs a dual-region WorkBuddy AuthProvider.
+func New(httpClient hostclient.HTTPClient, logger hostclient.Logger, cfgFn func() config.Config) *Provider {
+	return &Provider{
+		httpClient: httpClient,
+		logger:     logger,
+		cfgFn:      cfgFn,
+		flight:     authstore.NewRefreshFlight(),
+		sessions:   make(map[string]*loginSession),
+	}
+}
+
+// SetClock overrides the provider's time source (used by tests).
+func (p *Provider) SetClock(fn func() time.Time) {
+	p.clockMu.Lock()
+	p.clockFn = fn
+	p.clockMu.Unlock()
+}
+
+func (p *Provider) now() time.Time {
+	p.clockMu.RLock()
+	fn := p.clockFn
+	p.clockMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+func (p *Provider) config() config.Config {
+	if p.cfgFn != nil {
+		return p.cfgFn()
+	}
+	return config.Default()
+}
+
+// Identifier returns the primary CPA provider identifier.
+func (p *Provider) Identifier() string { return region.ProviderCN }
+
+// Identifiers returns every provider identifier this AuthProvider serves.
+func (p *Provider) Identifiers() []string {
+	return []string{region.ProviderCN, region.ProviderGlobal}
+}
+
+// CredentialProviders returns every credential provider identifier this
+// AuthProvider owns.
+func (p *Provider) CredentialProviders() []string {
+	return []string{region.ProviderCN, region.ProviderGlobal}
+}
+
+// AuthEntries returns user-facing display metadata for each login entry.
+func (p *Provider) AuthEntries() []pluginapi.AuthProviderEntry {
+	return []pluginapi.AuthProviderEntry{
+		{Identifier: region.ProviderCN, Name: "WorkBuddy CN"},
+		{Identifier: region.ProviderGlobal, Name: "WorkBuddy Global"},
+	}
+}
+
+func (p *Provider) log(ctx context.Context, level, msg string, fields map[string]any) {
+	if p.logger != nil {
+		p.logger.Log(ctx, level, msg, fields)
+	}
+}
+
+func requestError(message string) *pluginabi.Error {
+	return &pluginabi.Error{
+		Code:       pluginabi.ErrorCodeRequestScoped,
+		Message:    message,
+		HTTPStatus: http.StatusBadRequest,
+	}
+}
+
+// envelope is the shared upstream JSON envelope {code, msg, data}.
+type envelope struct {
+	Code int             `json:"code"`
+	Msg  string          `json:"msg"`
+	Data json.RawMessage `json:"data"`
+}
+
+func decodeEnvelope(body []byte) (envelope, bool) {
+	var env envelope
+	if err := json.Unmarshal(bytes.TrimSpace(body), &env); err != nil {
+		return envelope{}, false
+	}
+	return env, true
+}
+
+func (p *Provider) do(ctx context.Context, method, rawURL string, headers http.Header, body []byte) (pluginapi.HTTPResponse, error) {
+	if p.httpClient == nil {
+		return pluginapi.HTTPResponse{}, errors.New("oauth http client is not configured")
+	}
+	return p.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
+		Method:  method,
+		URL:     rawURL,
+		Headers: headers,
+		Body:    body,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Login sessions
+// ---------------------------------------------------------------------------
+
+func (p *Provider) storeSession(cpaState string, sess *loginSession) {
+	p.sessionsMu.Lock()
+	defer p.sessionsMu.Unlock()
+	now := p.now()
+	for k, s := range p.sessions {
+		if !s.expiresAt.After(now) {
+			delete(p.sessions, k)
+		}
+	}
+	p.sessions[cpaState] = sess
+}
+
+func (p *Provider) getSession(cpaState string) (*loginSession, bool) {
+	p.sessionsMu.Lock()
+	defer p.sessionsMu.Unlock()
+	s, ok := p.sessions[cpaState]
+	if !ok {
+		return nil, false
+	}
+	return s, true
+}
+
+func (p *Provider) deleteSession(cpaState string) {
+	p.sessionsMu.Lock()
+	delete(p.sessions, cpaState)
+	p.sessionsMu.Unlock()
+}
+
+// ---------------------------------------------------------------------------
+// State sanitization
+// ---------------------------------------------------------------------------
+
+// validOAuthState mirrors CPA's ValidateOAuthState rules.
+func validOAuthState(state string) bool {
+	if state == "" || len(state) > 128 {
+		return false
+	}
+	if strings.Contains(state, "..") || strings.ContainsAny(state, `/\`) {
+		return false
+	}
+	for _, r := range state {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '-' || r == '_' || r == '.':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func randomHex16() string {
+	var buf [16]byte
+	_, _ = rand.Read(buf[:])
+	return hex.EncodeToString(buf[:])
+}
+
+// ---------------------------------------------------------------------------
+// StartLogin
+// ---------------------------------------------------------------------------
+
+type authStateData struct {
+	State   string `json:"state"`
+	AuthURL string `json:"authUrl"`
+}
+
+// StartLogin initiates a WorkBuddy OAuth login flow for the requested region.
+func (p *Provider) StartLogin(ctx context.Context, req pluginapi.AuthLoginStartRequest) (pluginapi.AuthLoginStartResponse, error) {
+	reg, ok := region.FromProvider(req.Provider)
+	if !ok {
+		return pluginapi.AuthLoginStartResponse{}, requestError(fmt.Sprintf("unknown workbuddy provider %q", req.Provider))
+	}
+	cfg := p.config()
+	ep := cfg.Endpoints(reg)
+
+	resp, err := p.do(ctx, http.MethodPost, ep.ChatBase+region.AuthStatePath, region.LoginHeaders(reg, ep), []byte("{}"))
+	if err != nil {
+		return pluginapi.AuthLoginStartResponse{}, fmt.Errorf("start workbuddy login: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return pluginapi.AuthLoginStartResponse{}, fmt.Errorf("start workbuddy login: upstream status %d: %s", resp.StatusCode, strings.TrimSpace(string(resp.Body)))
+	}
+	env, ok := decodeEnvelope(resp.Body)
+	if !ok {
+		return pluginapi.AuthLoginStartResponse{}, fmt.Errorf("start workbuddy login: invalid response body")
+	}
+	if env.Code != 0 {
+		return pluginapi.AuthLoginStartResponse{}, fmt.Errorf("start workbuddy login: upstream code %d: %s", env.Code, strings.TrimSpace(env.Msg))
+	}
+	var data authStateData
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		return pluginapi.AuthLoginStartResponse{}, fmt.Errorf("start workbuddy login: decode data: %w", err)
+	}
+	upstreamState := strings.TrimSpace(data.State)
+	authURL := strings.TrimSpace(data.AuthURL)
+	if upstreamState == "" || authURL == "" {
+		return pluginapi.AuthLoginStartResponse{}, fmt.Errorf("start workbuddy login: missing state or auth url")
+	}
+
+	cpaState := upstreamState
+	if !validOAuthState(cpaState) {
+		cpaState = "wb-" + randomHex16()
+	}
+
+	now := p.now()
+	expiresAt := now.Add(loginSessionTTL)
+
+	countryRegion := ""
+	if reg == region.RegionGlobal && req.Metadata != nil {
+		countryRegion = metadataString(req.Metadata, "country_region")
+		if countryRegion == "" {
+			if fallback := metadataString(req.Metadata, "region"); !isWorkBuddyRealmToken(fallback) && isISO2CountryCode(fallback) {
+				countryRegion = fallback
+			}
+		}
+		countryRegion = strings.ToUpper(countryRegion)
+	}
+
+	p.storeSession(cpaState, &loginSession{
+		provider:      reg,
+		upstreamState: upstreamState,
+		expiresAt:     expiresAt,
+		countryRegion: countryRegion,
+	})
+
+	meta := map[string]any{
+		"upstream_state": upstreamState,
+		"provider":       reg.ProviderID(),
+		"region":         string(reg),
+		"expires_at":     expiresAt.Unix(),
+	}
+	if countryRegion != "" {
+		meta["country_region"] = countryRegion
+	}
+
+	return pluginapi.AuthLoginStartResponse{
+		Provider:  reg.ProviderID(),
+		URL:       authURL,
+		State:     cpaState,
+		ExpiresAt: expiresAt,
+		Metadata:  meta,
+	}, nil
+}
+
+func metadataString(meta map[string]any, key string) string {
+	if meta == nil {
+		return ""
+	}
+	v, ok := meta[key]
+	if !ok || v == nil {
+		return ""
+	}
+	s, _ := v.(string)
+	return strings.TrimSpace(s)
+}
+
+// isISO2CountryCode reports whether s is exactly two ASCII letters.
+func isISO2CountryCode(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) != 2 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
+// isWorkBuddyRealmToken reports whether s parses as a WorkBuddy realm/region
+// token ("cn", "global", "workbuddy-cn", "workbuddy-global"). These are realm
+// identifiers, not ISO-3166 country codes, and must never be stored as
+// cred.Region.
+func isWorkBuddyRealmToken(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	if lower == "" {
+		return false
+	}
+	if _, ok := region.Parse(lower); ok {
+		return true
+	}
+	switch lower {
+	case "workbuddy-cn", "workbuddy-global":
+		return true
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// PollLogin
+// ---------------------------------------------------------------------------
+
+type authTokenData struct {
+	AccessToken  string `json:"accessToken"`
+	RefreshToken string `json:"refreshToken"`
+	ExpiresIn    int64  `json:"expiresIn"`
+	Domain       string `json:"domain"`
+	UID          string `json:"uid"`
+}
+
+type accountData struct {
+	UID          string `json:"uid"`
+	EnterpriseID string `json:"enterpriseId"`
+	Nickname     string `json:"nickname"`
+	Domain       string `json:"domain"`
+}
+
+// PollLogin advances a pending login flow and, on completion, builds AuthData.
+func (p *Provider) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollRequest) (pluginapi.AuthLoginPollResponse, error) {
+	now := p.now()
+	sess, _ := p.getSession(req.State)
+
+	reg, ok := region.FromProvider(req.Provider)
+	if !ok {
+		reg = p.resolvePollRegion(sess, req.Metadata)
+	}
+	if !reg.Valid() {
+		return pluginapi.AuthLoginPollResponse{}, requestError(fmt.Sprintf("unknown workbuddy provider %q", req.Provider))
+	}
+	if sess != nil && ok && sess.provider != reg {
+		return pluginapi.AuthLoginPollResponse{}, requestError(fmt.Sprintf("cross-region mismatch: login session belongs to %s, not %s", sess.provider.ProviderID(), reg.ProviderID()))
+	}
+
+	// Resolve upstream state, honoring manual callback redirect metadata.
+	upstreamState := ""
+	if sess != nil {
+		upstreamState = sess.upstreamState
+	}
+	if cb := callbackStateFromMetadata(req.Metadata); cb != "" {
+		if sess != nil && cb != sess.upstreamState {
+			return pluginapi.AuthLoginPollResponse{}, requestError("callback state does not match login session")
+		}
+		if upstreamState == "" {
+			upstreamState = cb
+		}
+	}
+	if upstreamState == "" {
+		upstreamState = metadataString(req.Metadata, "upstream_state")
+	}
+	if upstreamState == "" {
+		upstreamState = strings.TrimSpace(req.State)
+	}
+	if upstreamState == "" {
+		return pluginapi.AuthLoginPollResponse{}, requestError("missing login state")
+	}
+
+	// Expiry check.
+	expiresAt := time.Time{}
+	if sess != nil {
+		expiresAt = sess.expiresAt
+	} else if req.Metadata != nil {
+		if raw := metadataInt64(req.Metadata, "expires_at"); raw > 0 {
+			expiresAt = time.Unix(raw, 0)
+		}
+	}
+	if !expiresAt.IsZero() && !expiresAt.After(now) {
+		p.deleteSession(req.State)
+		return pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: "login session expired",
+		}, nil
+	}
+
+	cfg := p.config()
+	ep := cfg.Endpoints(reg)
+
+	tokenURL := ep.ChatBase + region.AuthTokenPath + "?state=" + url.QueryEscape(upstreamState)
+	resp, err := p.do(ctx, http.MethodGet, tokenURL, region.LoginHeaders(reg, ep), nil)
+	if err != nil {
+		return pluginapi.AuthLoginPollResponse{}, fmt.Errorf("poll workbuddy login: %w", err)
+	}
+	if resp.StatusCode >= 500 {
+		return pluginapi.AuthLoginPollResponse{}, fmt.Errorf("poll workbuddy login: upstream status %d", resp.StatusCode)
+	}
+	env, decoded := decodeEnvelope(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !decoded || env.Code != 0 {
+		msg := strings.TrimSpace(env.Msg)
+		if msg == "" {
+			msg = strings.TrimSpace(string(resp.Body))
+		}
+		if isTerminalLoginMessage(msg) {
+			p.deleteSession(req.State)
+			return pluginapi.AuthLoginPollResponse{
+				Status:  pluginapi.AuthLoginStatusError,
+				Message: msg,
+			}, nil
+		}
+		return pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusPending,
+			Message: msg,
+		}, nil
+	}
+
+	var tok authTokenData
+	if err := json.Unmarshal(env.Data, &tok); err != nil {
+		return pluginapi.AuthLoginPollResponse{}, fmt.Errorf("poll workbuddy login: decode token: %w", err)
+	}
+	if strings.TrimSpace(tok.AccessToken) == "" {
+		return pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusPending,
+			Message: "waiting for upstream access token",
+		}, nil
+	}
+
+	// Strict region validation against the token domain.
+	if domain := strings.TrimSpace(tok.Domain); domain != "" {
+		if region.InferFromDomain(domain) != reg {
+			p.deleteSession(req.State)
+			return pluginapi.AuthLoginPollResponse{
+				Status:  pluginapi.AuthLoginStatusError,
+				Message: fmt.Sprintf("cross-region mismatch: token domain %q does not belong to %s login", domain, reg.ProviderID()),
+			}, nil
+		}
+	}
+
+	// Fetch account profile (non-fatal on failure).
+	acct, acctOK := p.fetchAccount(ctx, reg, ep, upstreamState, tok.AccessToken)
+
+	// Re-check domain from the account payload as well.
+	domain := strings.TrimSpace(tok.Domain)
+	if acctOK && strings.TrimSpace(acct.Domain) != "" {
+		if region.InferFromDomain(acct.Domain) != reg {
+			p.deleteSession(req.State)
+			return pluginapi.AuthLoginPollResponse{
+				Status:  pluginapi.AuthLoginStatusError,
+				Message: fmt.Sprintf("cross-region mismatch: account domain %q does not belong to %s login", acct.Domain, reg.ProviderID()),
+			}, nil
+		}
+		if domain == "" {
+			domain = strings.TrimSpace(acct.Domain)
+		}
+	}
+
+	uid := ""
+	if acctOK {
+		uid = strings.TrimSpace(acct.UID)
+	}
+	if uid == "" {
+		uid = strings.TrimSpace(tok.UID)
+	}
+	if uid == "" {
+		uid = fallbackUID(upstreamState, tok.AccessToken)
+	}
+
+	var expiresAtUnix int64
+	if tok.ExpiresIn > 0 && tok.ExpiresIn < maxExpiresIn {
+		expiresAtUnix = now.Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
+	}
+
+	cred := authstore.Credential{
+		Type:          reg.ProviderID(),
+		Realm:         string(reg),
+		AccessToken:   strings.TrimSpace(tok.AccessToken),
+		RefreshToken:  strings.TrimSpace(tok.RefreshToken),
+		ExpiresAt:     expiresAtUnix,
+		Domain:        domain,
+		UID:           uid,
+		EnterpriseID:  firstNonEmpty(acct.EnterpriseID),
+		Nickname:      firstNonEmpty(acct.Nickname),
+		LastRefreshAt: now.Unix(),
+	}
+	if sess != nil && sess.countryRegion != "" {
+		cred.Region = sess.countryRegion
+	} else if metaRegion := metadataString(req.Metadata, "country_region"); metaRegion != "" {
+		cred.Region = strings.ToUpper(metaRegion)
+	} else if reg == region.RegionGlobal {
+		if metaRegion := metadataString(req.Metadata, "region"); !isWorkBuddyRealmToken(metaRegion) && isISO2CountryCode(metaRegion) {
+			cred.Region = strings.ToUpper(metaRegion)
+		}
+	}
+
+	p.runPostLoginHooks(ctx, reg, cfg, ep, cred)
+
+	p.deleteSession(req.State)
+
+	authData, err := cred.ToAuthData("", now)
+	if err != nil {
+		return pluginapi.AuthLoginPollResponse{}, fmt.Errorf("poll workbuddy login: build auth data: %w", err)
+	}
+	return pluginapi.AuthLoginPollResponse{
+		Status: pluginapi.AuthLoginStatusSuccess,
+		Auth:   authData,
+	}, nil
+}
+
+func (p *Provider) resolvePollRegion(sess *loginSession, meta map[string]any) region.Region {
+	if sess != nil && sess.provider.Valid() {
+		return sess.provider
+	}
+	if meta != nil {
+		if r, ok := region.FromProvider(metadataString(meta, "provider")); ok {
+			return r
+		}
+		if r, ok := region.Parse(metadataString(meta, "region")); ok {
+			return r
+		}
+	}
+	return ""
+}
+
+func callbackStateFromMetadata(meta map[string]any) string {
+	for _, key := range []string{"redirect_url", "callback_url"} {
+		raw := metadataString(meta, key)
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			continue
+		}
+		if state := strings.TrimSpace(u.Query().Get("state")); state != "" {
+			return state
+		}
+	}
+	return ""
+}
+
+func metadataInt64(meta map[string]any, key string) int64 {
+	if meta == nil {
+		return 0
+	}
+	switch v := meta[key].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case json.Number:
+		n, _ := v.Int64()
+		return n
+	case string:
+		n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return n
+	default:
+		return 0
+	}
+}
+
+func isTerminalLoginMessage(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "expired") ||
+		strings.Contains(msg, "过期") ||
+		strings.Contains(lower, "invalid state")
+}
+
+func (p *Provider) fetchAccount(ctx context.Context, reg region.Region, ep region.Endpoints, upstreamState, accessToken string) (accountData, bool) {
+	headers := region.LoginHeaders(reg, ep)
+	headers.Set("Authorization", "Bearer "+accessToken)
+	accountURL := ep.ChatBase + region.AuthAccountPath + "?state=" + url.QueryEscape(upstreamState)
+	resp, err := p.do(ctx, http.MethodGet, accountURL, headers, nil)
+	if err != nil {
+		p.log(ctx, "warn", "workbuddy account fetch failed", map[string]any{"error": err.Error()})
+		return accountData{}, false
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		p.log(ctx, "warn", "workbuddy account fetch non-2xx", map[string]any{"status": resp.StatusCode})
+		return accountData{}, false
+	}
+	env, ok := decodeEnvelope(resp.Body)
+	if !ok || env.Code != 0 {
+		p.log(ctx, "warn", "workbuddy account fetch rejected", map[string]any{"code": env.Code, "msg": env.Msg})
+		return accountData{}, false
+	}
+	var data accountData
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		p.log(ctx, "warn", "workbuddy account decode failed", map[string]any{"error": err.Error()})
+		return accountData{}, false
+	}
+	return data, true
+}
+
+func fallbackUID(upstreamState, accessToken string) string {
+	if strings.TrimSpace(upstreamState) != "" {
+		sum := sha256.Sum256([]byte("wb2a:uid:" + upstreamState))
+		return "uid-" + hex.EncodeToString(sum[:])[:16]
+	}
+	if strings.TrimSpace(accessToken) != "" {
+		sum := sha256.Sum256([]byte("wb2a:uid:" + accessToken))
+		return "uid-" + hex.EncodeToString(sum[:])[:16]
+	}
+	return "uid-" + randomHex16()
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+// ---------------------------------------------------------------------------
+// Post-login hooks
+// ---------------------------------------------------------------------------
+
+func (p *Provider) runPostLoginHooks(ctx context.Context, reg region.Region, cfg config.Config, ep region.Endpoints, cred authstore.Credential) {
+	acct := cred.AccountContext()
+	opts := cfg.HeaderOptions()
+
+	if reg == region.RegionCN && cfg.PostLoginCheckin {
+		headers := region.BillingHeaders(reg, ep, opts, acct)
+		if _, err := p.do(ctx, http.MethodPost, ep.BillingBase+region.DailyCheckinPaths(reg)[0], headers, []byte("{}")); err != nil {
+			p.log(ctx, "warn", "workbuddy post-login checkin failed", map[string]any{"error": err.Error()})
+		}
+	}
+
+	if reg == region.RegionGlobal {
+		p.runGlobalPostLoginHooks(ctx, cfg, ep, cred, opts)
+	}
+}
+
+func (p *Provider) runGlobalPostLoginHooks(ctx context.Context, cfg config.Config, ep region.Endpoints, cred authstore.Credential, opts region.HeaderOptions) {
+	acct := cred.AccountContext()
+	headers := region.BillingHeaders(region.RegionGlobal, ep, opts, acct)
+
+	registered, registerErr := p.checkGlobalRegistered(ctx, ep, headers, cred.UID)
+	if registerErr != nil {
+		p.log(ctx, "warn", "workbuddy global registration check failed", map[string]any{"error": registerErr.Error()})
+	}
+	if !registered {
+		country := strings.ToUpper(strings.TrimSpace(cred.Region))
+		if country == "" {
+			country = strings.ToUpper(strings.TrimSpace(cfg.GlobalDefaultRegion))
+		}
+		if country != "" {
+			if err := p.submitGlobalRegion(ctx, ep, opts, acct, country); err != nil {
+				p.log(ctx, "warn", "workbuddy global region submit failed", map[string]any{"error": err.Error()})
+			}
+		}
+	}
+
+	if cfg.PostLoginCheckin {
+		if _, err := p.do(ctx, http.MethodPost, ep.BillingBase+region.GlobalTrialPath, headers, []byte("{}")); err != nil {
+			p.log(ctx, "warn", "workbuddy global trial failed", map[string]any{"error": err.Error()})
+		}
+	}
+}
+
+// checkGlobalRegistered returns true when the global account is already
+// registered for the copilot realm.
+func (p *Provider) checkGlobalRegistered(ctx context.Context, ep region.Endpoints, headers http.Header, uid string) (bool, error) {
+	u := ep.BillingBase + region.GlobalRegisterPath + "?userId=" + url.QueryEscape(uid)
+	resp, err := p.do(ctx, http.MethodGet, u, headers, nil)
+	if err != nil {
+		return false, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false, fmt.Errorf("register check status %d", resp.StatusCode)
+	}
+	env, ok := decodeEnvelope(resp.Body)
+	if !ok {
+		return false, errors.New("register check: invalid response body")
+	}
+	if env.Code == 0 {
+		return true, nil
+	}
+	if env.Code == 500 || strings.Contains(strings.ToLower(env.Msg), "region") {
+		return false, nil
+	}
+	return false, fmt.Errorf("register check: code %d: %s", env.Code, env.Msg)
+}
+
+type countryInfo struct {
+	CountryCode     string `json:"countryCode"`
+	CountryFullName string `json:"countryFullName"`
+	CountryName     string `json:"countryName"`
+}
+
+func (p *Provider) lookupCountry(ctx context.Context, ep region.Endpoints, headers http.Header, iso2 string) (countryInfo, bool) {
+	body, _ := json.Marshal(map[string]any{"filterForbidden": 1})
+	resp, err := p.do(ctx, http.MethodPost, ep.BillingBase+region.GlobalCountryPath, headers, body)
+	if err != nil {
+		p.log(ctx, "warn", "workbuddy global country lookup failed", map[string]any{"error": err.Error()})
+		return countryInfo{}, false
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return countryInfo{}, false
+	}
+	env, ok := decodeEnvelope(resp.Body)
+	if !ok || env.Code != 0 {
+		return countryInfo{}, false
+	}
+	entries, ok := decodeCountryEntries(env.Data)
+	if !ok {
+		return countryInfo{}, false
+	}
+	for _, e := range entries {
+		if strings.EqualFold(strings.TrimSpace(e.CountryName), iso2) {
+			return e, true
+		}
+	}
+	return countryInfo{}, false
+}
+
+// decodeCountryEntries handles the nested JSON-string `data` payload returned
+// by /billing/area/get-country-code.
+func decodeCountryEntries(raw json.RawMessage) ([]countryInfo, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, false
+	}
+	// data may be a JSON-encoded string containing a JSON array or object.
+	var asString string
+	if err := json.Unmarshal(trimmed, &asString); err == nil {
+		trimmed = bytes.TrimSpace([]byte(asString))
+	}
+	var direct []countryInfo
+	if err := json.Unmarshal(trimmed, &direct); err == nil && len(direct) > 0 {
+		return direct, true
+	}
+	// Or an object wrapping a list (for example {"list":[...]}).
+	var wrapper map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &wrapper); err == nil {
+		for _, key := range []string{"list", "data", "records", "countries"} {
+			if sub, ok := wrapper[key]; ok {
+				if entries, ok := decodeCountryEntries(sub); ok {
+					return entries, true
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+func (p *Provider) submitGlobalRegion(ctx context.Context, ep region.Endpoints, opts region.HeaderOptions, acct region.AccountContext, iso2 string) error {
+	headers := region.BillingHeaders(region.RegionGlobal, ep, opts, acct)
+	info, ok := p.lookupCountry(ctx, ep, headers, iso2)
+	if !ok {
+		return fmt.Errorf("country %q not found", iso2)
+	}
+	payload := map[string]any{
+		"attributes": map[string]any{
+			"countryCode":     []string{info.CountryCode},
+			"countryFullName": []string{info.CountryFullName},
+			"countryName":     []string{info.CountryName},
+		},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	resp, err := p.do(ctx, http.MethodPost, ep.BillingBase+region.GlobalAccountPath, headers, body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("region submit status %d", resp.StatusCode)
+	}
+	env, ok := decodeEnvelope(resp.Body)
+	if !ok || env.Code != 0 {
+		return fmt.Errorf("region submit rejected: code %d: %s", env.Code, env.Msg)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// ParseAuth
+// ---------------------------------------------------------------------------
+
+// ParseAuth parses canonical plugin or legacy workbuddy2api auth JSON.
+func (p *Provider) ParseAuth(ctx context.Context, req pluginapi.AuthParseRequest) (pluginapi.AuthParseResponse, error) {
+	cred, handled, err := authstore.Parse(req.RawJSON, req.Provider)
+	if err != nil {
+		return pluginapi.AuthParseResponse{}, err
+	}
+	if !handled {
+		return pluginapi.AuthParseResponse{Handled: false}, nil
+	}
+	now := p.now()
+	authData, err := cred.ToAuthData(req.FileName, now)
+	if err != nil {
+		return pluginapi.AuthParseResponse{}, err
+	}
+	return pluginapi.AuthParseResponse{Handled: true, Auth: authData}, nil
+}
+
+// ---------------------------------------------------------------------------
+// RefreshAuth / RefreshCredential
+// ---------------------------------------------------------------------------
+
+type refreshTokenData struct {
+	AccessToken  string `json:"accessToken"`
+	RefreshToken string `json:"refreshToken"`
+	ExpiresIn    int64  `json:"expiresIn"`
+	Domain       string `json:"domain"`
+}
+
+// RefreshCredential refreshes a WorkBuddy credential through the single-flight
+// coordinator keyed by region and uid.
+func (p *Provider) RefreshCredential(ctx context.Context, cred authstore.Credential) (authstore.Credential, error) {
+	if strings.TrimSpace(cred.RefreshToken) == "" {
+		return authstore.Credential{}, fmt.Errorf("%w: missing refresh token", ErrSessionDead)
+	}
+	reg := cred.RegionEnum()
+	key := string(reg) + ":" + strings.TrimSpace(cred.UID)
+	if strings.TrimSpace(cred.UID) == "" {
+		sum := sha256.Sum256([]byte(strings.TrimSpace(cred.RefreshToken)))
+		key = string(reg) + ":rt:" + hex.EncodeToString(sum[:])[:16]
+	}
+	return p.flight.Do(key, func() (authstore.Credential, error) {
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 30*time.Second)
+		defer cancel()
+		return p.refreshOnce(refreshCtx, reg, cred)
+	})
+}
+
+func (p *Provider) refreshOnce(ctx context.Context, reg region.Region, cred authstore.Credential) (authstore.Credential, error) {
+	cfg := p.config()
+	ep := cfg.Endpoints(reg)
+	headers := region.RefreshHeaders(reg, ep, cfg.HeaderOptions(), cred.AccountContext(), cred.RefreshToken)
+	refreshURL := ep.ChatBase + region.AuthRefreshPath
+
+	resp, err := p.do(ctx, http.MethodPost, refreshURL, headers, nil)
+	if err != nil {
+		return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: %w", err)
+	}
+	body := bytes.TrimSpace(resp.Body)
+	env, decoded := decodeEnvelope(body)
+	success := resp.StatusCode >= 200 && resp.StatusCode < 300 && decoded && env.Code == 0
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return authstore.Credential{}, newRateLimitError(resp.Headers, env, body)
+	}
+
+	if !success && isSessionDeadBody(body, decoded, env) {
+		return authstore.Credential{}, fmt.Errorf("%w: %s", ErrSessionDead, detailFrom(env, decoded, body, resp.StatusCode))
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return authstore.Credential{}, fmt.Errorf("%w: %s", ErrAuthRejected, detailFrom(env, decoded, body, resp.StatusCode))
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: upstream status %d: %s", resp.StatusCode, detailFrom(env, decoded, body, resp.StatusCode))
+	}
+	if !decoded {
+		return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: invalid response body")
+	}
+	if env.Code != 0 {
+		return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: upstream code %d: %s", env.Code, strings.TrimSpace(env.Msg))
+	}
+	var data refreshTokenData
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: decode data: %w", err)
+	}
+	if strings.TrimSpace(data.AccessToken) == "" {
+		return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: missing access token")
+	}
+
+	now := p.now()
+	updated := cred
+	updated.AccessToken = strings.TrimSpace(data.AccessToken)
+	if rt := strings.TrimSpace(data.RefreshToken); rt != "" {
+		updated.RefreshToken = rt
+	}
+	if data.ExpiresIn > 0 && data.ExpiresIn < maxExpiresIn {
+		updated.ExpiresAt = now.Add(time.Duration(data.ExpiresIn) * time.Second).Unix()
+	}
+	if dom := strings.TrimSpace(data.Domain); dom != "" {
+		if region.InferFromDomain(dom) != reg {
+			return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: cross-region mismatch: token domain %q does not belong to %s", dom, reg.ProviderID())
+		}
+		updated.Domain = dom
+	}
+	updated.LastRefreshAt = now.Unix()
+	updated.ConsecutiveAuthFailures = 0
+	updated.Disabled = false
+	updated.DisabledReason = ""
+	return updated, nil
+}
+
+func isSessionDeadBody(body []byte, decoded bool, env envelope) bool {
+	if decoded && env.Code == 12153 {
+		return true
+	}
+	if strings.Contains(strings.ToLower(env.Msg), "offline user session not found") ||
+		containsCodeToken(env.Msg, "12153") {
+		return true
+	}
+	bodyText := string(body)
+	if decoded {
+		// Never raw-match the numeric code inside a valid JSON response; only
+		// allow the distinctive phrase in a non-envelope error body.
+		return strings.TrimSpace(env.Msg) == "" &&
+			strings.Contains(strings.ToLower(bodyText), "offline user session not found")
+	}
+	if strings.Contains(strings.ToLower(bodyText), "offline user session not found") {
+		return true
+	}
+	return containsCodeToken(bodyText, "12153")
+}
+
+// containsCodeToken reports whether token occurs in text as a standalone
+// alphanumeric-bounded token (never as a substring of a larger identifier).
+func containsCodeToken(text, token string) bool {
+	if token == "" || text == "" {
+		return false
+	}
+	isAlnum := func(b byte) bool {
+		return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+	}
+	for offset := 0; offset < len(text); {
+		idx := strings.Index(text[offset:], token)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(token)
+		beforeOK := start == 0 || !isAlnum(text[start-1])
+		afterOK := end >= len(text) || !isAlnum(text[end])
+		if beforeOK && afterOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
+
+func detailFrom(env envelope, decoded bool, body []byte, status int) string {
+	if decoded && strings.TrimSpace(env.Msg) != "" {
+		return strings.TrimSpace(env.Msg)
+	}
+	if trimmed := strings.TrimSpace(string(body)); trimmed != "" {
+		return trimmed
+	}
+	return fmt.Sprintf("HTTP %d", status)
+}
+
+func newRateLimitError(headers http.Header, env envelope, body []byte) *RateLimitError {
+	retry := defaultRetry
+	if headers != nil {
+		if raw := strings.TrimSpace(headers.Get("Retry-After-Ms")); raw != "" {
+			if ms, err := strconv.ParseInt(raw, 10, 64); err == nil && ms > 0 {
+				retry = time.Duration(ms) * time.Millisecond
+			}
+		} else if raw := strings.TrimSpace(headers.Get("Retry-After")); raw != "" {
+			if secs, err := strconv.ParseInt(raw, 10, 64); err == nil && secs > 0 {
+				retry = time.Duration(secs) * time.Second
+			}
+		}
+	}
+	msg := "upstream rate limited"
+	if strings.TrimSpace(env.Msg) != "" {
+		msg = strings.TrimSpace(env.Msg)
+	} else if trimmed := strings.TrimSpace(string(body)); trimmed != "" {
+		msg = trimmed
+	}
+	return &RateLimitError{RetryAfter: retry, Message: msg}
+}
+
+// RefreshAuth refreshes a persisted auth record and maps failures to
+// structured CPA errors.
+func (p *Provider) RefreshAuth(ctx context.Context, req pluginapi.AuthRefreshRequest) (pluginapi.AuthRefreshResponse, error) {
+	cred, handled, err := authstore.Parse(req.StorageJSON, req.AuthProvider)
+	if err != nil {
+		return pluginapi.AuthRefreshResponse{}, err
+	}
+	if !handled {
+		return pluginapi.AuthRefreshResponse{}, requestError("unrecognized workbuddy credential")
+	}
+	if reqReg, ok := region.FromProvider(req.AuthProvider); ok {
+		if credReg := cred.RegionEnum(); reqReg != credReg {
+			return pluginapi.AuthRefreshResponse{}, requestError(fmt.Sprintf("cross-region mismatch: credential region %s does not match provider %s", credReg.ProviderID(), reqReg.ProviderID()))
+		}
+	}
+
+	updated, err := p.RefreshCredential(ctx, cred)
+	if err != nil {
+		return pluginapi.AuthRefreshResponse{}, mapRefreshError(err)
+	}
+
+	now := p.now()
+	authData, err := updated.ToAuthData(req.AuthID, now)
+	if err != nil {
+		return pluginapi.AuthRefreshResponse{}, err
+	}
+	return pluginapi.AuthRefreshResponse{
+		Auth:             authData,
+		NextRefreshAfter: updated.NextRefreshAfter(now),
+	}, nil
+}
+
+func mapRefreshError(err error) error {
+	var rateErr *RateLimitError
+	if errors.As(err, &rateErr) {
+		seconds := int(rateErr.RetryAfter / time.Second)
+		if rateErr.RetryAfter > 0 && seconds == 0 {
+			seconds = 1
+		}
+		return &pluginabi.Error{
+			Code:              pluginabi.ErrorCodeTransientRateLimit,
+			Message:           rateErr.Error(),
+			HTTPStatus:        http.StatusTooManyRequests,
+			RetryAfterSeconds: seconds,
+			Retryable:         true,
+		}
+	}
+	if errors.Is(err, ErrSessionDead) {
+		return &pluginabi.Error{
+			Code:             "authentication_error",
+			Message:          err.Error(),
+			HTTPStatus:       http.StatusUnauthorized,
+			CredentialScoped: true,
+		}
+	}
+	if errors.Is(err, ErrAuthRejected) {
+		return &pluginabi.Error{
+			Code:             "authentication_error",
+			Message:          err.Error(),
+			HTTPStatus:       http.StatusUnauthorized,
+			CredentialScoped: true,
+		}
+	}
+	return err
+}
