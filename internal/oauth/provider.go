@@ -127,9 +127,10 @@ func (p *Provider) CredentialProviders() []string {
 
 // AuthEntries returns user-facing display metadata for each login entry.
 func (p *Provider) AuthEntries() []pluginapi.AuthProviderEntry {
+	const logoPath = "/v0/resource/plugins/workbuddy/logo.svg"
 	return []pluginapi.AuthProviderEntry{
-		{Identifier: region.ProviderCN, Name: "WorkBuddy CN"},
-		{Identifier: region.ProviderGlobal, Name: "WorkBuddy Global"},
+		{Identifier: region.ProviderCN, Name: "WorkBuddy CN", Logo: logoPath},
+		{Identifier: region.ProviderGlobal, Name: "WorkBuddy Global", Logo: logoPath},
 	}
 }
 

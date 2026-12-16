@@ -172,8 +172,8 @@ func TestRegisterManagementCustomPluginID(t *testing.T) {
 		}
 	}
 
-	if len(resp.Resources) != 1 {
-		t.Fatalf("Resources count = %d, want 1", len(resp.Resources))
+	if len(resp.Resources) != 2 {
+		t.Fatalf("Resources count = %d, want 2", len(resp.Resources))
 	}
 	res := resp.Resources[0]
 	if res.Path != "/status" {
@@ -182,8 +182,54 @@ func TestRegisterManagementCustomPluginID(t *testing.T) {
 	if strings.TrimSpace(res.Menu) == "" {
 		t.Fatalf("resource Menu must be non-empty")
 	}
+	if strings.ContainsAny(res.Description, "&\"'<>") {
+		t.Fatalf("resource Description contains HTML-escaped characters: %q", res.Description)
+	}
 	if res.Handler == nil {
 		t.Fatalf("resource handler is nil")
+	}
+	logoRes := resp.Resources[1]
+	if logoRes.Path != "/logo.svg" || logoRes.Menu != "" || logoRes.Handler == nil {
+		t.Fatalf("unexpected logo resource route: %+v", logoRes)
+	}
+}
+
+func TestLogoResourceRouteAndLocaleSSR(t *testing.T) {
+	h, _ := newTestHandler()
+	_, _ = h.RegisterManagement(context.Background(), pluginapi.ManagementRegistrationRequest{
+		ResourceBasePath: "/v0/resource/plugins/workbuddy",
+	})
+
+	logoResp, err := h.HandleManagement(context.Background(), pluginapi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/v0/resource/plugins/workbuddy/logo.svg",
+	})
+	if err != nil {
+		t.Fatalf("HandleManagement(/logo.svg) error = %v", err)
+	}
+	if logoResp.StatusCode != http.StatusOK {
+		t.Fatalf("logo status = %d, want 200", logoResp.StatusCode)
+	}
+	if ct := logoResp.Headers.Get("Content-Type"); !strings.Contains(ct, "image/svg+xml") {
+		t.Fatalf("logo Content-Type = %q", ct)
+	}
+	if !strings.Contains(string(logoResp.Body), "<svg") || strings.Contains(string(logoResp.Body), "<script") {
+		t.Fatalf("unexpected logo SVG body")
+	}
+
+	zhResp, err := h.HandleManagement(context.Background(), pluginapi.ManagementRequest{
+		Method:  http.MethodGet,
+		Path:    "/v0/resource/plugins/workbuddy/status",
+		Headers: http.Header{"Accept-Language": []string{"zh-CN,zh;q=0.9,en;q=0.8"}},
+	})
+	if err != nil || zhResp.StatusCode != http.StatusOK {
+		t.Fatalf("status zh-CN failed: status=%d err=%v", zhResp.StatusCode, err)
+	}
+	if !strings.Contains(string(zhResp.Body), `<html lang="zh-CN"`) {
+		t.Fatalf("expected zh-CN lang attribute in SSR status page")
+	}
+	if !strings.Contains(string(zhResp.Body), `cpamp:plugin-locale`) {
+		t.Fatalf("expected forward-compatible cpamp:plugin-locale listener")
 	}
 }
 

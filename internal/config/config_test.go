@@ -201,6 +201,9 @@ func TestConfigFields(t *testing.T) {
 		if strings.TrimSpace(f.Description) == "" {
 			t.Errorf("field %q has empty description", f.Name)
 		}
+		if strings.ContainsAny(f.Description, "&\"'<>") {
+			t.Errorf("field %q description contains HTML-escaped characters that CPAMP displays literally: %q", f.Name, f.Description)
+		}
 		if !supported[f.Type] {
 			t.Errorf("field %q has unsupported type %q", f.Name, f.Type)
 		}

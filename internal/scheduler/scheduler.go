@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/raven-van/cpamp-workbuddy/internal/authstore"
 	"github.com/raven-van/cpamp-workbuddy/internal/config"
 	"github.com/raven-van/cpamp-workbuddy/internal/hostclient"
 	"github.com/raven-van/cpamp-workbuddy/internal/region"
@@ -74,13 +75,14 @@ type Scheduler struct {
 	runningTasks   map[TaskKind]bool
 
 	// Schedule tracking, caches, and bounded history.
-	lastFired     map[TaskKind]map[string]struct{}
-	lastRuns      map[TaskKind]RunRecord
-	history       []RunRecord
-	balanceCache  map[string]BalanceSnapshot
-	accountMeta   map[string]*accountRuntimeMeta
-	accountCounts AccountCounts
-	runSeq        atomic.Uint64
+	lastFired        map[TaskKind]map[string]struct{}
+	lastRuns         map[TaskKind]RunRecord
+	history          []RunRecord
+	balanceCache     map[string]BalanceSnapshot
+	balanceAttemptAt map[string]time.Time
+	accountMeta      map[string]*accountRuntimeMeta
+	accountCounts    AccountCounts
+	runSeq           atomic.Uint64
 
 	// Per-account lock registry serializing read-modify-write credential saves.
 	acctLocksMu sync.Mutex
@@ -121,6 +123,7 @@ func New(
 		lastRuns:           make(map[TaskKind]RunRecord),
 		history:            make([]RunRecord, 0, 32),
 		balanceCache:       make(map[string]BalanceSnapshot),
+		balanceAttemptAt:   make(map[string]time.Time),
 		accountMeta:        make(map[string]*accountRuntimeMeta),
 		acctLocks:          make(map[string]*sync.Mutex),
 	}
@@ -890,6 +893,81 @@ func (s *Scheduler) storeBalance(key string, snap BalanceSnapshot) {
 	s.mu.Lock()
 	s.balanceCache[key] = snap
 	s.mu.Unlock()
+}
+
+// RecordBalance caches a credit balance snapshot fetched outside the scheduler
+// (for example, by on-demand QuotaProvider queries) so status views immediately
+// reflect live balances.
+func (s *Scheduler) RecordBalance(cred authstore.Credential, fileName string, snap BalanceSnapshot) {
+	if s == nil {
+		return
+	}
+	key := accountKey(cred, fileName)
+	s.storeBalance(key, snap)
+}
+
+// WarmMissingBalances performs a bounded best-effort balance fetch for active
+// accounts that do not yet have a cached balance snapshot (for example right
+// after a gateway restart), using a 60-second failure cooldown per account.
+func (s *Scheduler) WarmMissingBalances(ctx context.Context) {
+	if s == nil || s.balances == nil || s.authHost == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	accounts, err := s.enumerateAccounts(ctx)
+	if err != nil || len(accounts) == 0 {
+		return
+	}
+
+	now := s.now()
+	const retryCooldown = time.Minute
+	var missing []loadedAccount
+	s.mu.Lock()
+	for _, acct := range accounts {
+		if acct.Disabled {
+			continue
+		}
+		if _, ok := s.balanceCache[acct.Key]; ok {
+			continue
+		}
+		if lastAttempt, ok := s.balanceAttemptAt[acct.Key]; ok && now.Sub(lastAttempt) < retryCooldown {
+			continue
+		}
+		s.balanceAttemptAt[acct.Key] = now
+		missing = append(missing, acct)
+	}
+	s.mu.Unlock()
+
+	if len(missing) == 0 {
+		return
+	}
+
+	warmCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for _, acct := range missing {
+		acct := acct
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-warmCtx.Done():
+				return
+			}
+			snap, fetchErr := s.balances.FetchBalance(warmCtx, acct.Cred)
+			if fetchErr != nil {
+				return
+			}
+			s.storeBalance(acct.Key, snap)
+		}()
+	}
+	wg.Wait()
 }
 
 func (s *Scheduler) recordAccountTaskOutcome(key string, kind TaskKind, at time.Time, status string) {

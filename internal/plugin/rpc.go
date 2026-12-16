@@ -178,6 +178,19 @@ func New(hostClient *hostclient.Client) *Runtime {
 		rt.cfg,
 	)
 	rt.scheduler.SetRefreshErrorClassifier(scheduler.RefreshErrorClassifierFunc(classifyOAuthRefreshError))
+	rt.quota.SetBalanceObserver(func(cred authstore.Credential, summary quota.BalanceSummary) {
+		if rt.scheduler == nil {
+			return
+		}
+		rt.scheduler.RecordBalance(cred, "", scheduler.BalanceSnapshot{
+			Remaining:      summary.Remaining,
+			Used:           summary.Used,
+			Total:          summary.Total,
+			ActivePackages: summary.ActivePackages,
+			ExpiringSoon:   summary.ExpiringSoon,
+			FetchedAt:      summary.FetchedAt,
+		})
+	})
 	rt.management = management.New(&managementBackendAdapter{rt: rt})
 
 	return rt
@@ -489,6 +502,7 @@ func buildRegistration() rpcRegistration {
 			Version:          Version,
 			Author:           pluginAuthor,
 			GitHubRepository: pluginRepo,
+			Logo:             management.LogoResourcePath,
 			ConfigFields:     config.ConfigFields(),
 		},
 		Capabilities: rpcCapabilities{
@@ -660,6 +674,7 @@ func (b *managementBackendAdapter) Status(ctx context.Context) management.Status
 }
 
 func (b *managementBackendAdapter) Accounts(ctx context.Context) []management.AccountView {
+	b.rt.scheduler.WarmMissingBalances(ctx)
 	snaps := b.rt.scheduler.Accounts(ctx)
 	out := make([]management.AccountView, 0, len(snaps))
 	for _, s := range snaps {

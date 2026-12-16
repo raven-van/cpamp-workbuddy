@@ -192,7 +192,13 @@ func (h *Handler) RegisterManagement(_ context.Context, req pluginapi.Management
 		{
 			Path:        "/status",
 			Menu:        "WorkBuddy",
-			Description: "WorkBuddy CN & Global accounts, credits, and scheduler status",
+			Description: "WorkBuddy CN and Global accounts, credits, and scheduler status",
+			Handler:     h,
+		},
+		{
+			Path:        "/logo.svg",
+			Menu:        "",
+			Description: "",
 			Handler:     h,
 		},
 	}
@@ -211,20 +217,25 @@ func (h *Handler) HandleManagement(ctx context.Context, req pluginapi.Management
 	}
 	path := normalizeRequestPath(req.Path)
 
-	// Resource page: /v0/resource/plugins/<pluginID>/status (GET only).
+	// Resource routes: /v0/resource/plugins/<pluginID>/{status,logo.svg} (GET only).
 	if resourceID, rest, ok := splitResourcePath(path); ok {
 		if method != http.MethodGet {
 			return jsonError(http.StatusMethodNotAllowed, "method not allowed"), nil
 		}
-		if (resourceID == h.PluginID() || resourceID == DefaultPluginID) && rest == "/status" {
-			if h.backend == nil {
-				return jsonError(http.StatusServiceUnavailable, "backend unavailable"), nil
+		if resourceID == h.PluginID() || resourceID == DefaultPluginID {
+			switch rest {
+			case "/status":
+				if h.backend == nil {
+					return jsonError(http.StatusServiceUnavailable, "backend unavailable"), nil
+				}
+				body, errRender := h.renderStatusPage(ctx, req)
+				if errRender != nil {
+					return jsonError(http.StatusInternalServerError, "failed to render status page"), nil
+				}
+				return htmlResponse(http.StatusOK, body), nil
+			case "/logo.svg":
+				return svgResponse(http.StatusOK, logoSVGBytes), nil
 			}
-			body, errRender := h.renderStatusPage(ctx)
-			if errRender != nil {
-				return jsonError(http.StatusInternalServerError, "failed to render status page"), nil
-			}
-			return htmlResponse(http.StatusOK, body), nil
 		}
 		return jsonError(http.StatusNotFound, "not found"), nil
 	}
@@ -403,7 +414,10 @@ func jsonError(status int, message string) pluginapi.ManagementResponse {
 func htmlResponse(status int, body []byte) pluginapi.ManagementResponse {
 	return pluginapi.ManagementResponse{
 		StatusCode: status,
-		Headers:    http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
-		Body:       body,
+		Headers: http.Header{
+			"Content-Type":  []string{"text/html; charset=utf-8"},
+			"Cache-Control": []string{"no-store"},
+		},
+		Body: body,
 	}
 }

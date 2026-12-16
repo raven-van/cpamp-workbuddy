@@ -222,13 +222,13 @@ func ConfigFields() []pluginapi.ConfigField {
 			Name:        "cn_model_prefix",
 			Type:        pluginapi.ConfigFieldTypeString,
 			Default:     "",
-			Description: "Optional prefix prepended to workbuddy-cn exposed model IDs (e.g. \"cn:\"). Compatible with CPA native oauth-model-alias and per-account prefix.",
+			Description: "Optional prefix prepended to workbuddy-cn exposed model IDs (e.g. cn:). Compatible with CPA native oauth-model-alias and per-account prefix.",
 		},
 		{
 			Name:        "global_model_prefix",
 			Type:        pluginapi.ConfigFieldTypeString,
 			Default:     "",
-			Description: "Optional prefix prepended to workbuddy-global exposed model IDs (e.g. \"global:\"). Must differ from cn_model_prefix when both are set.",
+			Description: "Optional prefix prepended to workbuddy-global exposed model IDs (e.g. global:). Must differ from cn_model_prefix when both are set.",
 		},
 		{
 			Name:        "cn_model_mapping",
@@ -391,7 +391,7 @@ func ConfigFields() []pluginapi.ConfigField {
 			Name:        "account_delay_max_seconds",
 			Type:        pluginapi.ConfigFieldTypeInteger,
 			Default:     def.AccountDelayMaxSeconds,
-			Description: "Maximum random stagger in seconds between scheduled account requests (0-600, >= min).",
+			Description: "Maximum random stagger in seconds between scheduled account requests (0-600, at least min).",
 		},
 		{
 			Name:        "auto_disable_on_auth_rejected",

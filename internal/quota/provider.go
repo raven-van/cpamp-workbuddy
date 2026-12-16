@@ -9,15 +9,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 
 	"github.com/raven-van/cpamp-workbuddy/internal/authstore"
 	"github.com/raven-van/cpamp-workbuddy/internal/config"
@@ -84,8 +84,9 @@ type Provider struct {
 	logger     hostclient.Logger
 	cfgFn      func() config.Config
 
-	mu    sync.RWMutex
-	clock func() time.Time
+	mu              sync.RWMutex
+	clock           func() time.Time
+	balanceObserver func(authstore.Credential, BalanceSummary)
 }
 
 var _ pluginapi.QuotaProvider = (*Provider)(nil)
@@ -103,6 +104,15 @@ func New(httpClient hostclient.HTTPClient, logger hostclient.Logger, cfgFn func(
 func (p *Provider) SetClock(fn func() time.Time) {
 	p.mu.Lock()
 	p.clock = fn
+	p.mu.Unlock()
+}
+
+// SetBalanceObserver registers an optional callback invoked whenever
+// FetchBalance succeeds, allowing status views to stay synced with on-demand
+// QuotaProvider queries.
+func (p *Provider) SetBalanceObserver(fn func(authstore.Credential, BalanceSummary)) {
+	p.mu.Lock()
+	p.balanceObserver = fn
 	p.mu.Unlock()
 }
 
@@ -225,6 +235,12 @@ func (p *Provider) FetchBalance(ctx context.Context, cred authstore.Credential) 
 	}
 
 	summary.FetchedAt = now
+	p.mu.RLock()
+	observer := p.balanceObserver
+	p.mu.RUnlock()
+	if observer != nil {
+		observer(cred, summary)
+	}
 	return summary, nil
 }
 
@@ -501,6 +517,7 @@ func decodeEnterpriseUsage(raw []byte) (enterpriseUsageData, error) {
 // aggregatePersonalPackages filters, clamps, and sums credit packages.
 func aggregatePersonalPackages(reg region.Region, data userResourceData, now time.Time) BalanceSummary {
 	summary := BalanceSummary{Region: reg}
+	activeCount := 0
 	for _, acct := range data.Accounts {
 		if !isCreditPackage(acct.CapacityUnit, acct.OriginUnit) {
 			continue
@@ -510,12 +527,15 @@ func aggregatePersonalPackages(reg region.Region, data userResourceData, now tim
 		summary.Remaining += pkg.Remaining
 		summary.Used += pkg.Used
 		summary.Total += pkg.Total
-		if isExpiringSoon(pkg.CycleEndTime, now) {
-			summary.ExpiringSoon += pkg.Remaining
+		if pkg.Remaining > 0 || pkg.Unlimited {
+			activeCount++
+			if isExpiringSoon(pkg.CycleEndTime, now) {
+				summary.ExpiringSoon += pkg.Remaining
+			}
 		}
 	}
-	summary.ActivePackages = len(summary.Packages)
-	if summary.ActivePackages > 0 {
+	summary.ActivePackages = activeCount
+	if len(summary.Packages) > 0 {
 		if dosage := data.TotalDosage; dosage > summary.Total {
 			summary.Total = dosage
 			if derived := summary.Total - summary.Remaining; derived > summary.Used {
@@ -523,7 +543,7 @@ func aggregatePersonalPackages(reg region.Region, data userResourceData, now tim
 			}
 		}
 	}
-	summary.Plan = planForPackages(summary.Packages, summary.ActivePackages)
+	summary.Plan = planForPackages(reg, summary.Packages)
 	return summary
 }
 
@@ -646,14 +666,61 @@ func isExpiringSoon(cycleEnd, now time.Time) bool {
 	return !cycleEnd.After(deadline)
 }
 
-func planForPackages(pkgs []PackageInfo, active int) string {
-	if active == 0 {
+func planForPackages(reg region.Region, pkgs []PackageInfo) string {
+	if len(pkgs) == 0 {
 		return "No active credits"
 	}
-	if len(pkgs) == 1 && pkgs[0].Name != "" {
-		return pkgs[0].Name
+	var firstActive string
+	distinct := make(map[string]struct{})
+	for _, pkg := range pkgs {
+		if pkg.Remaining <= 0 && !pkg.Unlimited {
+			continue
+		}
+		name := displayPackageName(pkg.Name)
+		if name == "" {
+			continue
+		}
+		distinct[name] = struct{}{}
+		if firstActive == "" {
+			firstActive = name
+		}
+		if !isPromoPackageName(name) {
+			return name
+		}
 	}
-	return fmt.Sprintf("%d active packages", active)
+	if len(distinct) == 0 {
+		return "Credits exhausted"
+	}
+	if len(distinct) == 1 && firstActive != "" {
+		return firstActive
+	}
+	if reg == region.RegionCN {
+		return "个人版"
+	}
+	return "Personal"
+}
+
+// displayPackageName trims redundant vendor prefixes so CPAMP cards stay crisp.
+func displayPackageName(raw string) string {
+	name := strings.TrimSpace(raw)
+	for _, prefix := range []string{"Buddy AI ", "Buddy AI", "WorkBuddy ", "CodeBuddy "} {
+		if strings.HasPrefix(name, prefix) {
+			if rest := strings.TrimSpace(strings.TrimPrefix(name, prefix)); rest != "" {
+				return rest
+			}
+		}
+	}
+	return name
+}
+
+func isPromoPackageName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, kw := range []string{"裂变", "签到", "活动", "奖励", "运营", "赠送", "bonus", "promo", "gift", "referral", "checkin", "reward", "campaign"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func clamp(v, lo, hi float64) float64 {
@@ -685,7 +752,90 @@ func nonEmpty(values ...string) string {
 	return ""
 }
 
+const maxMergedPackageBuckets = 6
+
+type mergedPackageGroup struct {
+	DisplayName       string
+	Remaining         float64
+	Used              float64
+	Total             float64
+	ActiveCount       int
+	EarliestActiveEnd time.Time
+	Promo             bool
+}
+
+// mergeActivePackages collapses packages sharing the same cleaned display name
+// into one bucket and excludes fully depleted groups (Remaining <= 0) so CPAMP
+// does not flood the UI or flag healthy accounts as rate-limited.
+func mergeActivePackages(pkgs []PackageInfo) []mergedPackageGroup {
+	byName := make(map[string]*mergedPackageGroup)
+	for _, pkg := range pkgs {
+		name := displayPackageName(pkg.Name)
+		if name == "" {
+			name = "Package"
+		}
+		g, ok := byName[name]
+		if !ok {
+			g = &mergedPackageGroup{
+				DisplayName: name,
+				Promo:       isPromoPackageName(name),
+			}
+			byName[name] = g
+		}
+		g.Remaining += pkg.Remaining
+		g.Used += pkg.Used
+		g.Total += pkg.Total
+		if pkg.Remaining > 0 || pkg.Unlimited {
+			g.ActiveCount++
+			if !pkg.CycleEndTime.IsZero() && (g.EarliestActiveEnd.IsZero() || pkg.CycleEndTime.Before(g.EarliestActiveEnd)) {
+				g.EarliestActiveEnd = pkg.CycleEndTime
+			}
+		}
+	}
+
+	out := make([]mergedPackageGroup, 0, len(byName))
+	for _, g := range byName {
+		if g.Remaining <= 0 || g.ActiveCount == 0 {
+			continue
+		}
+		out = append(out, *g)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Promo != out[j].Promo {
+			return !out[i].Promo
+		}
+		if out[i].Remaining != out[j].Remaining {
+			return out[i].Remaining > out[j].Remaining
+		}
+		return out[i].DisplayName < out[j].DisplayName
+	})
+	if len(out) > maxMergedPackageBuckets {
+		out = out[:maxMergedPackageBuckets]
+	}
+	return out
+}
+
+func formatCreditsNumber(v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return "0"
+	}
+	rounded := math.Round(v*100) / 100
+	if rounded == 0 {
+		return "0"
+	}
+	s := strconv.FormatFloat(rounded, 'f', 2, 64)
+	s = strings.TrimRight(s, "0")
+	s = strings.TrimRight(s, ".")
+	return s
+}
+
+func formatCreditsPair(remaining, total float64) string {
+	return fmt.Sprintf("%s / %s credits", formatCreditsNumber(remaining), formatCreditsNumber(total))
+}
+
 // buildFetchResponse maps a BalanceSummary onto CPAMP v2's generic quota payload.
+// It emits one concise overview bucket plus merged active package buckets
+// (excluding depleted 0% packages) and non-redundant summary metrics.
 func buildFetchResponse(summary BalanceSummary) pluginapi.QuotaFetchResponse {
 	reg := summary.Region
 	resp := pluginapi.QuotaFetchResponse{
@@ -694,61 +844,95 @@ func buildFetchResponse(summary BalanceSummary) pluginapi.QuotaFetchResponse {
 			TierName: summary.Plan,
 			TierID:   string(reg),
 		},
-		Summary: []pluginapi.QuotaMetric{
-			{Key: "credits_remaining", Label: "Remaining Credits", Value: summary.Remaining, Unit: "credits", Format: "number"},
-			{Key: "credits_used", Label: "Used Credits", Value: summary.Used, Unit: "credits", Format: "number"},
-			{Key: "credits_total", Label: "Total Credits", Value: summary.Total, Unit: "credits", Format: "number"},
-			{Key: "active_packages", Label: "Active Packages", Value: float64(summary.ActivePackages), Format: "number"},
-		},
+	}
+
+	if summary.ExpiringSoon > 0 {
+		resp.Summary = append(resp.Summary, pluginapi.QuotaMetric{
+			Key:    "expiring_7d",
+			Label:  "Expiring (7d)",
+			Value:  math.Round(summary.ExpiringSoon*100) / 100,
+			Unit:   "credits",
+			Format: "number",
+		})
+	}
+	if summary.ActivePackages > 0 && !summary.Unlimited {
+		resp.Summary = append(resp.Summary, pluginapi.QuotaMetric{
+			Key:    "active_packages",
+			Label:  "Active Packages",
+			Value:  float64(summary.ActivePackages),
+			Format: "number",
+		})
+	}
+	if len(resp.Summary) == 0 {
+		if summary.Unlimited {
+			resp.Summary = append(resp.Summary, pluginapi.QuotaMetric{
+				Key:    "credits_used",
+				Label:  "Used Credits",
+				Value:  math.Round(summary.Used*100) / 100,
+				Unit:   "credits",
+				Format: "number",
+			})
+		} else {
+			resp.Summary = append(resp.Summary, pluginapi.QuotaMetric{
+				Key:    "credits_remaining",
+				Label:  "Remaining Credits",
+				Value:  math.Round(summary.Remaining*100) / 100,
+				Unit:   "credits",
+				Format: "number",
+			})
+		}
 	}
 
 	overview := pluginapi.QuotaBucket{
 		Window:            "Total Credits",
 		RemainingFraction: fraction(summary.Remaining, summary.Total),
-		ResetTime:         earliestResetRFC3339(summary.Packages),
-		Description:       fmt.Sprintf("%.2f / %.2f credits remaining", summary.Remaining, summary.Total),
+		ResetTime:         earliestActiveResetRFC3339(summary.Packages),
+		Description:       formatCreditsPair(summary.Remaining, summary.Total),
 	}
 	if summary.Unlimited {
 		overview.RemainingFraction = 1
-		overview.Description = fmt.Sprintf("Unlimited (%.2f credits used)", summary.Used)
+		overview.Description = fmt.Sprintf("Unlimited (%s credits used)", formatCreditsNumber(summary.Used))
 	}
-	resp.Groups = append(resp.Groups, pluginapi.QuotaGroup{
-		DisplayName: "Credits Overview",
-		Buckets:     []pluginapi.QuotaBucket{overview},
-	})
 
-	if len(summary.Packages) > 0 {
-		buckets := make([]pluginapi.QuotaBucket, 0, len(summary.Packages))
-		for _, pkg := range summary.Packages {
-			reset := ""
-			if !pkg.CycleEndTime.IsZero() {
-				reset = pkg.CycleEndTime.UTC().Format(time.RFC3339)
+	buckets := []pluginapi.QuotaBucket{overview}
+	if !summary.Unlimited {
+		merged := mergeActivePackages(summary.Packages)
+		if len(merged) >= 2 {
+			for _, g := range merged {
+				windowLabel := g.DisplayName
+				if g.ActiveCount > 1 {
+					windowLabel = fmt.Sprintf("%s (%d)", g.DisplayName, g.ActiveCount)
+				}
+				reset := ""
+				if !g.EarliestActiveEnd.IsZero() {
+					reset = g.EarliestActiveEnd.UTC().Format(time.RFC3339)
+				}
+				buckets = append(buckets, pluginapi.QuotaBucket{
+					Window:            windowLabel,
+					RemainingFraction: fraction(g.Remaining, g.Total),
+					ResetTime:         reset,
+					Description:       formatCreditsPair(g.Remaining, g.Total),
+				})
 			}
-			bucket := pluginapi.QuotaBucket{
-				Window:            pkg.Name,
-				RemainingFraction: clamp(pkg.RemainingFraction, 0, 1),
-				ResetTime:         reset,
-				Description:       fmt.Sprintf("%.2f / %.2f credits", pkg.Remaining, pkg.Total),
-			}
-			if pkg.Unlimited {
-				bucket.RemainingFraction = 1
-				bucket.Description = fmt.Sprintf("Unlimited (%.2f credits used)", pkg.Used)
-			}
-			buckets = append(buckets, bucket)
 		}
-		resp.Groups = append(resp.Groups, pluginapi.QuotaGroup{
-			DisplayName: "Active Packages",
-			Buckets:     buckets,
-		})
 	}
+
+	resp.Groups = append(resp.Groups, pluginapi.QuotaGroup{
+		DisplayName: "",
+		Buckets:     buckets,
+	})
 	return resp
 }
 
-// earliestResetRFC3339 returns the earliest non-zero package expiry as RFC3339 UTC.
-func earliestResetRFC3339(pkgs []PackageInfo) string {
+// earliestActiveResetRFC3339 returns the earliest non-zero package expiry as
+// RFC3339 UTC among packages that still have remaining credits (or unlimited).
+func earliestActiveResetRFC3339(pkgs []PackageInfo) string {
 	var earliest time.Time
 	for _, pkg := range pkgs {
 		if pkg.CycleEndTime.IsZero() {
+			continue
+		}
+		if pkg.Remaining <= 0 && !pkg.Unlimited {
 			continue
 		}
 		if earliest.IsZero() || pkg.CycleEndTime.Before(earliest) {

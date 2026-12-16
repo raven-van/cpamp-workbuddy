@@ -468,7 +468,7 @@ func TestRPCIdentifiersModelsExecutorQuotaManagement(t *testing.T) {
 		t.Fatalf("unexpected quota.describe: %+v err=%+v", qDesc, abiErr)
 	}
 	qFetch, abiErr := callRPC[pluginapi.QuotaFetchResponse](t, rt, pluginabi.MethodQuotaFetch, map[string]any{
-		"provider":    region.ProviderCN,
+		"provider":     region.ProviderCN,
 		"storage_json": cnRaw,
 	})
 	if abiErr != nil || qFetch.Subscription == nil || len(qFetch.Groups) == 0 {
@@ -486,8 +486,19 @@ func TestRPCIdentifiersModelsExecutorQuotaManagement(t *testing.T) {
 	if abiErr != nil {
 		t.Fatalf("management.register failed: %+v", abiErr)
 	}
-	if len(mgmtReg.Routes) == 0 || len(mgmtReg.Resources) != 1 {
+	if len(mgmtReg.Routes) == 0 || len(mgmtReg.Resources) != 2 {
 		t.Fatalf("unexpected management.register: routes=%d resources=%d", len(mgmtReg.Routes), len(mgmtReg.Resources))
+	}
+
+	logoResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
+		"Method": http.MethodGet,
+		"Path":   "/v0/resource/plugins/wb-custom/logo.svg",
+	})
+	if abiErr != nil || logoResp.StatusCode != http.StatusOK || !strings.Contains(logoResp.Headers.Get("Content-Type"), "image/svg+xml") {
+		t.Fatalf("resource logo.svg failed: status=%d ct=%q err=%+v", logoResp.StatusCode, logoResp.Headers.Get("Content-Type"), abiErr)
+	}
+	if !strings.Contains(string(logoResp.Body), "<svg") || strings.Contains(string(logoResp.Body), "<script") {
+		t.Fatalf("unexpected logo.svg content")
 	}
 
 	// management.handle JSON status & SSR HTML status page.

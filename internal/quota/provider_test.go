@@ -319,32 +319,27 @@ func TestCNPersonalCreditPackages(t *testing.T) {
 	if resp.Subscription == nil {
 		t.Fatalf("Subscription is nil")
 	}
-	if resp.Subscription.Plan != "WorkBuddy CN" || resp.Subscription.TierID != "cn" {
+	if resp.Subscription.Plan != "WorkBuddy CN" || resp.Subscription.TierID != "cn" || resp.Subscription.TierName != "Base" {
 		t.Errorf("Subscription = %+v", resp.Subscription)
 	}
-	if len(resp.Summary) != 4 {
-		t.Fatalf("Summary len = %d, want 4", len(resp.Summary))
+	if len(resp.Summary) != 2 {
+		t.Fatalf("Summary len = %d, want 2 (%+v)", len(resp.Summary), resp.Summary)
 	}
-	if resp.Summary[0].Key != "credits_remaining" || resp.Summary[0].Value != 1300 {
-		t.Errorf("credits_remaining = %+v", resp.Summary[0])
+	if resp.Summary[0].Key != "expiring_7d" || resp.Summary[0].Value != 1050 {
+		t.Errorf("expiring_7d = %+v", resp.Summary[0])
 	}
-	if resp.Summary[1].Key != "credits_used" || resp.Summary[1].Value != 300 {
-		t.Errorf("credits_used = %+v", resp.Summary[1])
+	if resp.Summary[1].Key != "active_packages" || resp.Summary[1].Value != 4 {
+		t.Errorf("active_packages = %+v", resp.Summary[1])
 	}
-	if resp.Summary[2].Key != "credits_total" || resp.Summary[2].Value != 1600 {
-		t.Errorf("credits_total = %+v", resp.Summary[2])
+	if len(resp.Groups) != 1 {
+		t.Fatalf("Groups len = %d, want 1", len(resp.Groups))
 	}
-	if resp.Summary[3].Key != "active_packages" || resp.Summary[3].Value != 4 {
-		t.Errorf("active_packages = %+v", resp.Summary[3])
+	if resp.Groups[0].DisplayName != "" {
+		t.Errorf("Group 0 DisplayName = %q, want empty", resp.Groups[0].DisplayName)
 	}
-	if len(resp.Groups) != 2 {
-		t.Fatalf("Groups len = %d, want 2", len(resp.Groups))
-	}
-	if resp.Groups[0].DisplayName != "Credits Overview" {
-		t.Errorf("Group 0 DisplayName = %q", resp.Groups[0].DisplayName)
-	}
-	if len(resp.Groups[0].Buckets) != 1 {
-		t.Fatalf("Group 0 buckets = %d", len(resp.Groups[0].Buckets))
+	// 1 Total Credits bucket + 4 distinct active package types = 5 buckets.
+	if len(resp.Groups[0].Buckets) != 5 {
+		t.Fatalf("Group 0 buckets = %d, want 5 (%+v)", len(resp.Groups[0].Buckets), resp.Groups[0].Buckets)
 	}
 	overview := resp.Groups[0].Buckets[0]
 	if overview.Window != "Total Credits" {
@@ -353,32 +348,86 @@ func TestCNPersonalCreditPackages(t *testing.T) {
 	if overview.RemainingFraction != 1300.0/1600.0 {
 		t.Errorf("overview fraction = %v, want %v", overview.RemainingFraction, 1300.0/1600.0)
 	}
-	// Earliest non-zero reset: Base 2026-12-19T16:00:00Z (Soon is 2026-12-18 20:00 UTC+8 => 2026-12-18T12:00:00Z, which is earlier).
+	// Earliest non-zero reset: Soon is 2026-12-18 20:00 UTC+8 => 2026-12-18T12:00:00Z.
 	wantEarliest := "2026-12-18T12:00:00Z"
 	if overview.ResetTime != wantEarliest {
 		t.Errorf("overview ResetTime = %q, want %q", overview.ResetTime, wantEarliest)
 	}
-	if overview.Description != "1300.00 / 1600.00 credits remaining" {
+	if overview.Description != "1300 / 1600 credits" {
 		t.Errorf("overview Description = %q", overview.Description)
 	}
 	if _, err := time.Parse(time.RFC3339, overview.ResetTime); err != nil {
 		t.Errorf("overview ResetTime not RFC3339: %v", err)
 	}
-
-	if resp.Groups[1].DisplayName != "Active Packages" {
-		t.Errorf("Group 1 DisplayName = %q", resp.Groups[1].DisplayName)
-	}
-	if len(resp.Groups[1].Buckets) != 4 {
-		t.Fatalf("Group 1 buckets = %d, want 4", len(resp.Groups[1].Buckets))
-	}
-	for _, b := range resp.Groups[1].Buckets {
-		if b.RemainingFraction < 0 || b.RemainingFraction > 1 {
-			t.Errorf("bucket %q fraction %v out of [0,1]", b.Window, b.RemainingFraction)
+	for _, b := range resp.Groups[0].Buckets[1:] {
+		if b.RemainingFraction <= 0 || b.RemainingFraction > 1 {
+			t.Errorf("bucket %q fraction %v out of (0,1]", b.Window, b.RemainingFraction)
 		}
 		if b.ResetTime != "" {
 			if _, err := time.Parse(time.RFC3339, b.ResetTime); err != nil {
 				t.Errorf("bucket %q ResetTime %q not RFC3339: %v", b.Window, b.ResetTime, err)
 			}
+		}
+	}
+}
+
+func TestQuotaOptionAMergesDuplicatesAndExcludesDepleted(t *testing.T) {
+	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	body := `{"code":0,"data":{"Response":{"Data":{"TotalDosage":0,"Accounts":[
+		{"PackageName":"Buddy AI个人国内运营裂变包","CapacityUnit":"credits","CycleCapacitySize":100,"CycleCapacityRemain":0,"CycleEndTime":"2026-12-16 23:00:00"},
+		{"PackageName":"Buddy AI个人体验版","CapacityUnit":"credits","CycleCapacitySize":500,"CycleCapacityRemain":500,"CycleEndTime":"2026-12-31 23:59:59"},
+		{"PackageName":"Buddy AI个人国内运营裂变包","CapacityUnit":"credits","CycleCapacitySize":100,"CycleCapacityRemain":100,"CycleEndTime":"2026-12-20 00:02:00"},
+		{"PackageName":"Buddy AI个人国内运营裂变包","CapacityUnit":"credits","CycleCapacitySize":10,"CycleCapacityRemain":10,"CycleEndTime":"2026-12-27 04:02:00"},
+		{"PackageName":"已耗尽独立包","CapacityUnit":"credits","CycleCapacitySize":50,"CycleCapacityRemain":0,"CycleEndTime":"2026-12-16 23:30:00"}
+	]}}}}`
+
+	client := &fakeHTTPClient{handlers: []func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error){okJSON(body)}}
+	p := newTestProvider(client, now)
+
+	var observed BalanceSummary
+	var observedCount int
+	p.SetBalanceObserver(func(_ authstore.Credential, s BalanceSummary) {
+		observed = s
+		observedCount++
+	})
+
+	resp, err := p.FetchQuota(context.Background(), pluginapi.QuotaFetchRequest{
+		Provider:    region.ProviderCN,
+		StorageJSON: []byte(`{"type":"workbuddy-cn","realm":"cn","access_token":"cn-token","uid":"uid-cn-1"}`),
+	})
+	if err != nil {
+		t.Fatalf("FetchQuota: %v", err)
+	}
+	if observedCount != 1 || observed.ActivePackages != 3 || observed.Remaining != 610 {
+		t.Fatalf("observer mismatch: count=%d active=%d remain=%v", observedCount, observed.ActivePackages, observed.Remaining)
+	}
+	if resp.Subscription == nil || resp.Subscription.TierName != "个人体验版" {
+		t.Fatalf("TierName = %+v, want 个人体验版", resp.Subscription)
+	}
+	if len(resp.Groups) != 1 {
+		t.Fatalf("Groups len = %d, want 1", len(resp.Groups))
+	}
+	// Expect Total Credits + 个人体验版 + 个人国内运营裂变包 (2). Depleted 已耗尽独立包 must be excluded.
+	buckets := resp.Groups[0].Buckets
+	if len(buckets) != 3 {
+		t.Fatalf("Buckets len = %d, want 3 (%+v)", len(buckets), buckets)
+	}
+	if buckets[0].Window != "Total Credits" || buckets[0].Description != "610 / 760 credits" {
+		t.Errorf("bucket[0] = %+v", buckets[0])
+	}
+	// Earliest active reset must skip depleted 2026-12-16 23:00 UTC+8 and pick 2026-12-20 00:02 UTC+8 (2026-12-19T16:02:00Z).
+	if buckets[0].ResetTime != "2026-12-19T16:02:00Z" {
+		t.Errorf("overview ResetTime = %q, want 2026-12-19T16:02:00Z", buckets[0].ResetTime)
+	}
+	if buckets[1].Window != "个人体验版" || buckets[1].Description != "500 / 500 credits" || buckets[1].RemainingFraction != 1 {
+		t.Errorf("bucket[1] = %+v", buckets[1])
+	}
+	if buckets[2].Window != "个人国内运营裂变包 (2)" || buckets[2].Description != "110 / 210 credits" {
+		t.Errorf("bucket[2] = %+v", buckets[2])
+	}
+	for _, b := range buckets {
+		if b.RemainingFraction <= 0 {
+			t.Errorf("unexpected zero-remaining bucket %+v that would flag healthy account as rate-limited", b)
 		}
 	}
 }
@@ -533,25 +582,18 @@ func TestEnterpriseFallbackUnlimited(t *testing.T) {
 	if resp.Subscription == nil || resp.Subscription.TierName != "Enterprise Unlimited" {
 		t.Errorf("Subscription = %+v", resp.Subscription)
 	}
-	if got := resp.Summary[1]; got.Key != "credits_used" || got.Value != 42.5 {
-		t.Errorf("credits_used = %+v", got)
+	if len(resp.Summary) != 1 || resp.Summary[0].Key != "credits_used" || resp.Summary[0].Value != 42.5 {
+		t.Errorf("Summary = %+v", resp.Summary)
 	}
-	if len(resp.Groups) < 2 || len(resp.Groups[0].Buckets) != 1 || len(resp.Groups[1].Buckets) != 1 {
+	if len(resp.Groups) != 1 || len(resp.Groups[0].Buckets) != 1 {
 		t.Fatalf("Groups = %+v", resp.Groups)
 	}
 	overview := resp.Groups[0].Buckets[0]
 	if overview.RemainingFraction != 1 {
 		t.Errorf("overview RemainingFraction = %v, want 1", overview.RemainingFraction)
 	}
-	if overview.Description != "Unlimited (42.50 credits used)" {
+	if overview.Description != "Unlimited (42.5 credits used)" {
 		t.Errorf("overview Description = %q", overview.Description)
-	}
-	pkgBucket := resp.Groups[1].Buckets[0]
-	if pkgBucket.RemainingFraction != 1 {
-		t.Errorf("package RemainingFraction = %v, want 1", pkgBucket.RemainingFraction)
-	}
-	if pkgBucket.Description != "Unlimited (42.50 credits used)" {
-		t.Errorf("package Description = %q", pkgBucket.Description)
 	}
 }
 
@@ -653,14 +695,14 @@ func TestEmptyPackagesStillValidResponse(t *testing.T) {
 	if resp.Subscription == nil || resp.Subscription.Plan != "WorkBuddy CN" {
 		t.Errorf("Subscription = %+v", resp.Subscription)
 	}
-	if len(resp.Summary) != 4 {
-		t.Errorf("Summary len = %d, want 4", len(resp.Summary))
+	if len(resp.Summary) != 1 || resp.Summary[0].Key != "credits_remaining" {
+		t.Errorf("Summary = %+v, want 1 credits_remaining metric", resp.Summary)
 	}
 	if len(resp.Groups) != 1 {
 		t.Fatalf("Groups len = %d, want 1", len(resp.Groups))
 	}
-	if resp.Groups[0].DisplayName != "Credits Overview" {
-		t.Errorf("Group DisplayName = %q", resp.Groups[0].DisplayName)
+	if resp.Groups[0].DisplayName != "" {
+		t.Errorf("Group DisplayName = %q, want empty", resp.Groups[0].DisplayName)
 	}
 	if len(resp.Groups[0].Buckets) != 1 {
 		t.Fatalf("Buckets = %d, want 1", len(resp.Groups[0].Buckets))
@@ -672,7 +714,7 @@ func TestEmptyPackagesStillValidResponse(t *testing.T) {
 	if b.ResetTime != "" {
 		t.Errorf("ResetTime = %q, want empty", b.ResetTime)
 	}
-	if b.Description != "0.00 / 0.00 credits remaining" {
+	if b.Description != "0 / 0 credits" {
 		t.Errorf("Description = %q", b.Description)
 	}
 }
