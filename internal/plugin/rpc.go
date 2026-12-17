@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -143,13 +144,14 @@ type Runtime struct {
 	cfgMu sync.RWMutex
 	cfg   config.Config
 
-	host       *hostclient.Client
-	oauth      *oauth.Provider
-	models     *models.Catalog
-	executor   *executor.Executor
-	quota      *quota.Provider
-	scheduler  *scheduler.Scheduler
-	management *management.Handler
+	host              *hostclient.Client
+	oauth             *oauth.Provider
+	models            *models.Catalog
+	executor          *executor.Executor
+	quota             *quota.Provider
+	scheduler         *scheduler.Scheduler
+	management        *management.Handler
+	hostSchemaVersion atomic.Uint32
 
 	shutdownOnce sync.Once
 }
@@ -431,11 +433,12 @@ func (r *Runtime) handleRegister(raw []byte) (rpcRegistration, error) {
 	r.cfg = cfg
 	r.cfgMu.Unlock()
 
+	r.hostSchemaVersion.Store(req.SchemaVersion)
 	if r.scheduler != nil {
 		r.scheduler.Reconfigure(cfg)
 		r.scheduler.Start()
 	}
-	return buildRegistration(), nil
+	return buildRegistration(req.SchemaVersion, r.logoResourcePath()), nil
 }
 
 func (r *Runtime) handleReconfigure(raw []byte) (rpcRegistration, error) {
@@ -451,13 +454,19 @@ func (r *Runtime) handleReconfigure(raw []byte) (rpcRegistration, error) {
 	r.cfg = cfg
 	r.cfgMu.Unlock()
 
+	schemaVersion := req.SchemaVersion
+	if schemaVersion > 0 {
+		r.hostSchemaVersion.Store(schemaVersion)
+	} else {
+		schemaVersion = r.hostSchemaVersion.Load()
+	}
 	if r.models != nil {
 		r.models.Invalidate()
 	}
 	if r.scheduler != nil {
 		r.scheduler.Reconfigure(cfg)
 	}
-	return buildRegistration(), nil
+	return buildRegistration(schemaVersion, r.logoResourcePath()), nil
 }
 
 func (r *Runtime) handleQuiesce() (rpcEmptyResponse, error) {
@@ -476,14 +485,28 @@ func (r *Runtime) handleQuiesce() (rpcEmptyResponse, error) {
 	return rpcEmptyResponse{}, nil
 }
 
+func (r *Runtime) logoResourcePath() string {
+	if r != nil && r.management != nil {
+		if id := strings.TrimSpace(r.management.PluginID()); id != "" {
+			return "/v0/resource/plugins/" + id + "/logo.svg"
+		}
+	}
+	return management.LogoResourcePath
+}
+
 func (r *Runtime) handleAuthIdentifier() rpcIdentifierResponse {
 	apiEntries := r.oauth.AuthEntries()
+	logoPath := r.logoResourcePath()
 	entries := make([]rpcAuthProviderEntry, 0, len(apiEntries))
 	for _, e := range apiEntries {
+		logo := e.Logo
+		if logo == "" || logo == management.LogoResourcePath {
+			logo = logoPath
+		}
 		entries = append(entries, rpcAuthProviderEntry{
 			Identifier: e.Identifier,
 			Name:       e.Name,
-			Logo:       e.Logo,
+			Logo:       logo,
 		})
 	}
 	return rpcIdentifierResponse{
@@ -494,15 +517,25 @@ func (r *Runtime) handleAuthIdentifier() rpcIdentifierResponse {
 	}
 }
 
-func buildRegistration() rpcRegistration {
+func negotiateSchemaVersion(hostSchemaVersion uint32) uint32 {
+	if hostSchemaVersion > 0 && hostSchemaVersion < pluginabi.SchemaVersion {
+		return hostSchemaVersion
+	}
+	return pluginabi.SchemaVersion
+}
+
+func buildRegistration(hostSchemaVersion uint32, logoPath string) rpcRegistration {
+	if strings.TrimSpace(logoPath) == "" {
+		logoPath = management.LogoResourcePath
+	}
 	return rpcRegistration{
-		SchemaVersion: pluginabi.SchemaVersion,
+		SchemaVersion: negotiateSchemaVersion(hostSchemaVersion),
 		Metadata: pluginapi.Metadata{
 			Name:             pluginName,
 			Version:          Version,
 			Author:           pluginAuthor,
 			GitHubRepository: pluginRepo,
-			Logo:             management.LogoResourcePath,
+			Logo:             logoPath,
 			ConfigFields:     config.ConfigFields(),
 		},
 		Capabilities: rpcCapabilities{

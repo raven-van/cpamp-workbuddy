@@ -187,6 +187,7 @@ func (h *Handler) RegisterManagement(_ context.Context, req pluginapi.Management
 		{Method: http.MethodPost, Path: prefix + "/tasks/" + TaskActivity, Handler: h},
 		{Method: http.MethodPost, Path: prefix + "/tasks/" + TaskTravel, Handler: h},
 		{Method: http.MethodPost, Path: prefix + "/tasks/" + TaskExperimental, Handler: h},
+		{Method: http.MethodGet, Path: "/v0/management/cpamp-ext/" + pluginID + "/manifest", Handler: h},
 	}
 	resources := []pluginapi.ResourceRoute{
 		{
@@ -197,6 +198,12 @@ func (h *Handler) RegisterManagement(_ context.Context, req pluginapi.Management
 		},
 		{
 			Path:        "/logo.svg",
+			Menu:        "",
+			Description: "",
+			Handler:     h,
+		},
+		{
+			Path:        "/account-tab.html",
 			Menu:        "",
 			Description: "",
 			Handler:     h,
@@ -217,7 +224,7 @@ func (h *Handler) HandleManagement(ctx context.Context, req pluginapi.Management
 	}
 	path := normalizeRequestPath(req.Path)
 
-	// Resource routes: /v0/resource/plugins/<pluginID>/{status,logo.svg} (GET only).
+	// Resource routes: /v0/resource/plugins/<pluginID>/{status,logo.svg,account-tab.html} (GET only).
 	if resourceID, rest, ok := splitResourcePath(path); ok {
 		if method != http.MethodGet {
 			return jsonError(http.StatusMethodNotAllowed, "method not allowed"), nil
@@ -235,9 +242,32 @@ func (h *Handler) HandleManagement(ctx context.Context, req pluginapi.Management
 				return htmlResponse(http.StatusOK, body), nil
 			case "/logo.svg":
 				return svgResponse(http.StatusOK, logoSVGBytes), nil
+			case "/account-tab.html":
+				if h.backend == nil {
+					return jsonError(http.StatusServiceUnavailable, "backend unavailable"), nil
+				}
+				body, errRender := h.renderAccountTabPage(ctx, req)
+				if errRender != nil {
+					return jsonError(http.StatusInternalServerError, "failed to render account tab"), nil
+				}
+				return htmlResponse(http.StatusOK, body), nil
 			}
 		}
 		return jsonError(http.StatusNotFound, "not found"), nil
+	}
+
+	// CPAMP extension routes: /v0/management/cpamp-ext/<pluginID>/manifest.
+	if extPluginID, rest, ok := splitCPAMPExtPath(path); ok {
+		if extPluginID != h.PluginID() && extPluginID != DefaultPluginID {
+			return jsonError(http.StatusNotFound, "not found"), nil
+		}
+		if rest != "/manifest" {
+			return jsonError(http.StatusNotFound, "not found"), nil
+		}
+		if method != http.MethodGet {
+			return jsonError(http.StatusMethodNotAllowed, "method not allowed"), nil
+		}
+		return manifestJSONResponse(h.PluginID()), nil
 	}
 
 	// Management API: /v0/management/<pluginID>/...
@@ -357,6 +387,28 @@ func splitManagementPath(path string) (pluginID, rest string, ok bool) {
 		return "", "", false
 	}
 	tail := strings.TrimPrefix(path, managementBasePath)
+	idx := strings.IndexByte(tail, '/')
+	if idx <= 0 {
+		return "", "", false
+	}
+	pluginID = tail[:idx]
+	rest = tail[idx:]
+	if rest == "" {
+		rest = "/"
+	}
+	return pluginID, rest, true
+}
+
+// splitCPAMPExtPath parses /v0/management/cpamp-ext/<pluginID>/<rest>. It only
+// matches paths under the cpamp-ext namespace so other management routes are
+// never intercepted, and a bare /v0/management/cpamp-ext without a plugin ID is
+// not treated as a manifest route.
+func splitCPAMPExtPath(path string) (pluginID, rest string, ok bool) {
+	const extBasePath = managementBasePath + "cpamp-ext/"
+	if !strings.HasPrefix(path, extBasePath) {
+		return "", "", false
+	}
+	tail := strings.TrimPrefix(path, extBasePath)
 	idx := strings.IndexByte(tail, '/')
 	if idx <= 0 {
 		return "", "", false

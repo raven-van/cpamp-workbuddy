@@ -3,7 +3,7 @@ module github.com/raven-van/cpamp-workbuddy
 go 1.26.11
 
 require (
-	github.com/router-for-me/CLIProxyAPI/v8 v8.1.28
+	github.com/router-for-me/CLIProxyAPI/v8 v8.1.29
 	gopkg.in/yaml.v3 v3.0.1
 )
 

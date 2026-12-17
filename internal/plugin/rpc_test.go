@@ -486,8 +486,106 @@ func TestRPCIdentifiersModelsExecutorQuotaManagement(t *testing.T) {
 	if abiErr != nil {
 		t.Fatalf("management.register failed: %+v", abiErr)
 	}
-	if len(mgmtReg.Routes) == 0 || len(mgmtReg.Resources) != 2 {
+	if len(mgmtReg.Routes) != 9 || len(mgmtReg.Resources) != 3 {
 		t.Fatalf("unexpected management.register: routes=%d resources=%d", len(mgmtReg.Routes), len(mgmtReg.Resources))
+	}
+	foundManifestRoute := false
+	for _, route := range mgmtReg.Routes {
+		if route.Method == http.MethodGet && route.Path == "/v0/management/cpamp-ext/wb-custom/manifest" {
+			foundManifestRoute = true
+			break
+		}
+	}
+	if !foundManifestRoute {
+		t.Fatalf("management.register missing manifest route: %+v", mgmtReg.Routes)
+	}
+	resourceMenus := map[string]string{}
+	for _, res := range mgmtReg.Resources {
+		resourceMenus[res.Path] = res.Menu
+	}
+	if resourceMenus["/status"] == "" {
+		t.Fatalf("expected non-empty Menu for /status resource, got %+v", resourceMenus)
+	}
+	if menu, ok := resourceMenus["/logo.svg"]; !ok || menu != "" {
+		t.Fatalf("expected /logo.svg resource with empty Menu, got ok=%v menu=%q", ok, menu)
+	}
+	if menu, ok := resourceMenus["/account-tab.html"]; !ok || menu != "" {
+		t.Fatalf("expected /account-tab.html resource with empty Menu, got ok=%v menu=%q", ok, menu)
+	}
+
+	manifestResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
+		"Method": http.MethodGet,
+		"Path":   "/v0/management/cpamp-ext/wb-custom/manifest",
+	})
+	if abiErr != nil || manifestResp.StatusCode != http.StatusOK {
+		t.Fatalf("management manifest failed: status=%d err=%+v", manifestResp.StatusCode, abiErr)
+	}
+	if got := manifestResp.Headers.Get("Content-Type"); got != "application/json; charset=utf-8" {
+		t.Fatalf("manifest Content-Type = %q, want application/json; charset=utf-8", got)
+	}
+	if got := manifestResp.Headers.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("manifest Cache-Control = %q, want no-store", got)
+	}
+	var manifest struct {
+		SchemaVersion int `json:"schemaVersion"`
+		UI            struct {
+			NativeKit bool   `json:"nativeKit"`
+			Shell     string `json:"shell"`
+		} `json:"ui"`
+		Providers map[string]struct {
+			Logo  string `json:"logo"`
+			OAuth struct {
+				SupportsCallback bool `json:"supportsCallback"`
+			} `json:"oauth"`
+		} `json:"providers"`
+		DrawerTabs []struct {
+			Entry string `json:"entry"`
+		} `json:"drawerTabs"`
+	}
+	if err := json.Unmarshal(manifestResp.Body, &manifest); err != nil {
+		t.Fatalf("decode manifest: %v (body=%s)", err, string(manifestResp.Body))
+	}
+	if manifest.SchemaVersion != 1 || !manifest.UI.NativeKit || manifest.UI.Shell != "contained" {
+		t.Fatalf("unexpected manifest header: %+v", manifest)
+	}
+	if got := manifest.Providers[region.ProviderCN].Logo; got != "/v0/resource/plugins/wb-custom/logo.svg" {
+		t.Fatalf("manifest CN logo = %q", got)
+	}
+	if manifest.Providers[region.ProviderGlobal].OAuth.SupportsCallback {
+		t.Fatal("manifest Global provider must set oauth.supportsCallback=false")
+	}
+	if len(manifest.DrawerTabs) == 0 || manifest.DrawerTabs[0].Entry != "/v0/resource/plugins/wb-custom/account-tab.html" {
+		t.Fatalf("unexpected manifest drawerTabs: %+v", manifest.DrawerTabs)
+	}
+
+	tabResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
+		"Method": http.MethodGet,
+		"Path":   "/v0/resource/plugins/wb-custom/account-tab.html",
+	})
+	if abiErr != nil || tabResp.StatusCode != http.StatusOK {
+		t.Fatalf("resource account-tab.html failed: status=%d err=%+v", tabResp.StatusCode, abiErr)
+	}
+	if got := tabResp.Headers.Get("Content-Type"); got != "text/html; charset=utf-8" {
+		t.Fatalf("account-tab Content-Type = %q, want text/html; charset=utf-8", got)
+	}
+	if got := tabResp.Headers.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("account-tab Cache-Control = %q, want no-store", got)
+	}
+	tabBody := string(tabResp.Body)
+	for _, want := range []string{
+		`data-cpamp-ui="native"`,
+		"cpamp:plugin-host-context",
+		"cpamp:plugin-action",
+		"cpamp:plugin-resize",
+		"cpamp:plugin-ready",
+		"workbuddy-cn-uid-cn-123456.json",
+	} {
+		if !strings.Contains(tabBody, want) {
+			t.Fatalf("account-tab HTML missing %q", want)
+		}
+	}
+	if strings.Contains(tabBody, "at-cn-secret") {
+		t.Fatal("account-tab HTML leaked raw access token")
 	}
 
 	logoResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
@@ -518,14 +616,149 @@ func TestRPCIdentifiersModelsExecutorQuotaManagement(t *testing.T) {
 		t.Fatalf("resource status page failed: %+v err=%+v", htmlResp, abiErr)
 	}
 	htmlBody := string(htmlResp.Body)
-	if !strings.Contains(htmlBody, "cpamp:plugin-theme") || strings.Contains(htmlBody, "at-cn-secret") {
-		t.Fatalf("unexpected SSR HTML content")
+	for _, want := range []string{
+		"cpamp:plugin-theme",
+		`data-cpamp-ui="native"`,
+		"cpamp:plugin-host-context",
+		"cpamp:plugin-ready",
+	} {
+		if !strings.Contains(htmlBody, want) {
+			t.Fatalf("SSR HTML missing %q", want)
+		}
+	}
+	if strings.Contains(htmlBody, "at-cn-secret") {
+		t.Fatal("SSR HTML leaked raw access token")
 	}
 
 	// Unknown method returns unknown_method error envelope.
 	_, unkErr := callRPC[map[string]any](t, rt, "nonexistent.method", map[string]any{})
 	if unkErr == nil || unkErr.Code != "unknown_method" {
 		t.Fatalf("expected unknown_method error, got %+v", unkErr)
+	}
+}
+
+func TestRPCSchemaVersionNegotiationAndDynamicLogo(t *testing.T) {
+	host := newFakeHost()
+	rt := wbplugin.New(hostclient.New(host))
+	defer rt.Shutdown()
+
+	type regResp struct {
+		SchemaVersion uint32             `json:"schema_version"`
+		Metadata      pluginapi.Metadata `json:"metadata"`
+	}
+	type authIDResp struct {
+		Identifier string `json:"identifier"`
+		Entries    []struct {
+			Identifier string `json:"identifier"`
+			Logo       string `json:"logo"`
+		} `json:"entries"`
+	}
+
+	cases := []struct {
+		name       string
+		reqSchema  uint32
+		omitSchema bool
+		wantSchema uint32
+	}{
+		{name: "current", reqSchema: pluginabi.SchemaVersion, wantSchema: pluginabi.SchemaVersion},
+		{name: "cpa-v8.1.28", reqSchema: 13, wantSchema: 13},
+		{name: "multi-auth-providers", reqSchema: pluginabi.SchemaVersionMultiAuthProviders, wantSchema: pluginabi.SchemaVersionMultiAuthProviders},
+		{name: "omitted", omitSchema: true, wantSchema: pluginabi.SchemaVersion},
+		{name: "future-cpa", reqSchema: 99, wantSchema: pluginabi.SchemaVersion},
+	}
+	const defaultLogo = "/v0/resource/plugins/workbuddy/logo.svg"
+	for _, tc := range cases {
+		req := map[string]any{
+			"config_yaml": []byte("enabled: true\nscheduler_enabled: false\n"),
+		}
+		if !tc.omitSchema {
+			req["schema_version"] = tc.reqSchema
+		}
+		reg, abiErr := callRPC[regResp](t, rt, pluginabi.MethodPluginRegister, req)
+		if abiErr != nil {
+			t.Fatalf("%s: plugin.register failed: %+v", tc.name, abiErr)
+		}
+		if reg.SchemaVersion != tc.wantSchema {
+			t.Fatalf("%s: schema_version = %d, want %d", tc.name, reg.SchemaVersion, tc.wantSchema)
+		}
+		if reg.Metadata.Logo != defaultLogo {
+			t.Fatalf("%s: metadata.logo = %q, want %q", tc.name, reg.Metadata.Logo, defaultLogo)
+		}
+		authIDs, abiErr := callRPC[authIDResp](t, rt, pluginabi.MethodAuthIdentifier, map[string]any{})
+		if abiErr != nil {
+			t.Fatalf("%s: auth.identifier failed: %+v", tc.name, abiErr)
+		}
+		if len(authIDs.Entries) != 2 {
+			t.Fatalf("%s: expected 2 auth entries, got %+v", tc.name, authIDs.Entries)
+		}
+		for _, entry := range authIDs.Entries {
+			if entry.Logo != defaultLogo {
+				t.Fatalf("%s: auth identifier entry %q logo = %q, want %q", tc.name, entry.Identifier, entry.Logo, defaultLogo)
+			}
+		}
+	}
+
+	// Registering management with a custom ResourceBasePath must switch the
+	// plugin metadata and auth provider entry logos to the dynamic plugin path.
+	_, abiErr := callRPC[struct {
+		Routes    []pluginapi.ManagementRoute `json:"routes"`
+		Resources []pluginapi.ResourceRoute   `json:"resources"`
+	}](t, rt, pluginabi.MethodManagementRegister, pluginapi.ManagementRegistrationRequest{
+		BasePath:         "/v0/management",
+		ResourceBasePath: "/v0/resource/plugins/wb-custom",
+	})
+	if abiErr != nil {
+		t.Fatalf("management.register failed: %+v", abiErr)
+	}
+
+	// Reconfigure with omitted schema_version after registering on CPA v8.1.28
+	// (schema 13) must retain the negotiated host schema version instead of
+	// jumping up to pluginabi.SchemaVersion.
+	_, abiErr = callRPC[regResp](t, rt, pluginabi.MethodPluginRegister, map[string]any{
+		"config_yaml":    []byte("enabled: true\nscheduler_enabled: false\n"),
+		"schema_version": uint32(13),
+	})
+	if abiErr != nil {
+		t.Fatalf("register schema 13 failed: %+v", abiErr)
+	}
+	const customLogo = "/v0/resource/plugins/wb-custom/logo.svg"
+	reconfOmitted, abiErr := callRPC[regResp](t, rt, pluginabi.MethodPluginReconfigure, map[string]any{
+		"config_yaml": []byte("enabled: true\nscheduler_enabled: false\n"),
+	})
+	if abiErr != nil {
+		t.Fatalf("plugin.reconfigure (omitted schema) failed: %+v", abiErr)
+	}
+	if reconfOmitted.SchemaVersion != 13 {
+		t.Fatalf("reconfigure with omitted schema_version = %d, want 13", reconfOmitted.SchemaVersion)
+	}
+	if reconfOmitted.Metadata.Logo != customLogo {
+		t.Fatalf("reconfigure metadata.logo = %q, want %q", reconfOmitted.Metadata.Logo, customLogo)
+	}
+
+	reconf, abiErr := callRPC[regResp](t, rt, pluginabi.MethodPluginReconfigure, map[string]any{
+		"config_yaml":    []byte("enabled: true\nscheduler_enabled: false\n"),
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if abiErr != nil {
+		t.Fatalf("plugin.reconfigure failed: %+v", abiErr)
+	}
+	if reconf.SchemaVersion != pluginabi.SchemaVersion {
+		t.Fatalf("reconfigure schema_version = %d, want %d", reconf.SchemaVersion, pluginabi.SchemaVersion)
+	}
+	if reconf.Metadata.Logo != customLogo {
+		t.Fatalf("reconfigure metadata.logo = %q, want %q", reconf.Metadata.Logo, customLogo)
+	}
+	authIDs, abiErr := callRPC[authIDResp](t, rt, pluginabi.MethodAuthIdentifier, map[string]any{})
+	if abiErr != nil {
+		t.Fatalf("auth.identifier failed: %+v", abiErr)
+	}
+	if len(authIDs.Entries) != 2 {
+		t.Fatalf("expected 2 auth entries, got %+v", authIDs.Entries)
+	}
+	for _, entry := range authIDs.Entries {
+		if entry.Logo != customLogo {
+			t.Fatalf("auth identifier entry %q logo = %q, want %q", entry.Identifier, entry.Logo, customLogo)
+		}
 	}
 }
 

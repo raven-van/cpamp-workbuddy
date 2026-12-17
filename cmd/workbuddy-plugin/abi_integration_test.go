@@ -328,6 +328,56 @@ func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 		t.Fatalf("unexpected SSR HTML response: status=%d", mResp.StatusCode)
 	}
 
+	// CPAMP v2 Tier 2 manifest across the real compiled .so C-ABI boundary.
+	manifestEnv := callLoadedPlugin(t, loaded, pluginabi.MethodManagementHandle, map[string]any{
+		"Method": http.MethodGet,
+		"Path":   "/v0/management/cpamp-ext/workbuddy/manifest",
+	})
+	if !manifestEnv.OK {
+		t.Fatalf("management.handle manifest failed: %+v", manifestEnv.Error)
+	}
+	var manifestResp pluginapi.ManagementResponse
+	if err := json.Unmarshal(manifestEnv.Result, &manifestResp); err != nil {
+		t.Fatalf("decode manifest response: %v", err)
+	}
+	if manifestResp.StatusCode != http.StatusOK {
+		t.Fatalf("manifest status = %d, want 200", manifestResp.StatusCode)
+	}
+	if !strings.Contains(manifestResp.Headers.Get("Content-Type"), "application/json") {
+		t.Fatalf("manifest Content-Type = %q, want application/json", manifestResp.Headers.Get("Content-Type"))
+	}
+	manifestBody := string(manifestResp.Body)
+	if !strings.Contains(manifestBody, `"schemaVersion":1`) ||
+		!strings.Contains(manifestBody, `"/v0/resource/plugins/workbuddy/account-tab.html"`) {
+		t.Fatalf("unexpected manifest body: %s", manifestBody)
+	}
+
+	// CPAMP v2 Tier 2 account-tab drawer page across the C-ABI boundary.
+	tabEnv := callLoadedPlugin(t, loaded, pluginabi.MethodManagementHandle, map[string]any{
+		"Method": http.MethodGet,
+		"Path":   "/v0/resource/plugins/workbuddy/account-tab.html",
+	})
+	if !tabEnv.OK {
+		t.Fatalf("management.handle account-tab.html failed: %+v", tabEnv.Error)
+	}
+	var tabResp pluginapi.ManagementResponse
+	if err := json.Unmarshal(tabEnv.Result, &tabResp); err != nil {
+		t.Fatalf("decode account-tab response: %v", err)
+	}
+	if tabResp.StatusCode != http.StatusOK {
+		t.Fatalf("account-tab status = %d, want 200", tabResp.StatusCode)
+	}
+	if !strings.Contains(tabResp.Headers.Get("Content-Type"), "text/html") {
+		t.Fatalf("account-tab Content-Type = %q, want text/html", tabResp.Headers.Get("Content-Type"))
+	}
+	tabBody := string(tabResp.Body)
+	if !strings.Contains(tabBody, `data-cpamp-ui="native"`) || !strings.Contains(tabBody, "cpamp:plugin-action") {
+		t.Fatalf("account-tab HTML missing native shell markers")
+	}
+	if strings.Contains(tabBody, "at-cn-abi-test") {
+		t.Fatal("account-tab HTML leaked raw access token across C-ABI")
+	}
+
 	// 7. plugin.quiesce
 	qscEnv := callLoadedPlugin(t, loaded, pluginabi.MethodPluginQuiesce, map[string]any{})
 	if !qscEnv.OK {

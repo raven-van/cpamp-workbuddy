@@ -242,3 +242,32 @@ func TestConfigFields(t *testing.T) {
 		t.Errorf("ua_style enum values = %v", ua.EnumValues)
 	}
 }
+
+// TestConfigFieldsSecretMaskingHygiene guards against future non-secret config
+// fields accidentally triggering CPAMP's secret-masking heuristic in the plugin
+// config drawer, which matches on ConfigField.Name. All WorkBuddy plugin
+// settings are non-secret; credentials live only in region-tagged auth files
+// managed by CPA.
+func TestConfigFieldsSecretMaskingHygiene(t *testing.T) {
+	secretTokens := []string{
+		"secret",
+		"token",
+		"password",
+		"api_key",
+		"access_key",
+		"private_key",
+		"cookie",
+		"jwt",
+		"bearer",
+		"credential",
+		"dsn",
+	}
+	for _, f := range ConfigFields() {
+		lowerName := strings.ToLower(f.Name)
+		for _, token := range secretTokens {
+			if strings.Contains(lowerName, token) {
+				t.Errorf("field %q name contains secret-masking token %q; CPAMP would mask this non-secret field", f.Name, token)
+			}
+		}
+	}
+}

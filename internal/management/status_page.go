@@ -153,7 +153,7 @@ func (h *Handler) renderStatusPage(ctx context.Context, req pluginapi.Management
 	for _, a := range accounts {
 		stText := "Active"
 		stKey := "status.active"
-		stClass := "badge-ok"
+		stClass := "cpamp-badge-success badge-ok"
 		if a.Disabled {
 			stText = "Disabled"
 			stKey = "status.disabled"
@@ -161,7 +161,7 @@ func (h *Handler) renderStatusPage(ctx context.Context, req pluginapi.Management
 		} else if a.ExpiresAt > 0 && time.Unix(a.ExpiresAt, 0).Before(now) {
 			stText = "Expired"
 			stKey = "status.expired"
-			stClass = "badge-err"
+			stClass = "cpamp-badge-danger badge-err"
 		}
 		var expiry time.Time
 		if a.ExpiresAt > 0 {
@@ -206,7 +206,7 @@ func (h *Handler) renderStatusPage(ctx context.Context, req pluginapi.Management
 		next := status.NextRuns[name]
 		stText := "Scheduled"
 		stKey := "status.scheduled"
-		stClass := "badge-info"
+		stClass := "cpamp-badge-info badge-info"
 		if next.IsZero() {
 			stText = "Idle"
 			stKey = "status.idle"
@@ -233,16 +233,16 @@ func (h *Handler) renderStatusPage(ctx context.Context, req pluginapi.Management
 		}
 		stText := "Succeeded"
 		stKey := "status.ok"
-		stClass := "badge-ok"
+		stClass := "cpamp-badge-success badge-ok"
 		switch {
 		case rec.Error != "" || (rec.Failed > 0 && rec.Succeeded == 0):
 			stText = "Failed"
 			stKey = "status.failed"
-			stClass = "badge-err"
+			stClass = "cpamp-badge-danger badge-err"
 		case rec.Failed > 0:
 			stText = "Partial"
 			stKey = "status.partial"
-			stClass = "badge-warn"
+			stClass = "cpamp-badge-warning badge-warn"
 		case rec.Succeeded == 0 && rec.Skipped > 0:
 			stText = "Skipped"
 			stKey = "status.skipped"
@@ -283,7 +283,7 @@ func formatTimeOrDash(t time.Time) string {
 // assets, zero browser storage access, anti-flash theme reveal, native CPAMP
 // design tokens, and browser/host-synced i18n (zh-CN / zh-TW / en).
 var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doctype html>
-<html lang="{{.Lang}}" data-theme="light"{{if .ExplicitLang}} data-explicit-lang="1"{{end}}>
+<html lang="{{.Lang}}" data-cpamp-ui="native" data-cpamp-shell="contained" data-theme="light"{{if .ExplicitLang}} data-explicit-lang="1"{{end}}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -302,15 +302,20 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     --app-bg-ambient-image: radial-gradient(900px circle at 12% -10%, rgba(59, 130, 246, 0.12), transparent 55%),
       radial-gradient(760px circle at 92% 4%, rgba(14, 200, 169, 0.10), transparent 50%);
     --app-surface: rgba(255, 255, 255, 0.92);
+    --app-surface-strong: rgba(255, 255, 255, 0.98);
     --app-surface-muted: rgba(248, 250, 252, 0.9);
     --app-text-primary: #1e293b;
     --app-text-regular: #475569;
     --app-text-muted: #64748b;
+    --text-primary: var(--app-text-primary);
+    --text-secondary: var(--app-text-regular);
     --app-border: rgba(15, 23, 42, 0.08);
     --app-border-strong: rgba(15, 23, 42, 0.14);
+    --border-color: var(--app-border);
     --app-shadow: 0 1px 3px rgba(15, 23, 42, 0.04), 0 4px 16px rgba(15, 23, 42, 0.03);
     --app-radius-md: 12px;
     --app-radius-sm: 8px;
+    --glass-backdrop-filter: blur(18px) saturate(160%);
     --accent-color: #2563eb;
     --brand-color: #0ec8a9;
     --ok-bg: rgba(16, 185, 129, 0.12);
@@ -333,12 +338,16 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
       --app-bg-ambient-image: radial-gradient(860px circle at 12% -10%, rgba(59, 130, 246, 0.12), transparent 55%),
         radial-gradient(720px circle at 92% 4%, rgba(14, 200, 169, 0.08), transparent 52%);
       --app-surface: rgba(20, 20, 22, 0.92);
+      --app-surface-strong: rgba(24, 24, 27, 0.98);
       --app-surface-muted: rgba(30, 30, 34, 0.88);
       --app-text-primary: #f1f5f9;
       --app-text-regular: #cbd5e1;
       --app-text-muted: #94a3b8;
+      --text-primary: var(--app-text-primary);
+      --text-secondary: var(--app-text-regular);
       --app-border: rgba(255, 255, 255, 0.08);
       --app-border-strong: rgba(255, 255, 255, 0.16);
+      --border-color: var(--app-border);
       --app-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
       --ok-bg: rgba(16, 185, 129, 0.18);
       --ok-fg: #34d399;
@@ -358,12 +367,16 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     --app-bg-ambient-image: radial-gradient(860px circle at 12% -10%, rgba(59, 130, 246, 0.12), transparent 55%),
       radial-gradient(720px circle at 92% 4%, rgba(14, 200, 169, 0.08), transparent 52%);
     --app-surface: rgba(20, 20, 22, 0.92);
+    --app-surface-strong: rgba(24, 24, 27, 0.98);
     --app-surface-muted: rgba(30, 30, 34, 0.88);
     --app-text-primary: #f1f5f9;
     --app-text-regular: #cbd5e1;
     --app-text-muted: #94a3b8;
+    --text-primary: var(--app-text-primary);
+    --text-secondary: var(--app-text-regular);
     --app-border: rgba(255, 255, 255, 0.08);
     --app-border-strong: rgba(255, 255, 255, 0.16);
+    --border-color: var(--app-border);
     --app-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
     --ok-bg: rgba(16, 185, 129, 0.18);
     --ok-fg: #34d399;
@@ -376,6 +389,12 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     --muted-bg: rgba(148, 163, 184, 0.16);
     --muted-fg: #94a3b8;
   }
+  html[data-theme="light"] {
+    color-scheme: light;
+  }
+  html[data-visual-effects="reduced"] {
+    --glass-backdrop-filter: none;
+  }
   * { box-sizing: border-box; }
   html, body {
     margin: 0;
@@ -384,11 +403,28 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     background-color: var(--app-bg);
     background-image: var(--app-bg-ambient-image);
     background-attachment: fixed;
-    color: var(--app-text-primary);
+    color: var(--text-primary, var(--app-text-primary));
     font-family: var(--font-sans);
     font-size: 14px;
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
+  }
+  html[data-cpamp-plugin-host],
+  html[data-cpamp-plugin-host] body,
+  html.wb-embedded,
+  html.wb-embedded body {
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
+    background-attachment: scroll;
+  }
+  html[data-cpamp-plugin-host][data-theme="light"],
+  html.wb-embedded[data-theme="light"] {
+    color-scheme: light;
+  }
+  html[data-cpamp-plugin-host][data-theme="dark"],
+  html.wb-embedded[data-theme="dark"] {
+    color-scheme: dark;
   }
   html.wb-await-theme body {
     opacity: 0;
@@ -401,6 +437,13 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     max-width: 1240px;
     margin: 0 auto;
     padding: 20px 24px 36px;
+  }
+  html[data-cpamp-plugin-host] .wb-wrap,
+  html.wb-embedded .wb-wrap {
+    padding: 16px 20px 28px;
+  }
+  html.wb-native-kit .wb-wrap {
+    padding: 0;
   }
   .wb-header {
     display: flex;
@@ -428,7 +471,7 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     line-height: 1.25;
   }
   .wb-sub {
-    color: var(--app-text-muted);
+    color: var(--text-secondary, var(--app-text-regular));
     font-size: 12px;
     margin-top: 2px;
   }
@@ -442,15 +485,16 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     display: inline-flex;
     align-items: center;
     background: var(--app-surface);
-    border: 1px solid var(--app-border);
+    border: 1px solid var(--border-color, var(--app-border));
     border-radius: 999px;
     padding: 2px;
     gap: 2px;
   }
-  .wb-lang-btn {
+  .wb-lang-btn,
+  .cpamp-btn.wb-lang-btn {
     border: 0;
     background: transparent;
-    color: var(--app-text-muted);
+    color: var(--text-secondary, var(--app-text-regular));
     font-family: inherit;
     font-size: 11px;
     font-weight: 500;
@@ -459,10 +503,12 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     cursor: pointer;
     line-height: 1.3;
   }
-  .wb-lang-btn:hover {
-    color: var(--app-text-primary);
+  .wb-lang-btn:hover,
+  .cpamp-btn.wb-lang-btn:hover {
+    color: var(--text-primary, var(--app-text-primary));
   }
-  .wb-lang-btn.is-active {
+  .wb-lang-btn.is-active,
+  .cpamp-btn.wb-lang-btn.is-active {
     background: var(--info-bg);
     color: var(--info-fg);
     font-weight: 600;
@@ -473,15 +519,28 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     gap: 12px;
     margin-bottom: 16px;
   }
-  .wb-card {
+  .wb-card,
+  .cpamp-card.wb-card,
+  .cpamp-card.wb-section {
     background: var(--app-surface);
-    border: 1px solid var(--app-border);
+    border: 1px solid var(--border-color, var(--app-border));
     border-radius: var(--app-radius-md);
     box-shadow: var(--app-shadow);
     padding: 15px 18px;
   }
+  .cpamp-card,
+  .wb-card {
+    -webkit-backdrop-filter: var(--glass-backdrop-filter);
+    backdrop-filter: var(--glass-backdrop-filter);
+  }
+  html[data-visual-effects="reduced"] .cpamp-card,
+  html[data-visual-effects="reduced"] .wb-card {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: var(--app-surface-strong, var(--app-surface));
+  }
   .wb-metric-label {
-    color: var(--app-text-muted);
+    color: var(--text-secondary, var(--app-text-regular));
     font-size: 12px;
     font-weight: 500;
     margin-bottom: 6px;
@@ -511,7 +570,7 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     margin: 0;
     font-size: 14px;
     font-weight: 600;
-    color: var(--app-text-primary);
+    color: var(--text-primary, var(--app-text-primary));
   }
   .wb-table-wrap {
     overflow-x: auto;
@@ -525,11 +584,11 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
   th, td {
     text-align: left;
     padding: 10px 12px;
-    border-bottom: 1px solid var(--app-border);
+    border-bottom: 1px solid var(--border-color, var(--app-border));
     white-space: nowrap;
   }
   th {
-    color: var(--app-text-muted);
+    color: var(--text-secondary, var(--app-text-regular));
     font-weight: 600;
     font-size: 12px;
     background: var(--app-surface-muted);
@@ -560,19 +619,19 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
   .badge-info { background: var(--info-bg); color: var(--info-fg); }
   .badge-muted { background: var(--muted-bg); color: var(--muted-fg); }
   .wb-empty {
-    color: var(--app-text-muted);
+    color: var(--text-secondary, var(--app-text-regular));
     font-size: 13px;
     padding: 10px 2px;
   }
   .wb-note {
     margin-top: 8px;
-    color: var(--app-text-muted);
+    color: var(--text-secondary, var(--app-text-regular));
     font-size: 12px;
   }
 </style>
 </head>
 <body>
-<div class="wb-wrap">
+<main class="cpamp-page wb-wrap">
   <div class="wb-header">
     <div class="wb-brand">
       {{.LogoSVG}}
@@ -583,35 +642,35 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     </div>
     <div class="wb-header-right">
       {{if .SchedulerRunning}}
-        <span class="badge badge-ok" data-i18n="scheduler.running">Scheduler running</span>
+        <span class="cpamp-badge cpamp-badge-success badge badge-ok" data-i18n="scheduler.running">Scheduler running</span>
       {{else if .SchedulerEnabled}}
-        <span class="badge badge-warn" data-i18n="scheduler.idle">Scheduler idle</span>
+        <span class="cpamp-badge cpamp-badge-warning badge badge-warn" data-i18n="scheduler.idle">Scheduler idle</span>
       {{else}}
-        <span class="badge badge-muted" data-i18n="scheduler.disabled">Scheduler disabled</span>
+        <span class="cpamp-badge badge badge-muted" data-i18n="scheduler.disabled">Scheduler disabled</span>
       {{end}}
       {{if .ExperimentalEnabled}}
-        <span class="badge badge-warn" data-i18n="experimental.enabled">Experimental enabled</span>
+        <span class="cpamp-badge cpamp-badge-warning badge badge-warn" data-i18n="experimental.enabled">Experimental enabled</span>
       {{else}}
-        <span class="badge badge-muted" data-i18n="experimental.disabled">Experimental disabled</span>
+        <span class="cpamp-badge badge badge-muted" data-i18n="experimental.disabled">Experimental disabled</span>
       {{end}}
       <div class="wb-lang-switch" role="group" aria-label="Language">
-        <button type="button" class="wb-lang-btn" data-lang-set="zh-CN">简</button>
-        <button type="button" class="wb-lang-btn" data-lang-set="zh-TW">繁</button>
-        <button type="button" class="wb-lang-btn" data-lang-set="en">EN</button>
+        <button type="button" class="cpamp-btn wb-lang-btn" data-lang-set="zh-CN">简</button>
+        <button type="button" class="cpamp-btn wb-lang-btn" data-lang-set="zh-TW">繁</button>
+        <button type="button" class="cpamp-btn wb-lang-btn" data-lang-set="en">EN</button>
       </div>
     </div>
   </div>
 
   <div class="wb-grid">
-    <div class="wb-card">
+    <div class="cpamp-card wb-card">
       <div class="wb-metric-label" data-i18n="metric.cn">CN Accounts</div>
       <div class="wb-metric-val">{{.CNAccounts}}</div>
     </div>
-    <div class="wb-card">
+    <div class="cpamp-card wb-card">
       <div class="wb-metric-label" data-i18n="metric.global">Global Accounts</div>
       <div class="wb-metric-val">{{.GlobalAccounts}}</div>
     </div>
-    <div class="wb-card">
+    <div class="cpamp-card wb-card">
       <div class="wb-metric-label" data-i18n="metric.scheduler">Scheduler State</div>
       <div class="wb-metric-val wb-metric-val-sm">
         {{if .SchedulerEnabled}}<span data-i18n="state.enabled">Enabled</span>{{else}}<span data-i18n="state.disabled">Disabled</span>{{end}} / {{if .SchedulerRunning}}<span data-i18n="state.running">Running</span>{{else}}<span data-i18n="state.stopped">Stopped</span>{{end}}
@@ -619,7 +678,7 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     </div>
   </div>
 
-  <div class="wb-card wb-section">
+  <div class="cpamp-card wb-card wb-section">
     <div class="wb-section-head">
       <h2 data-i18n="section.accounts">Accounts &amp; Credits</h2>
     </div>
@@ -642,10 +701,10 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
         <tbody>
           {{range .Accounts}}
           <tr>
-            <td><span class="badge badge-info">{{.Region}}</span></td>
+            <td><span class="cpamp-badge cpamp-badge-info badge badge-info">{{.Region}}</span></td>
             <td>{{.Label}}</td>
             <td class="mono">{{.UID}}</td>
-            <td><span class="badge {{.StatusClass}}" data-i18n="{{.StatusKey}}">{{.Status}}</span>{{if .DisabledReason}} <span class="wb-sub">{{.DisabledReason}}</span>{{end}}</td>
+            <td><span class="cpamp-badge badge {{.StatusClass}}" data-i18n="{{.StatusKey}}">{{.Status}}</span>{{if .DisabledReason}} <span class="wb-sub">{{.DisabledReason}}</span>{{end}}</td>
             <td class="mono">{{.TokenExpiry}}</td>
             <td class="mono">{{.CreditsRemaining}}</td>
             <td class="mono">{{.CreditsTotal}}</td>
@@ -661,7 +720,7 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     {{end}}
   </div>
 
-  <div class="wb-card wb-section">
+  <div class="cpamp-card wb-card wb-section">
     <div class="wb-section-head">
       <h2 data-i18n="section.schedule">Upcoming Schedule</h2>
     </div>
@@ -680,7 +739,7 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
           <tr>
             <td class="mono">{{.Task}}</td>
             <td class="mono">{{.NextRun}}</td>
-            <td><span class="badge {{.StatusClass}}" data-i18n="{{.StatusKey}}">{{.Status}}</span></td>
+            <td><span class="cpamp-badge badge {{.StatusClass}}" data-i18n="{{.StatusKey}}">{{.Status}}</span></td>
           </tr>
           {{end}}
         </tbody>
@@ -691,7 +750,7 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     {{end}}
   </div>
 
-  <div class="wb-card wb-section">
+  <div class="cpamp-card wb-card wb-section">
     <div class="wb-section-head">
       <h2 data-i18n="section.history">Recent Task History</h2>
     </div>
@@ -716,7 +775,7 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
           <tr>
             <td class="mono">{{.Task}}</td>
             <td class="mono">{{.Trigger}}</td>
-            <td><span class="badge {{.StatusClass}}" data-i18n="{{.StatusKey}}">{{.Status}}</span>{{if .Error}} <span class="wb-sub">{{.Error}}</span>{{end}}</td>
+            <td><span class="cpamp-badge badge {{.StatusClass}}" data-i18n="{{.StatusKey}}">{{.Status}}</span>{{if .Error}} <span class="wb-sub">{{.Error}}</span>{{end}}</td>
             <td class="mono">{{.StartedAt}}</td>
             <td class="mono">{{.Duration}}</td>
             <td class="num">{{.Total}}</td>
@@ -734,7 +793,7 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
   </div>
 
   <div class="wb-note" data-i18n="footer.note">Read-only server-rendered view. Trigger manual tasks via the authenticated management API.</div>
-</div>
+</main>
 <script>
 (function () {
   var root = document.documentElement;
@@ -930,6 +989,43 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     }
   }
 
+  function applyTheme(theme) {
+    if (theme !== "dark" && theme !== "light") return;
+    root.setAttribute("data-theme", theme);
+    root.style.colorScheme = theme;
+  }
+
+  function applyDir(dir) {
+    if (dir !== "rtl" && dir !== "ltr") return;
+    root.setAttribute("dir", dir);
+  }
+
+  function applyVariables(variables) {
+    if (!variables || typeof variables !== "object") return;
+    var keys = Object.keys(variables);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      var v = variables[k];
+      if (/^--[a-zA-Z0-9_-]+$/.test(k) && typeof v === "string" && v.length < 256 && !/url\s*\(/i.test(v)) {
+        root.style.setProperty(k, v);
+      }
+    }
+  }
+
+  function applyVisualEffects(effects) {
+    if (effects === "reduced" || effects === true) {
+      root.setAttribute("data-visual-effects", "reduced");
+    } else if (effects === "normal" || effects === false) {
+      root.removeAttribute("data-visual-effects");
+    }
+  }
+  function syncNativeKitClass() {
+    if (document.getElementById("cpamp-plugin-native-ui")) {
+      root.classList.add("wb-native-kit");
+    }
+  }
+  syncNativeKitClass();
+
   var initialLang = root.getAttribute("lang") || "en";
   if (root.getAttribute("data-explicit-lang") !== "1") {
     var navLangs = (navigator.languages && navigator.languages.length) ? navigator.languages : [navigator.language];
@@ -951,37 +1047,75 @@ var statusPageTmpl = template.Must(template.New("workbuddy_status").Parse(`<!doc
     });
   }
 
+  var HOST_ORIGIN = (window.location && window.location.origin && window.location.origin !== "null") ? window.location.origin : "";
+  var POST_TARGET = HOST_ORIGIN || "*";
+  var IS_EMBEDDED = !!(window.parent && window.parent !== window);
+  if (IS_EMBEDDED) {
+    try {
+      window.parent.postMessage({ type: "cpamp:plugin-ready" }, POST_TARGET);
+    } catch (e) {}
+  }
+
   window.addEventListener("message", function (event) {
+    if (!IS_EMBEDDED) return;
     if (event.source !== window.parent) return;
+    if (HOST_ORIGIN && event.origin !== HOST_ORIGIN) return;
     var msg = event.data;
     if (!msg || typeof msg !== "object") return;
-    if (msg.type === "cpamp:plugin-locale") {
-      if (msg.locale || msg.language) applyLocale(msg.locale || msg.language);
+
+    if (msg.type === "cpamp:plugin-host-context") {
+      if (msg.version !== 1) return;
+      applyTheme(msg.theme);
+      if (msg.dir === "rtl" || msg.dir === "ltr") {
+        applyDir(msg.dir);
+      }
+      if (msg.visualEffects === "reduced" || msg.reducedVisualEffects === true) {
+        applyVisualEffects("reduced");
+      } else if (msg.visualEffects === "normal" || msg.reducedVisualEffects === false) {
+        applyVisualEffects("normal");
+      }
+      if (typeof msg.locale === "string" || typeof msg.language === "string") {
+        var ctxLang = normLocale(msg.locale || msg.language);
+        if (ctxLang) applyLocale(ctxLang);
+      }
+      applyVariables(msg.variables);
+      root.setAttribute("data-cpamp-plugin-host", "true");
+      syncNativeKitClass();
+      revealPage();
       return;
     }
-    if (msg.type !== "cpamp:plugin-theme" || msg.version !== 1) return;
-    if (msg.theme === "dark" || msg.theme === "light") {
-      root.setAttribute("data-theme", msg.theme);
+
+    if (msg.type === "cpamp:plugin-locale") {
+      if (msg.version !== 1) return;
+      var dir = msg.dir === "rtl" ? "rtl" : "ltr";
+      applyDir(dir);
+      if (typeof msg.locale === "string" || typeof msg.language === "string") {
+        var locLang = normLocale(msg.locale || msg.language);
+        if (locLang) applyLocale(locLang);
+      }
+      revealPage();
+      return;
     }
+
+    if (msg.type !== "cpamp:plugin-theme" || msg.version !== 1) return;
+    applyTheme(msg.theme);
     if (msg.themeAttribute === "dark" || msg.themeAttribute === "white") {
       root.setAttribute("data-theme-attr", msg.themeAttribute);
     }
     if (msg.hostAttribute === "data-cpamp-plugin-host") {
       root.setAttribute("data-cpamp-plugin-host", "true");
     }
-    if (msg.variables && typeof msg.variables === "object") {
-      var keys = Object.keys(msg.variables);
-      for (var i = 0; i < keys.length; i++) {
-        var k = keys[i];
-        var v = msg.variables[k];
-        if (/^--[a-zA-Z0-9_-]+$/.test(k) && typeof v === "string" && v.length < 256) {
-          root.style.setProperty(k, v);
-        }
-      }
+    if (msg.visualEffects === "reduced" || msg.reducedVisualEffects === true) {
+      applyVisualEffects("reduced");
+    } else if (msg.visualEffects === "normal" || msg.reducedVisualEffects === false) {
+      applyVisualEffects("normal");
     }
-    if (msg.locale || msg.language) {
-      applyLocale(msg.locale || msg.language);
+    applyVariables(msg.variables);
+    if (typeof msg.locale === "string" || typeof msg.language === "string") {
+      var themeLang = normLocale(msg.locale || msg.language);
+      if (themeLang) applyLocale(themeLang);
     }
+    syncNativeKitClass();
     revealPage();
   });
 })();

@@ -1,6 +1,6 @@
 # cpamp-workbuddy
 
-Native **CLIProxyAPI v8** (`ABIVersion=1`, `SchemaVersion=13`) + **CPAMP v2** C-ABI plugin integrating **WorkBuddy CN** (`workbuddy-cn`) and **WorkBuddy Global** (`workbuddy-global`) into a single shared library (`.so`).
+Native **CLIProxyAPI v8** (`ABIVersion=1`, `SchemaVersion=15`) + **CPAMP v2** C-ABI plugin integrating **WorkBuddy CN** (`workbuddy-cn`) and **WorkBuddy Global** (`workbuddy-global`) into a single shared library (`.so`), built for CLIProxyAPI `v8.1.29+` while degrading gracefully on older CPA builds and Tier 1 CPAMP hosts.
 
 ## Capabilities
 
@@ -23,16 +23,18 @@ Native **CLIProxyAPI v8** (`ABIVersion=1`, `SchemaVersion=13`) + **CPAMP v2** C-
   - Routine daily activity reporting (CN & Global) and CN-only buddy travel patrol (strictly gated out for Global).
   - Deterministic daily random delay window (`random_delay_minutes`) and per-account stagger (`account_delay_min_seconds` / `account_delay_max_seconds`).
   - Seasonal/promotional activity tasks isolated behind `experimental_activity_tasks_enabled: false`.
-- **CPAMP v2 Visual Config, ManagementAPI & Sandboxed Status Page**
+- **CPAMP v2 Visual Config, Tier 2 Open-Access Extension & Embedded Views**
   - Native `Metadata.ConfigFields` schema rendered in CPAMP v2's plugin config drawer.
+  - **Tier 2 Extension Manifest v1** at `GET /v0/management/cpamp-ext/<pluginID>/manifest`: opts into the native UI kit, declares localized provider branding (`WorkBuddy CN` / `WorkBuddy Global`), unified OAuth metadata (browser flow, `supportsCallback: false`), and the `account-detail` drawer tab. Older CPAMP hosts that do not fetch the manifest continue working unchanged.
   - Authenticated `/v0/management/<pluginID>/*` JSON endpoints for status, accounts, task history, and manual triggers.
-  - Read-only SSR HTML status page at `/v0/resource/plugins/<pluginID>/status` built for CPAMP v2's opaque-origin iframe (`sandbox="allow-scripts allow-forms"`, zero cookies/`localStorage`/management fetches) with `cpamp:plugin-theme` v1 light/dark theme sync.
+  - Read-only SSR HTML status page at `/v0/resource/plugins/<pluginID>/status`, upgraded for CPAMP v2's **Tier 2 Native Visual Kit** (transparent canvas with `cpamp:plugin-host-context`, `cpamp:plugin-theme`, and `cpamp:plugin-locale` sync) while preserving zero-storage, zero-external-asset Tier 1 fallback compatibility.
+  - **Account detail drawer tab** at `/v0/resource/plugins/<pluginID>/account-tab.html`: per-account credits, maintenance schedule, recent task outcomes, and channel-token-gated `cpamp:plugin-action` controls (`refresh-account`, `open-tab`, `start-reauth`) with zero cookies/`localStorage`/management fetches.
 
 ## Requirements
 
 - Go `1.26.11+` with `CGO_ENABLED=1` and a C toolchain (`gcc` / `clang`)
-- CLIProxyAPI `v8.1.28+` (`ABIVersion=1`, `SchemaVersion=13`)
-- Optional: CPAMP v2 for visual plugin configuration, OAuth login cards, credit quota display, and embedded status page
+- CLIProxyAPI `v8.1.29+` (`ABIVersion=1`, `SchemaVersion=15`); older CPA builds (`< v8.1.29`) remain supported at runtime with reduced plugin ABI surface
+- Optional: CPAMP v2 for visual plugin configuration, Tier 2 extension manifest, OAuth login cards, credit quota display, embedded status page, and account drawer tab (Tier 1 CPAMP hosts keep the read-only fallbacks)
 
 ## Building
 
@@ -159,9 +161,11 @@ Authenticated ManagementAPI endpoints (replace `<pluginID>` with the `.so` basen
 | `POST` | `/v0/management/<pluginID>/tasks/activity` | Run activity reporting (+ CN streak rewards) |
 | `POST` | `/v0/management/<pluginID>/tasks/travel` | Run CN buddy travel patrol (skips Global) |
 | `POST` | `/v0/management/<pluginID>/tasks/experimental` | Run gated seasonal tasks (`403` unless `experimental_activity_tasks_enabled: true`) |
+| `GET` | `/v0/management/cpamp-ext/<pluginID>/manifest` | Tier 2 Extension Manifest v1: native UI kit opt-in, localized branding, unified OAuth metadata, account drawer tab declaration |
 
-Read-only embedded status page:
-- `/v0/resource/plugins/<pluginID>/status` (mounted in CPAMP v2 under the **WorkBuddy** plugin menu item).
+CPAMP v2 embedded plugin views (zero external assets, zero cookies/`localStorage`/management fetches, compatible with both Tier 2 same-origin iframes and Tier 1 fallbacks):
+- `/v0/resource/plugins/<pluginID>/status` — Tier 2 Native Visual Kit status page (transparent canvas, `cpamp:plugin-host-context` / `cpamp:plugin-theme` / `cpamp:plugin-locale` sync; mounted under the **WorkBuddy** plugin menu item).
+- `/v0/resource/plugins/<pluginID>/account-tab.html` — per-account credits, maintenance schedule, recent task outcomes, and gated `cpamp:plugin-action` controls shown in CPAMP v2's account detail drawer.
 
 ## Architecture
 
