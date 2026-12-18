@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -59,6 +60,117 @@ type Executor struct {
 	lifecycleCtx    context.Context
 	lifecycleEnd    context.CancelFunc
 	shutdownOnce    sync.Once
+
+	observerMu   sync.RWMutex
+	quotaErrFunc func(authIndex string)
+}
+
+// SetQuotaErrorObserver registers a callback invoked whenever an upstream call
+// classifies a credential-wide quota exhaustion (ErrorCodeCredentialQuota).
+func (e *Executor) SetQuotaErrorObserver(fn func(authIndex string)) {
+	if e == nil {
+		return
+	}
+	e.observerMu.Lock()
+	e.quotaErrFunc = fn
+	e.observerMu.Unlock()
+}
+
+func (e *Executor) observeQuotaError(authIndex string) {
+	if e == nil {
+		return
+	}
+	e.observerMu.RLock()
+	fn := e.quotaErrFunc
+	e.observerMu.RUnlock()
+	if fn != nil {
+		fn(authIndex)
+	}
+}
+
+// Pre-first-byte transport retry policy (package vars so tests can shrink them).
+var (
+	transportRetryMaxAttempts = 3
+	transportRetryBudget      = 6 * time.Second
+	transportRetryBaseBackoff = 150 * time.Millisecond
+	transportRetryJitter      = 50 * time.Millisecond
+)
+
+// retryTransport runs fn with a bounded retry strictly on transport errors
+// before any HTTP response is received. Once fn returns a response (nil error)
+// it is never retried. It reuses the same request (including prepared body
+// bytes) across attempts without copying.
+func retryTransport[T any](ctx context.Context, fn func(context.Context) (T, error)) (T, error) {
+	var zero T
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	deadline := nowFn().Add(transportRetryBudget)
+	maxAttempts := transportRetryMaxAttempts
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastErr error
+	for attempt := range maxAttempts {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		resp, err := fn(ctx)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if attempt == maxAttempts-1 || ctx.Err() != nil {
+			break
+		}
+		remaining := deadline.Sub(nowFn())
+		if remaining <= 0 {
+			break
+		}
+		backoff := transportRetryBaseBackoff << uint(attempt)
+		if transportRetryJitter > 0 {
+			backoff += time.Duration(nowFn().UnixNano() % int64(transportRetryJitter))
+		}
+		if backoff > remaining {
+			backoff = remaining
+		}
+		if backoff < 0 {
+			backoff = 0
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return zero, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return zero, lastErr
+}
+
+// doHTTPWithRetry executes HTTPDo with pre-first-byte transport retries.
+func (e *Executor) doHTTPWithRetry(ctx context.Context, hreq pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	return retryTransport(ctx, func(c context.Context) (pluginapi.HTTPResponse, error) {
+		return e.httpClient.HTTPDo(c, hreq)
+	})
+}
+
+// doStreamWithRetry executes HTTPDoStream with pre-first-byte transport retries.
+func (e *Executor) doStreamWithRetry(ctx context.Context, hreq pluginapi.HTTPRequest) (*hostclient.HTTPStream, error) {
+	return retryTransport(ctx, func(c context.Context) (*hostclient.HTTPStream, error) {
+		return e.httpClient.HTTPDoStream(c, hreq)
+	})
+}
+
+// observeQuotaClassified notifies the quota observer when an upstream
+// classification marks credential-wide quota/exhaustion.
+func (e *Executor) observeQuotaClassified(authIndex string, eErr *pluginabi.Error) {
+	if eErr == nil {
+		return
+	}
+	if eErr.Code == pluginabi.ErrorCodeCredentialQuota {
+		e.observeQuotaError(authIndex)
+	}
 }
 
 // New constructs a ProviderExecutor backed by the given host clients.
@@ -193,8 +305,11 @@ func (e *Executor) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (
 	)
 	for i, path := range paths {
 		hreq := e.buildRequest(reg, cred, prepared, conversationID, path)
-		resp, err := e.httpClient.HTTPDo(ctx, hreq)
+		resp, err := e.doHTTPWithRetry(ctx, hreq)
 		if err != nil {
+			if ctx.Err() != nil {
+				return pluginapi.ExecutorResponse{}, TransportError(ctx.Err())
+			}
 			return pluginapi.ExecutorResponse{}, TransportError(err)
 		}
 		status, headers, body = resp.StatusCode, resp.Headers, resp.Body
@@ -205,11 +320,13 @@ func (e *Executor) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (
 		if isChannelCheck && i < len(paths)-1 {
 			continue
 		}
+		e.observeQuotaClassified(req.AuthID, eErr)
 		return pluginapi.ExecutorResponse{}, eErr
 	}
 
 	if status < 200 || status >= 300 {
 		eErr, _ := ClassifyHTTPError(status, headers, body)
+		e.observeQuotaClassified(req.AuthID, eErr)
 		return pluginapi.ExecutorResponse{}, eErr
 	}
 
@@ -220,6 +337,9 @@ func (e *Executor) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (
 	payload, measurements, err := AggregateSSE(body, externalModel, cfg.ReasoningAsContent)
 	if err != nil {
 		if abiErr, ok := err.(*pluginabi.Error); ok {
+			// In-stream 14018 / quota error envelopes on HTTP 200 must also notify
+			// the quota observer so reset_cooldown recovery is triggered.
+			e.observeQuotaClassified(req.AuthID, abiErr)
 			return pluginapi.ExecutorResponse{}, abiErr
 		}
 		return pluginapi.ExecutorResponse{}, StreamTruncatedError(err.Error())
@@ -274,8 +394,11 @@ func (e *Executor) ExecuteStreamWithID(ctx context.Context, req pluginapi.Execut
 	var upstream *hostclient.HTTPStream
 	for i, path := range paths {
 		hreq := e.buildRequest(reg, cred, prepared, conversationID, path)
-		stream, err := e.httpClient.HTTPDoStream(ctx, hreq)
+		stream, err := e.doStreamWithRetry(ctx, hreq)
 		if err != nil {
+			if ctx.Err() != nil {
+				return StreamStartResult{}, TransportError(ctx.Err())
+			}
 			return StreamStartResult{}, TransportError(err)
 		}
 		if stream.StatusCode >= 200 && stream.StatusCode < 300 {
@@ -288,6 +411,7 @@ func (e *Executor) ExecuteStreamWithID(ctx context.Context, req pluginapi.Execut
 		if isChannelCheck && i < len(paths)-1 {
 			continue
 		}
+		e.observeQuotaClassified(req.AuthID, eErr)
 		return StreamStartResult{}, eErr
 	}
 	if upstream == nil {
@@ -303,6 +427,7 @@ func (e *Executor) ExecuteStreamWithID(ctx context.Context, req pluginapi.Execut
 	if streamID == "" {
 		chunks, usage, derr := e.drainStream(ctx, upstream, normalizer)
 		if derr != nil {
+			e.observeQuotaClassified(req.AuthID, derr)
 			return StreamStartResult{}, derr
 		}
 		return StreamStartResult{
@@ -344,7 +469,7 @@ func (e *Executor) ExecuteStreamWithID(ctx context.Context, req pluginapi.Execut
 			}
 			e.mu.Unlock()
 		}()
-		e.pumpStream(lctx, upstream, normalizer, streamID)
+		e.pumpStream(lctx, upstream, normalizer, streamID, req.AuthID)
 	}()
 	return StreamStartResult{
 		Headers: http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -382,7 +507,7 @@ func (e *Executor) drainStream(ctx context.Context, upstream *hostclient.HTTPStr
 	return chunks, normalizer.Measurements(), nil
 }
 
-func (e *Executor) pumpStream(ctx context.Context, upstream *hostclient.HTTPStream, normalizer *StreamNormalizer, streamID string) {
+func (e *Executor) pumpStream(ctx context.Context, upstream *hostclient.HTTPStream, normalizer *StreamNormalizer, streamID, authID string) {
 	defer func() { _ = upstream.Close() }()
 
 	emitFrames := func(frames [][]byte) *pluginabi.Error {
@@ -439,6 +564,9 @@ func (e *Executor) pumpStream(ctx context.Context, upstream *hostclient.HTTPStre
 			finalErr = ferr
 		}
 	}
+	// In-stream quota exhaustion (HTTP 200 SSE carrying a 14018 error frame)
+	// must notify the quota observer so reset_cooldown recovery is triggered.
+	e.observeQuotaClassified(authID, finalErr)
 	if e.streamBridge != nil {
 		_ = e.streamBridge.StreamClose(streamID, finalErr, normalizer.Measurements()...)
 	}

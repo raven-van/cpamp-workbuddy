@@ -64,6 +64,7 @@ type BalanceSnapshot struct {
 	Total          float64   `json:"total"`
 	ActivePackages int       `json:"active_packages"`
 	ExpiringSoon   float64   `json:"expiring_soon"`
+	Unlimited      bool      `json:"unlimited,omitempty"`
 	FetchedAt      time.Time `json:"fetched_at"`
 }
 
@@ -396,9 +397,49 @@ func (s *Scheduler) enumerateAccounts(ctx context.Context) ([]loadedAccount, err
 		fileName := firstNonEmpty(getResp.Name, runtimeEntry.Name, entry.Name, cred.FileName())
 		reg := cred.RegionEnum()
 		disabled := cred.Disabled || entry.Disabled || runtimeEntry.Disabled
+		key := accountKey(cred, fileName)
+		s.mu.Lock()
+		if s.keyToAuthIndex == nil {
+			s.keyToAuthIndex = make(map[string]string)
+		}
+		if s.keyDisabled == nil {
+			s.keyDisabled = make(map[string]bool)
+		}
+		s.keyToAuthIndex[key] = authIndex
+		if s.authIDToIndex == nil {
+			s.authIDToIndex = make(map[string]string)
+		}
+		// CPA passes auth.ID (credential record ID / file name) to executors,
+		// while host.routing.reset_cooldown resolves strictly by auth_index.
+		// Map every identifier we can see to the runtime auth_index.
+		for _, id := range []string{entry.ID, entry.Name, getResp.Name, fileName} {
+			if id = strings.TrimSpace(id); id != "" {
+				s.authIDToIndex[id] = authIndex
+			}
+		}
+		s.keyDisabled[key] = disabled
+		if !disabled {
+			// Account is enabled again (e.g. re-enabled externally); drop any
+			// stale probe cooldown so a future auto-disable can probe promptly.
+			delete(s.autoDisabledProbeAt, key)
+		}
+		// Re-key any 14018 marker recorded under a raw auth.ID before this
+		// enumeration established the auth.ID -> auth_index mapping.
+		if _, mapped := s.quotaExhausted[authIndex]; !mapped {
+			for _, id := range []string{entry.ID, entry.Name, getResp.Name, fileName} {
+				if id = strings.TrimSpace(id); id != "" && id != authIndex {
+					if t, ok := s.quotaExhausted[id]; ok {
+						s.quotaExhausted[authIndex] = t
+						delete(s.quotaExhausted, id)
+						break
+					}
+				}
+			}
+		}
+		s.mu.Unlock()
 
 		accounts = append(accounts, loadedAccount{
-			Key:          accountKey(cred, fileName),
+			Key:          key,
 			AuthIndex:    authIndex,
 			FileName:     fileName,
 			Region:       reg,
@@ -576,7 +617,9 @@ func (s *Scheduler) mutateCredential(
 }
 
 // applyRefreshedToken merges a refreshed token delta onto the latest on-disk credential,
-// preserving concurrent user edits to Extra and newer token rotations.
+// preserving concurrent user edits to Extra and newer token rotations. It never
+// clears a manual user disable; only auto-disables set by the scheduler are
+// cleared on a successful refresh.
 func applyRefreshedToken(latest *authstore.Credential, acctCred, refreshed authstore.Credential, now int64) {
 	if latest.LastRefreshAt > acctCred.LastRefreshAt &&
 		latest.AccessToken != acctCred.AccessToken &&
@@ -584,8 +627,11 @@ func applyRefreshedToken(latest *authstore.Credential, acctCred, refreshed auths
 		// A newer token was already persisted by another writer; do not regress it,
 		// but still clear stale failure state from this successful refresh.
 		latest.ConsecutiveAuthFailures = 0
-		latest.Disabled = false
-		latest.DisabledReason = ""
+		if latest.IsAutoDisabled() {
+			latest.Disabled = false
+			latest.DisabledReason = ""
+			latest.DisabledBy = ""
+		}
 		return
 	}
 	latest.AccessToken = refreshed.AccessToken
@@ -599,8 +645,11 @@ func applyRefreshedToken(latest *authstore.Credential, acctCred, refreshed auths
 		latest.LastRefreshAt = now
 	}
 	latest.ConsecutiveAuthFailures = 0
-	latest.Disabled = false
-	latest.DisabledReason = ""
+	if latest.IsAutoDisabled() {
+		latest.Disabled = false
+		latest.DisabledReason = ""
+		latest.DisabledBy = ""
+	}
 }
 
 func (s *Scheduler) handleAuthFailure(
@@ -615,19 +664,52 @@ func (s *Scheduler) handleAuthFailure(
 	if threshold <= 0 {
 		threshold = 3
 	}
+
+	// Serialize threshold decision + pool-empty check + persistence so two
+	// concurrent tasks can never both disable the last two accounts of a pool.
+	s.disableMu.Lock()
+	defer s.disableMu.Unlock()
+
+	// Evaluate the pool-empty guard BEFORE taking the per-account lock and
+	// entering mutateCredential, so host I/O stays out of the
+	// disableMu → acctLocks lock chain. The guard decision only depends on
+	// acct + cfg; whether the threshold is actually reached is decided inside
+	// mutateCredential from the freshly reloaded failure count. Skip the
+	// enumeration entirely when auto-disable is off (nothing could disable).
+	guardStatus, guardOK := poolGuardSafe, true
+	if cfg.AutoDisableOnAuthRejected {
+		guardStatus, guardOK = s.poolEmptyGuard(ctx, acct)
+	}
+
 	autoDisabled := false
+	poolEmptyProtected := false
 	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) {
 		latest.ConsecutiveAuthFailures++
-		if cfg.AutoDisableOnAuthRejected && latest.ConsecutiveAuthFailures >= threshold {
-			latest.Disabled = true
-			latest.DisabledReason = fmt.Sprintf(
-				"auto-disabled after %d consecutive auth failures (%s): %s",
-				latest.ConsecutiveAuthFailures,
-				string(kind),
-				truncateText(cause.Error(), 160),
-			)
-			autoDisabled = true
+		if !cfg.AutoDisableOnAuthRejected || latest.ConsecutiveAuthFailures < threshold {
+			return
 		}
+		// Pool-empty guard: never disable the last enabled account of a
+		// provider/region pool. When it trips, persist the incremented failure
+		// counter and keep the credential enabled so the region stays routable.
+		if !guardOK {
+			poolEmptyProtected = true
+			if guardStatus == poolGuardProtected {
+				s.log(ctx, "warn", "scheduler auto-disable skipped: would empty provider pool", map[string]any{
+					"account": acct.Key,
+					"region":  string(acct.Region),
+				})
+			}
+			return
+		}
+		latest.Disabled = true
+		latest.DisabledBy = authstore.DisabledBySchedulerAuth
+		latest.DisabledReason = fmt.Sprintf(
+			"auto-disabled after %d consecutive auth failures (%s): %s",
+			latest.ConsecutiveAuthFailures,
+			string(kind),
+			truncateText(cause.Error(), 160),
+		)
+		autoDisabled = true
 	})
 	if saveErr != nil {
 		s.log(ctx, "error", "scheduler failed to persist auth failure state", map[string]any{
@@ -636,7 +718,65 @@ func (s *Scheduler) handleAuthFailure(
 			"error":         saveErr.Error(),
 		})
 	}
+	if poolEmptyProtected {
+		s.log(ctx, "info", "scheduler pool-empty guard kept account enabled", map[string]any{
+			"account":                   acct.Key,
+			"region":                    string(acct.Region),
+			"consecutive_auth_failures": updated.ConsecutiveAuthFailures,
+		})
+	}
+	if autoDisabled {
+		s.mu.Lock()
+		if s.keyDisabled != nil {
+			s.keyDisabled[acct.Key] = true
+		}
+		s.mu.Unlock()
+	}
 	return updated, autoDisabled, saveErr
+}
+
+type poolGuardStatus int
+
+const (
+	poolGuardSafe poolGuardStatus = iota
+	poolGuardProtected
+	poolGuardUnknown
+)
+
+// poolEmptyGuard reports whether disabling acct is safe. It re-enumerates live
+// credentials so disabled/enabled state reflects other concurrent writers
+// (serialized by disableMu). A transient enumeration error is treated as
+// "unknown" and blocks disabling rather than stranding a region.
+func (s *Scheduler) poolEmptyGuard(ctx context.Context, acct loadedAccount) (poolGuardStatus, bool) {
+	accounts, err := s.enumerateAccounts(ctx)
+	if err != nil {
+		s.log(ctx, "warn", "scheduler pool-empty guard enumeration failed; keeping account enabled", map[string]any{
+			"account": acct.Key,
+			"error":   err.Error(),
+		})
+		return poolGuardUnknown, false
+	}
+	otherEnabled := 0
+	for _, other := range accounts {
+		// Skip the account being evaluated by any stable identity so a UID/
+		// key re-resolution during re-enumeration can never count the account
+		// itself as "another enabled account".
+		if other.Key == acct.Key ||
+			(acct.AuthIndex != "" && other.AuthIndex == acct.AuthIndex) ||
+			(acct.FileName != "" && other.FileName == acct.FileName) {
+			continue
+		}
+		if other.Disabled {
+			continue
+		}
+		if other.Provider == acct.Provider && other.Region == acct.Region {
+			otherEnabled++
+		}
+	}
+	if otherEnabled == 0 {
+		return poolGuardProtected, false
+	}
+	return poolGuardSafe, true
 }
 
 // runCheckinAccount executes TaskCheckin for one account.
@@ -683,6 +823,7 @@ func (s *Scheduler) runCheckinAccount(
 				snap.FetchedAt = s.now()
 			}
 			s.storeBalance(acct.Key, snap)
+			s.observeBalanceForRecovery(ctx, acct.Key, acct.AuthIndex, acct.Disabled, snap)
 			snapCopy := snap
 			res.Balance = &snapCopy
 		}
@@ -828,11 +969,13 @@ func (s *Scheduler) runCheckinAccount(
 			}
 			res.Status = "failed"
 			res.Error = fmt.Sprintf("checkin failed: code=%d msg=%s", code, msg)
-			return res
+			break
 		}
 
-		// Retryable HTTP 429 or 5xx.
-		if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode <= 599) {
+		// Retryable HTTP 5xx only. HTTP 429 is treated as a non-retryable business
+		// failure (no 5s/15s/60s retry storm); the read-only balance refresh below
+		// still runs so balance cache / reset_cooldown recovery stay current.
+		if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
 			lastErr = fmt.Errorf("checkin retryable status %d: %s", resp.StatusCode, firstNonEmpty(msg, truncateText(string(resp.Body), 120)))
 			if attempt < len(retryDelays) {
 				continue
@@ -842,20 +985,20 @@ func (s *Scheduler) runCheckinAccount(
 
 		res.Status = "failed"
 		res.Error = fmt.Sprintf("checkin http %d: %s", resp.StatusCode, firstNonEmpty(msg, truncateText(string(resp.Body), 120)))
-		return res
+		break
 	}
 
 	if !checkedIn {
 		res.Status = "failed"
 		if lastErr != nil {
 			res.Error = lastErr.Error()
-		} else {
+		} else if res.Error == "" {
 			res.Error = "checkin failed after retries"
 		}
-		return res
 	}
 
-	// Best-effort balance fetch after CN check-in.
+	// Best-effort read-only balance fetch after CN check-in (also on business
+	// failures so cached balances and reset_cooldown recovery stay up to date).
 	if s.balances != nil {
 		snap, err := s.balances.FetchBalance(ctx, cred)
 		if err != nil {
@@ -868,6 +1011,7 @@ func (s *Scheduler) runCheckinAccount(
 				snap.FetchedAt = s.now()
 			}
 			s.storeBalance(acct.Key, snap)
+			s.observeBalanceForRecovery(ctx, acct.Key, acct.AuthIndex, acct.Disabled, snap)
 			snapCopy := snap
 			res.Balance = &snapCopy
 		}
@@ -893,7 +1037,75 @@ func (s *Scheduler) runKeepaliveAccount(
 	}()
 
 	if acct.Disabled {
-		res.Status = "skipped_disabled"
+		// Manually disabled (or legacy disabled without provenance): never touch.
+		if !acct.Cred.IsAutoDisabled() {
+			res.Status = "skipped_disabled"
+			return res
+		}
+		// Scheduler auto-disabled: probe at most once per hour to see whether the
+		// credential recovered; a successful refresh clears the auto-disable.
+		const autoDisabledProbeCooldown = time.Hour
+		s.mu.Lock()
+		lastProbe, probed := s.autoDisabledProbeAt[acct.Key]
+		if probed && start.Sub(lastProbe) < autoDisabledProbeCooldown {
+			s.mu.Unlock()
+			res.Status = "skipped_disabled_probe_cooldown"
+			return res
+		}
+		s.mu.Unlock()
+
+		if s.refresher == nil {
+			res.Status = "skipped_disabled_probe_failed"
+			res.Message = "token refresher unavailable"
+			return res
+		}
+		if err := pacer.WaitNext(ctx); err != nil {
+			res.Status = "cancelled"
+			res.Error = err.Error()
+			return res
+		}
+		// Stamp the probe cooldown only once the pacer wait succeeded and the
+		// probe is actually about to run (a cancelled wait must not burn 1h).
+		s.mu.Lock()
+		if s.autoDisabledProbeAt == nil {
+			s.autoDisabledProbeAt = make(map[string]time.Time)
+		}
+		s.autoDisabledProbeAt[acct.Key] = start
+		s.mu.Unlock()
+		refreshed, refreshErr := s.refresher.RefreshCredential(ctx, acct.Cred)
+		if refreshErr != nil {
+			res.Status = "skipped_disabled_probe_failed"
+			res.Message = "auto-disabled recovery probe failed"
+			res.Error = refreshErr.Error()
+			return res
+		}
+		updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) {
+			applyRefreshedToken(latest, acct.Cred, refreshed, s.now().Unix())
+		})
+		if saveErr != nil {
+			res.Status = "failed"
+			res.Error = saveErr.Error()
+			return res
+		}
+		if updated.Disabled {
+			// A concurrent manual disable won the race: never report recovery or
+			// clear the disable.
+			res.Status = "skipped_disabled_probe_failed"
+			res.Message = "credential was disabled externally during recovery probe"
+			return res
+		}
+		s.mu.Lock()
+		delete(s.autoDisabledProbeAt, acct.Key)
+		if s.keyDisabled != nil {
+			s.keyDisabled[acct.Key] = false
+		}
+		s.mu.Unlock()
+		s.log(ctx, "info", "scheduler recovered auto-disabled credential", map[string]any{
+			"account": acct.Key,
+			"region":  string(acct.Region),
+		})
+		res.Status = "recovered_auto_disabled"
+		res.Message = "auto-disabled credential recovered via keepalive refresh"
 		return res
 	}
 
@@ -965,6 +1177,159 @@ func (s *Scheduler) runKeepaliveAccount(
 	return res
 }
 
+// chatRequestEvent is the full upstream `chat_request_send` event shape
+// (aligned with upstream report.go chatRequestEvent / task_common.py chat_event).
+type chatRequestEvent struct {
+	EventCode             string `json:"eventCode"`
+	Timestamp             int64  `json:"timestamp"`
+	ReportDelay           int    `json:"reportDelay"`
+	Mode                  string `json:"mode"`
+	ConversationID        string `json:"conversationId"`
+	RequestID             string `json:"requestId"`
+	InputLength           int    `json:"inputLength"`
+	RequestModelID        string `json:"requestModelId"`
+	RequestModelName      string `json:"requestModelName"`
+	IsPlan                bool   `json:"isPlan"`
+	IsAutoExecuteTerminal bool   `json:"isAutoExecuteTerminal"`
+	IsAutoModify          bool   `json:"isAutoModify"`
+	CodebaseEnable        bool   `json:"codebaseEnable"`
+	MaxToken              int    `json:"maxToken"`
+	MaxSteps              int    `json:"maxSteps"`
+	Temperature           int    `json:"temperature"`
+	MaxRetries            int    `json:"maxRetries"`
+	MentionContexts       []any  `json:"mentionContexts"`
+	KnowledgeID           []any  `json:"knowledgeId"`
+	KnowledgeName         []any  `json:"knowledgeName"`
+	CodebaseID            string `json:"codebaseId"`
+	MentionContextCount   int    `json:"mentionContextCount"`
+	Command               string `json:"command"`
+	ExpertID              string `json:"expertId"`
+	RecommendID           string `json:"recommendId"`
+	SkillID               string `json:"skillId"`
+	SkillCount            int    `json:"skillCount"`
+	TotalCount            int    `json:"totalCount"`
+	FileURI               string `json:"fileUri"`
+	PresentAt             int64  `json:"presentAt"`
+	TraceID               string `json:"traceId"`
+	RootRequestID         string `json:"rootRequestId"`
+	ParentConversationID  string `json:"parentConversationId"`
+	AgentName             string `json:"agentName"`
+	AgentType             string `json:"agentType"`
+	UserID                string `json:"userId"`
+}
+
+func buildChatRequestEvent(convID, requestID, uid string, nowMs int64) chatRequestEvent {
+	return chatRequestEvent{
+		EventCode:             "chat_request_send",
+		Timestamp:             nowMs,
+		ReportDelay:           0,
+		Mode:                  "craft",
+		ConversationID:        convID,
+		RequestID:             requestID,
+		InputLength:           12,
+		RequestModelID:        "deepseek-v4-flash",
+		RequestModelName:      "DeepSeek V4 Flash",
+		IsPlan:                false,
+		IsAutoExecuteTerminal: false,
+		IsAutoModify:          false,
+		CodebaseEnable:        false,
+		MaxToken:              0,
+		MaxSteps:              0,
+		Temperature:           0,
+		MaxRetries:            0,
+		MentionContexts:       []any{},
+		KnowledgeID:           []any{},
+		KnowledgeName:         []any{},
+		CodebaseID:            "",
+		MentionContextCount:   0,
+		Command:               "",
+		ExpertID:              "",
+		RecommendID:           "",
+		SkillID:               "",
+		SkillCount:            0,
+		TotalCount:            0,
+		FileURI:               "",
+		PresentAt:             nowMs,
+		TraceID:               "",
+		RootRequestID:         convID,
+		ParentConversationID:  convID,
+		AgentName:             "default",
+		AgentType:             "conversation",
+		UserID:                uid,
+	}
+}
+
+// activityReportSpacing is the per-event gap between consecutive activity
+// report posts (mirrors upstream activityReportGap = 1.5s). Injectable via SetSleepFunc.
+var activityReportSpacing = 1500 * time.Millisecond
+
+// cstZone is the upstream natural-day boundary (Asia/Shanghai, fixed +8).
+var cstZone = time.FixedZone("CST", 8*60*60)
+
+func cstDay(t time.Time) string {
+	return t.In(cstZone).Format("2006-01-02")
+}
+
+func cstYesterday(t time.Time) string {
+	return t.In(cstZone).AddDate(0, 0, -1).Format("2006-01-02")
+}
+
+func (s *Scheduler) rewardClaimedToday(uid string) bool {
+	day := cstDay(s.now())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.rewardClaimed == nil {
+		return false
+	}
+	return s.rewardClaimed[uid] == day
+}
+
+func (s *Scheduler) markRewardClaimedToday(uid string) {
+	day := cstDay(s.now())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.rewardClaimed == nil {
+		s.rewardClaimed = make(map[string]string)
+	}
+	for k, v := range s.rewardClaimed {
+		if v != day {
+			delete(s.rewardClaimed, k)
+		}
+	}
+	s.rewardClaimed[uid] = day
+}
+
+func (s *Scheduler) adoptTriedTodayFn(uid string) bool {
+	day := cstDay(s.now())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.adoptTriedToday == nil {
+		return false
+	}
+	return s.adoptTriedToday[uid] == day
+}
+
+func (s *Scheduler) markAdoptTriedToday(uid string) {
+	day := cstDay(s.now())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.adoptTriedToday == nil {
+		s.adoptTriedToday = make(map[string]string)
+	}
+	for k, v := range s.adoptTriedToday {
+		if v != day {
+			delete(s.adoptTriedToday, k)
+		}
+	}
+	s.adoptTriedToday[uid] = day
+}
+
+func (s *Scheduler) clearAdoptTriedToday(uid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.adoptTriedToday, uid)
+}
+
 // runActivityAccount executes TaskActivity for one account.
 func (s *Scheduler) runActivityAccount(
 	ctx context.Context,
@@ -1014,22 +1379,22 @@ func (s *Scheduler) runActivityAccount(
 	succeededReports := 0
 	var lastErr error
 
-	for range reportCount {
+	for i := range reportCount {
 		if ctx != nil && ctx.Err() != nil {
 			res.Status = "cancelled"
 			res.Error = ctx.Err().Error()
 			return res
 		}
-		payload := []map[string]any{
-			{
-				"eventCode":        "chat_request_send",
-				"mode":             "craft",
-				"requestModelId":   "deepseek-v4-flash",
-				"requestModelName": "DeepSeek V4 Flash",
-				"userId":           acct.Cred.UID,
-				"conversationId":   convID,
-				"timestamp":        s.now().UnixMilli(),
-			},
+		if i > 0 {
+			if err := s.sleep(ctx, activityReportSpacing); err != nil {
+				res.Status = "cancelled"
+				res.Error = err.Error()
+				return res
+			}
+		}
+		requestID := fmt.Sprintf("%s-r%d", convID, i)
+		payload := []chatRequestEvent{
+			buildChatRequestEvent(convID, requestID, acct.Cred.UID, s.now().UnixMilli()),
 		}
 		body, _ := json.Marshal(payload)
 		resp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
@@ -1045,7 +1410,7 @@ func (s *Scheduler) runActivityAccount(
 				return res
 			}
 			lastErr = err
-			continue
+			break
 		}
 		code, msg := parseAPICodeMessage(resp.Body)
 		if isHTTPAuthFailure(resp.StatusCode, code, msg, resp.Body) {
@@ -1063,13 +1428,19 @@ func (s *Scheduler) runActivityAccount(
 			res.Error = authErr.Error()
 			return res
 		}
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 && (code == 0 || code == -1) {
+		// Strict success: HTTP 2xx AND explicit envelope code == 0.
+		// code == -1 (empty/non-JSON body) is never treated as success.
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && code == 0 {
 			succeededReports++
-		} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			continue
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			lastErr = fmt.Errorf("activity report business failure: code=%d msg=%s", code, msg)
 		} else {
 			lastErr = fmt.Errorf("activity report status %d: %s", resp.StatusCode, firstNonEmpty(msg, truncateText(string(resp.Body), 120)))
 		}
+		// Stop on failure: streak/adopt/reward chain is skipped when ok < count.
+		break
 	}
 
 	details := map[string]any{
@@ -1077,84 +1448,531 @@ func (s *Scheduler) runActivityAccount(
 		"reports_requested": reportCount,
 	}
 
-	// CN-ONLY post-report growth streak + gift/compensation claims.
-	// Strictly gated so Global makes 0 streak/gift calls.
-	if acct.Region == region.RegionCN {
+	// CN-ONLY post-report chain: streak check + reward chain + forced buddy adoption.
+	// Strictly gated so Global makes 0 streak/reward/buddy calls.
+	if succeededReports == reportCount && acct.Region == region.RegionCN {
 		if ctx != nil && ctx.Err() != nil {
 			res.Status = "cancelled"
 			res.Error = ctx.Err().Error()
 			return res
 		}
-		streakResp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
-			Method:  http.MethodGet,
-			URL:     ep.ChatBase + "/activity/growth/streak",
-			Headers: headers,
-		})
-		if err == nil {
-			code, msg := parseAPICodeMessage(streakResp.Body)
-			if isHTTPAuthFailure(streakResp.StatusCode, code, msg, streakResp.Body) {
-				return s.failActivityAuth(ctx, cfg, acct, res, "activity streak", streakResp.StatusCode, code, msg, streakResp.Body)
+		streakState, streakStatus := s.checkActivityStreak(ctx, cfg, acct, ep, headers, details)
+		if streakStatus != "" {
+			// Auth failure in streak check: record status/error and abort the chain.
+			res.Status = streakStatus
+			if e, ok := details["auth_error"].(string); ok && e != "" {
+				res.Error = e
 			}
-			if streakResp.StatusCode >= 200 && streakResp.StatusCode < 300 {
-				details["streak_checked"] = true
-			}
+			res.Details = details
+			return res
 		}
 
-		if ctx != nil && ctx.Err() != nil {
-			res.Status = "cancelled"
-			res.Error = ctx.Err().Error()
-			return res
+		// Forced adoption for buddy-less CN accounts right after a full report
+		// (bypasses same-day adoptTriedToday debounce).
+		adoptStatus, adoptErr := s.tryAdoptFirstBuddy(ctx, cfg, acct, ep, headers, true)
+		details["adopt_status"] = adoptStatus
+		if adoptErr != nil {
+			details["adopt_error"] = adoptErr.Error()
 		}
-		giftResp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
-			Method:  http.MethodPost,
-			URL:     ep.BillingBase + "/billing/meter/claim-gift",
-			Headers: headers,
-			Body:    []byte("{}"),
-		})
-		if err == nil {
-			code, msg := parseAPICodeMessage(giftResp.Body)
-			if isHTTPAuthFailure(giftResp.StatusCode, code, msg, giftResp.Body) {
-				return s.failActivityAuth(ctx, cfg, acct, res, "activity claim-gift", giftResp.StatusCode, code, msg, giftResp.Body)
+		if adoptStatus == "auto_disabled" || adoptStatus == "auth_failed" {
+			// The forced buddy/first call rejected auth and handleAuthFailure
+			// already recorded the failure (and possibly auto-disabled the
+			// account). Surface that outcome instead of reporting success.
+			res.Status = adoptStatus
+			res.Details = details
+			if adoptErr != nil {
+				res.Error = adoptErr.Error()
 			}
-			if giftResp.StatusCode >= 200 && giftResp.StatusCode < 300 {
-				details["gift_claimed"] = code == 0
-			}
+			return res
 		}
 
-		if ctx != nil && ctx.Err() != nil {
-			res.Status = "cancelled"
-			res.Error = ctx.Err().Error()
-			return res
-		}
-		compResp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
-			Method:  http.MethodPost,
-			URL:     ep.BillingBase + "/billing/meter/claim-compensation",
-			Headers: headers,
-			Body:    []byte("{}"),
-		})
-		if err == nil {
-			code, msg := parseAPICodeMessage(compResp.Body)
-			if isHTTPAuthFailure(compResp.StatusCode, code, msg, compResp.Body) {
-				return s.failActivityAuth(ctx, cfg, acct, res, "activity claim-compensation", compResp.StatusCode, code, msg, compResp.Body)
-			}
-			if compResp.StatusCode >= 200 && compResp.StatusCode < 300 {
-				details["compensation_claimed"] = code == 0
-			}
-		}
+		s.runCNRewardChain(ctx, cfg, acct, ep, headers, streakState, details)
 	}
 
 	res.Details = details
-	if succeededReports == 0 {
+	if succeededReports == 0 || succeededReports < reportCount {
 		res.Status = "failed"
 		if lastErr != nil {
 			res.Error = lastErr.Error()
-		} else {
+		} else if succeededReports == 0 {
 			res.Error = "all activity reports failed"
+		} else {
+			res.Error = fmt.Sprintf("activity reports incomplete: %d/%d", succeededReports, reportCount)
 		}
 		return res
 	}
 	res.Status = "reported"
 	return res
+}
+
+// checkActivityStreak reads GET /activity/growth/streak and records days/makeup_cards
+// into details. Returns the parsed streak state (nil when the call failed) and an
+// optional auth-failure status ("" when not an auth failure).
+func (s *Scheduler) checkActivityStreak(
+	ctx context.Context,
+	cfg config.Config,
+	acct loadedAccount,
+	ep region.Endpoints,
+	headers http.Header,
+	details map[string]any,
+) (*streakRewardState, string) {
+	streakResp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
+		Method:  http.MethodGet,
+		URL:     ep.ChatBase + "/activity/growth/streak",
+		Headers: headers,
+	})
+	if err != nil {
+		s.log(ctx, "warn", "activity streak check failed (report OK)", map[string]any{
+			"account": acct.Key,
+			"error":   err.Error(),
+		})
+		return nil, ""
+	}
+	code, msg := parseAPICodeMessage(streakResp.Body)
+	if isHTTPAuthFailure(streakResp.StatusCode, code, msg, streakResp.Body) {
+		res := s.failActivityAuth(ctx, cfg, acct, newAccountResult(acct), "activity streak", streakResp.StatusCode, code, msg, streakResp.Body)
+		details["auth_error"] = res.Error
+		return nil, res.Status
+	}
+	if streakResp.StatusCode < 200 || streakResp.StatusCode >= 300 {
+		s.log(ctx, "warn", "activity streak check non-2xx (report OK)", map[string]any{
+			"account": acct.Key,
+			"status":  streakResp.StatusCode,
+			"msg":     msg,
+		})
+		return nil, ""
+	}
+	if code != 0 {
+		s.log(ctx, "warn", "activity streak check business failure (report OK)", map[string]any{
+			"account": acct.Key,
+			"code":    code,
+			"msg":     msg,
+		})
+		return nil, ""
+	}
+	st := parseStreakRewardState(streakResp.Body)
+	details["streak_checked"] = true
+	details["streak_days"] = st.Days
+	if st.MakeupCardsBalance > 0 {
+		details["makeup_cards_balance"] = st.MakeupCardsBalance
+	}
+	if st.Days == 0 {
+		s.log(ctx, "warn", "report OK but streak.days=0 (silent drop?)", map[string]any{
+			"account": acct.Key,
+		})
+	}
+	return st, ""
+}
+
+// streakRewardState is the parsed GET /activity/growth/streak payload.
+type streakRewardState struct {
+	Days               int
+	MakeupCardsBalance int
+	MakeupCardsMax     int
+	Redemption         redemptionStatus
+}
+
+type redemptionStatus struct {
+	Tier7dStatus  string           `json:"tier_7d_status"`
+	Tier14dStatus string           `json:"tier_14d_status"`
+	Tier28dStatus string           `json:"tier_28d_status"`
+	Tiers         []redemptionTier `json:"tiers"`
+	RemainingDays int              `json:"remaining_days"`
+}
+
+type redemptionTier struct {
+	Tier    string `json:"tier"`
+	Days    int    `json:"days"`
+	Credit  int    `json:"credit"`
+	Energy  int    `json:"energy"`
+	Cards   int    `json:"cards"`
+	Chances int    `json:"chances"`
+}
+
+func (r *redemptionStatus) claimed(tier string) bool {
+	switch tier {
+	case "7d":
+		return r.Tier7dStatus == "claimed"
+	case "14d":
+		return r.Tier14dStatus == "claimed"
+	case "28d":
+		return r.Tier28dStatus == "claimed"
+	}
+	return false
+}
+
+// eligibleTier picks the highest eligible unclaimed milestone tier for days.
+func (r *redemptionStatus) eligibleTier(days int) string {
+	if r == nil {
+		return ""
+	}
+	for i := len(r.Tiers) - 1; i >= 0; i-- {
+		sp := r.Tiers[i]
+		if sp.Tier == "" {
+			continue
+		}
+		if days >= sp.Days && !r.claimed(sp.Tier) {
+			return sp.Tier
+		}
+	}
+	// Fallback when tiers array is absent: known 7d/14d/28d milestones.
+	defaults := []struct {
+		tier string
+		days int
+	}{{"28d", 28}, {"14d", 14}, {"7d", 7}}
+	for _, d := range defaults {
+		if days >= d.days && !r.claimed(d.tier) {
+			return d.tier
+		}
+	}
+	return ""
+}
+
+func parseStreakRewardState(body []byte) *streakRewardState {
+	out := &streakRewardState{}
+	var root map[string]any
+	if err := json.Unmarshal(body, &root); err != nil || root == nil {
+		return out
+	}
+	target := root
+	if dataMap, ok := root["data"].(map[string]any); ok && dataMap != nil {
+		target = dataMap
+	}
+	if streakMap, ok := target["streak"].(map[string]any); ok && streakMap != nil {
+		if v, ok := anyToInt(streakMap["days"]); ok {
+			out.Days = v
+		}
+	}
+	if v, ok := anyToInt(target["days"]); ok && out.Days == 0 {
+		out.Days = v
+	}
+	if mc, ok := target["makeup_cards"].(map[string]any); ok && mc != nil {
+		if v, ok := anyToInt(mc["balance"]); ok {
+			out.MakeupCardsBalance = v
+		}
+		if v, ok := anyToInt(mc["max"]); ok {
+			out.MakeupCardsMax = v
+		}
+	}
+	if raw, ok := target["redemption_status"]; ok && raw != nil {
+		if b, err := json.Marshal(raw); err == nil {
+			_ = json.Unmarshal(b, &out.Redemption)
+		}
+	}
+	return out
+}
+
+// runCNRewardChain performs the complete CN-only daily reward chain with
+// per-account daily idempotency: gift/compensation → reward-state → makeup →
+// redeem → lottery draw. Business errors are silently skipped; auth failures
+// abort the chain without altering the already-successful report status.
+func (s *Scheduler) runCNRewardChain(
+	ctx context.Context,
+	cfg config.Config,
+	acct loadedAccount,
+	ep region.Endpoints,
+	headers http.Header,
+	streakState *streakRewardState,
+	details map[string]any,
+) {
+	if s.rewardClaimedToday(acct.Cred.UID) {
+		details["reward_chain_skipped"] = "already_claimed_today"
+		return
+	}
+
+	// a) Gift + compensation (billingBase, no /v2). Business errors silent.
+	s.claimBillingGift(ctx, acct, ep, headers, details)
+
+	// b) Reward state: GET /activity/growth/reward-state with fallback to streak data.
+	state := s.fetchRewardState(ctx, cfg, acct, ep, headers, streakState)
+	if state == nil {
+		// Could not obtain any state; still record the attempt and skip redeem.
+		details["reward_state_failed"] = true
+	} else {
+		details["reward_days"] = state.Days
+		// c) Makeup card for yesterday's missed day (heatmap score==0 + balance>0).
+		if s.makeupYesterday(ctx, cfg, acct, ep, headers, state, details) {
+			if st2 := s.fetchRewardState(ctx, cfg, acct, ep, headers, nil); st2 != nil {
+				state = st2
+			}
+		}
+		// d) Redeem highest eligible unclaimed tier.
+		if tier := state.Redemption.eligibleTier(state.Days); tier != "" {
+			s.redeemTier(ctx, cfg, acct, ep, headers, tier, details)
+		}
+	}
+
+	// e) Lottery chances + draw.
+	s.claimLottery(ctx, cfg, acct, ep, headers, details)
+
+	// Mark the account as handled for today (all outcomes; avoids write storms).
+	s.markRewardClaimedToday(acct.Cred.UID)
+}
+
+func (s *Scheduler) claimBillingGift(ctx context.Context, acct loadedAccount, ep region.Endpoints, headers http.Header, details map[string]any) {
+	giftResp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
+		Method:  http.MethodPost,
+		URL:     ep.BillingBase + "/billing/meter/claim-gift",
+		Headers: headers,
+		Body:    []byte("{}"),
+	})
+	if err == nil {
+		code, _ := parseAPICodeMessage(giftResp.Body)
+		if giftResp.StatusCode >= 200 && giftResp.StatusCode < 300 && code == 0 {
+			details["gift_claimed"] = true
+			if credit, ok := parseDataInt64(giftResp.Body, "credit"); ok {
+				details["gift_credit"] = credit
+			}
+		}
+	}
+	compResp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
+		Method:  http.MethodPost,
+		URL:     ep.BillingBase + "/billing/meter/claim-compensation",
+		Headers: headers,
+		Body:    []byte("{}"),
+	})
+	if err == nil {
+		code, _ := parseAPICodeMessage(compResp.Body)
+		if compResp.StatusCode >= 200 && compResp.StatusCode < 300 && code == 0 {
+			details["compensation_claimed"] = true
+			if credit, ok := parseDataInt64(compResp.Body, "credit"); ok {
+				details["compensation_credit"] = credit
+			}
+		}
+	}
+}
+
+// fetchRewardState calls GET /activity/growth/reward-state; on non-2xx / non-zero
+// business code it falls back to the streak response fields.
+func (s *Scheduler) fetchRewardState(
+	ctx context.Context,
+	cfg config.Config,
+	acct loadedAccount,
+	ep region.Endpoints,
+	headers http.Header,
+	streakState *streakRewardState,
+) *streakRewardState {
+	resp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
+		Method:  http.MethodGet,
+		URL:     ep.ChatBase + "/activity/growth/reward-state",
+		Headers: headers,
+	})
+	if err == nil {
+		code, msg := parseAPICodeMessage(resp.Body)
+		if isHTTPAuthFailure(resp.StatusCode, code, msg, resp.Body) {
+			// Do not auto-disable here; treat as unavailable state fallback.
+		} else if resp.StatusCode >= 200 && resp.StatusCode < 300 && code == 0 {
+			st := parseStreakRewardState(resp.Body)
+			if st.Days > 0 || len(st.Redemption.Tiers) > 0 || st.Redemption.Tier7dStatus != "" {
+				return st
+			}
+		}
+	}
+	if streakState != nil {
+		return streakState
+	}
+	return nil
+}
+
+func (s *Scheduler) redeemTier(
+	ctx context.Context,
+	cfg config.Config,
+	acct loadedAccount,
+	ep region.Endpoints,
+	headers http.Header,
+	tier string,
+	details map[string]any,
+) {
+	token := fmt.Sprintf("redeem-%s-%s", tier, randomHexToken(16))
+	body, _ := json.Marshal(map[string]any{"tier": tier, "client_token": token})
+	resp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
+		Method:  http.MethodPost,
+		URL:     ep.ChatBase + "/activity/growth/redeem",
+		Headers: headers,
+		Body:    body,
+	})
+	if err != nil {
+		return
+	}
+	code, msg := parseAPICodeMessage(resp.Body)
+	if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusForbidden ||
+		containsAnyMarker(msg, "duplicate", "已领取", "连续登录天数不足") {
+		details["redeem_skipped"] = tier
+		return
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && code == 0 {
+		details["redeem_tier"] = tier
+		details["redeem_ok"] = true
+		return
+	}
+	details["redeem_error"] = fmt.Sprintf("http=%d code=%d msg=%s", resp.StatusCode, code, msg)
+}
+
+func (s *Scheduler) makeupYesterday(
+	ctx context.Context,
+	cfg config.Config,
+	acct loadedAccount,
+	ep region.Endpoints,
+	headers http.Header,
+	state *streakRewardState,
+	details map[string]any,
+) bool {
+	heatResp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
+		Method:  http.MethodGet,
+		URL:     ep.ChatBase + "/activity/growth/heatmap",
+		Headers: headers,
+	})
+	if err != nil {
+		return false
+	}
+	code, _ := parseAPICodeMessage(heatResp.Body)
+	if heatResp.StatusCode < 200 || heatResp.StatusCode >= 300 || code != 0 {
+		return false
+	}
+	yesterday := cstYesterday(s.now())
+	score, ok := heatmapDayScore(heatResp.Body, yesterday)
+	if !ok || score != 0 {
+		return false
+	}
+	if state == nil || state.MakeupCardsBalance <= 0 {
+		return false
+	}
+	body, _ := json.Marshal(map[string]any{"target_date": yesterday})
+	resp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
+		Method:  http.MethodPost,
+		URL:     ep.ChatBase + "/activity/growth/makeup-cards/use",
+		Headers: headers,
+		Body:    body,
+	})
+	if err != nil {
+		return false
+	}
+	code, _ = parseAPICodeMessage(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || code != 0 {
+		return false
+	}
+	details["makeup_used"] = yesterday
+	return true
+}
+
+func (s *Scheduler) claimLottery(
+	ctx context.Context,
+	cfg config.Config,
+	acct loadedAccount,
+	ep region.Endpoints,
+	headers http.Header,
+	details map[string]any,
+) {
+	resp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
+		Method:  http.MethodGet,
+		URL:     ep.ChatBase + "/activity/growth/lottery/chances",
+		Headers: headers,
+	})
+	if err != nil {
+		return
+	}
+	code, _ := parseAPICodeMessage(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || code != 0 {
+		return
+	}
+	chances, ok := parseDataInt(resp.Body, "balance")
+	if !ok || chances <= 0 {
+		details["lottery_chances"] = 0
+		return
+	}
+	details["lottery_chances"] = chances
+	body, _ := json.Marshal(map[string]any{"client_token": "draw-" + randomHexToken(16)})
+	drawResp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
+		Method:  http.MethodPost,
+		URL:     ep.ChatBase + "/activity/growth/lottery/draw",
+		Headers: headers,
+		Body:    body,
+	})
+	if err != nil {
+		return
+	}
+	drawCode, drawMsg := parseAPICodeMessage(drawResp.Body)
+	if drawResp.StatusCode == http.StatusBadRequest ||
+		containsAnyMarker(drawMsg, "insufficient lottery chance balance", "lottery disabled") {
+		details["lottery_skipped"] = true
+		return
+	}
+	if drawResp.StatusCode >= 200 && drawResp.StatusCode < 300 && drawCode == 0 {
+		details["lottery_drawn"] = true
+	}
+}
+
+func containsAnyMarker(s string, markers ...string) bool {
+	lower := strings.ToLower(s)
+	for _, m := range markers {
+		if strings.Contains(lower, strings.ToLower(m)) {
+			return true
+		}
+	}
+	return false
+}
+
+func heatmapDayScore(body []byte, date string) (int, bool) {
+	var root map[string]any
+	if err := json.Unmarshal(body, &root); err != nil || root == nil {
+		return 0, false
+	}
+	var cells []any
+	if raw, ok := root["cells"].([]any); ok {
+		cells = raw
+	} else if dataMap, ok := root["data"].(map[string]any); ok && dataMap != nil {
+		if raw, ok := dataMap["cells"].([]any); ok {
+			cells = raw
+		}
+	}
+	for _, c := range cells {
+		m, ok := c.(map[string]any)
+		if !ok || m == nil {
+			continue
+		}
+		cd := anyToString(m["date"])
+		if len(cd) >= 10 {
+			cd = cd[:10]
+		}
+		if cd != date {
+			continue
+		}
+		score, _ := anyToInt(m["score"])
+		return score, true
+	}
+	return 0, false
+}
+
+func parseDataInt(body []byte, key string) (int, bool) {
+	var root map[string]any
+	if err := json.Unmarshal(body, &root); err != nil || root == nil {
+		return 0, false
+	}
+	target := root
+	if dataMap, ok := root["data"].(map[string]any); ok && dataMap != nil {
+		target = dataMap
+	}
+	return anyToInt(target[key])
+}
+
+func parseDataInt64(body []byte, key string) (int64, bool) {
+	var root map[string]any
+	if err := json.Unmarshal(body, &root); err != nil || root == nil {
+		return 0, false
+	}
+	target := root
+	if dataMap, ok := root["data"].(map[string]any); ok && dataMap != nil {
+		target = dataMap
+	}
+	return anyToInt64(target[key])
+}
+
+func randomHexToken(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
 }
 
 func (s *Scheduler) failActivityAuth(
@@ -1227,6 +2045,16 @@ func (s *Scheduler) runTravelAccount(
 	ep := cfg.Endpoints(acct.Region)
 	headers := region.BillingHeaders(acct.Region, ep, cfg.HeaderOptions(), acct.Cred.AccountContext())
 
+	// A single execution never calls /buddy/first more than once.
+	adoptAttempted := false
+	adoptOnce := func(force bool) (string, error) {
+		if adoptAttempted {
+			return "", nil
+		}
+		adoptAttempted = true
+		return s.tryAdoptFirstBuddy(ctx, cfg, acct, ep, headers, force)
+	}
+
 	statusResp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
 		Method:  http.MethodGet,
 		URL:     ep.ChatBase + "/activity/growth/buddy/travel/status",
@@ -1264,15 +2092,32 @@ func (s *Scheduler) runTravelAccount(
 
 	// If no buddy appears to exist (or status response indicates missing buddy), check /buddy/info and adopt if null.
 	if statusResp.StatusCode == http.StatusNotFound || travelState.NoBuddy || (code != 0 && travelState.Status == "" && travelState.RecordID == 0) {
-		adopted, err := s.tryAdoptFirstBuddy(ctx, ep, headers)
+		adoptStatus, err := adoptOnce(false)
+		// Auth rejection from buddy/first returns a non-nil error alongside the
+		// "auto_disabled"/"auth_failed" status; surface it before generic failure.
+		if adoptStatus == "auto_disabled" || adoptStatus == "auth_failed" {
+			res.Status = adoptStatus
+			if err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Error = "buddy first auth rejected"
+			}
+			return res
+		}
 		if err != nil {
 			res.Status = "failed"
 			res.Error = err.Error()
 			return res
 		}
-		if adopted {
+		switch adoptStatus {
+		case "adopted":
 			res.Status = "adopted"
 			res.Message = "adopted first CN buddy"
+			return res
+		case "skipped_first_buddy_precondition":
+			// Expected: conversation threshold not reached yet; debounced same-day.
+			res.Status = "skipped_first_buddy_precondition"
+			res.Message = "first_buddy task not completed yet"
 			return res
 		}
 		if statusResp.StatusCode < 200 || statusResp.StatusCode >= 300 || code != 0 {
@@ -1318,19 +2163,25 @@ func (s *Scheduler) runTravelAccount(
 			res.Error = authErr.Error()
 			return res
 		}
-		if claimResp.StatusCode < 200 || claimResp.StatusCode >= 300 || (claimCode != 0 && claimCode != -1) {
+		if claimResp.StatusCode < 200 || claimResp.StatusCode >= 300 || claimCode != 0 {
 			res.Status = "failed"
 			res.Error = fmt.Sprintf("travel claim failed: http=%d code=%d msg=%s", claimResp.StatusCode, claimCode, claimMsg)
 			return res
 		}
+		details := map[string]any{"record_id": travelState.RecordID}
+		if credit, ok := parseDataInt64(claimResp.Body, "reward_credit"); ok {
+			details["reward_credit"] = credit
+		} else if travelState.RewardCredit > 0 {
+			details["reward_credit"] = travelState.RewardCredit
+		}
 		res.Status = "claimed"
-		res.Details = map[string]any{"record_id": travelState.RecordID}
+		res.Details = details
 		return res
 	}
 
-	// Idle and daily limit not reached -> depart location 1.
+	// Idle and daily limit not reached -> depart location 4 (古镇客栈).
 	if travelState.Idle && !travelState.DailyLimitReached {
-		departBody, _ := json.Marshal(map[string]any{"location_id": 1})
+		departBody, _ := json.Marshal(map[string]any{"location_id": 4})
 		departResp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
 			Method:  http.MethodPost,
 			URL:     ep.ChatBase + "/activity/growth/buddy/travel/depart",
@@ -1358,22 +2209,51 @@ func (s *Scheduler) runTravelAccount(
 			res.Error = authErr.Error()
 			return res
 		}
-		if departResp.StatusCode < 200 || departResp.StatusCode >= 300 || (departCode != 0 && departCode != -1) {
+		if departResp.StatusCode == http.StatusForbidden ||
+			containsAnyMarker(departMsg, "no active buddy", "no active buddy") {
+			res.Status = "skipped_no_active_buddy"
+			res.Message = "no active buddy"
+			return res
+		}
+		if departResp.StatusCode < 200 || departResp.StatusCode >= 300 || departCode != 0 {
 			res.Status = "failed"
 			res.Error = fmt.Sprintf("travel depart failed: http=%d code=%d msg=%s", departResp.StatusCode, departCode, departMsg)
 			return res
 		}
 		res.Status = "departed"
-		res.Details = map[string]any{"location_id": 1}
+		res.Details = map[string]any{"location_id": 4}
+		return res
+	}
+
+	// Traveling -> skip cleanly.
+	if travelState.Status == "traveling" {
+		res.Status = "skipped_traveling"
+		res.Message = "buddy is traveling"
 		return res
 	}
 
 	// Check buddy/info when status is empty/ambiguous.
 	if travelState.Status == "" && !travelState.DailyLimitReached {
-		adopted, err := s.tryAdoptFirstBuddy(ctx, ep, headers)
-		if err == nil && adopted {
+		adoptStatus, err := adoptOnce(false)
+		// Auth rejection from buddy/first carries a non-nil error; surface it
+		// before any generic success/failure handling.
+		if adoptStatus == "auto_disabled" || adoptStatus == "auth_failed" {
+			res.Status = adoptStatus
+			if err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Error = "buddy first auth rejected"
+			}
+			return res
+		}
+		if err == nil && adoptStatus == "adopted" {
 			res.Status = "adopted"
 			res.Message = "adopted first CN buddy"
+			return res
+		}
+		if err == nil && adoptStatus == "skipped_first_buddy_precondition" {
+			res.Status = "skipped_first_buddy_precondition"
+			res.Message = "first_buddy task not completed yet"
 			return res
 		}
 	}
@@ -1387,20 +2267,44 @@ func (s *Scheduler) runTravelAccount(
 	return res
 }
 
-func (s *Scheduler) tryAdoptFirstBuddy(ctx context.Context, ep region.Endpoints, headers http.Header) (bool, error) {
+// tryAdoptFirstBuddy adopts the first buddy when none exists.
+// It returns a status string: "adopted", "skipped_first_buddy_precondition",
+// "skipped_has_buddy", or "" (no action). A non-nil error is a transport error.
+func (s *Scheduler) tryAdoptFirstBuddy(
+	ctx context.Context,
+	cfg config.Config,
+	acct loadedAccount,
+	ep region.Endpoints,
+	headers http.Header,
+	force bool,
+) (string, error) {
 	infoResp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
 		Method:  http.MethodGet,
 		URL:     ep.ChatBase + "/activity/growth/buddy/info",
 		Headers: headers,
 	})
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	if infoResp.StatusCode < 200 || infoResp.StatusCode >= 300 {
-		return false, nil
+		return "", nil
 	}
 	if !buddyInfoMissingBuddy(infoResp.Body) {
-		return false, nil
+		return "skipped_has_buddy", nil
+	}
+	// Same-day adoptTriedToday debounce (CST date), bypassed by force.
+	if !force && s.adoptTriedTodayFn(acct.Cred.UID) {
+		return "skipped_first_buddy_precondition", nil
+	}
+	// Agreement is idempotent and must precede buddy/first.
+	agreeBody, _ := json.Marshal(map[string]any{"agree": true})
+	if _, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
+		Method:  http.MethodPost,
+		URL:     ep.ChatBase + "/activity/growth/buddy/agreement",
+		Headers: headers,
+		Body:    agreeBody,
+	}); err != nil {
+		return "", err
 	}
 	firstResp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
 		Method:  http.MethodPost,
@@ -1409,13 +2313,33 @@ func (s *Scheduler) tryAdoptFirstBuddy(ctx context.Context, ep region.Endpoints,
 		Body:    []byte("{}"),
 	})
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	if firstResp.StatusCode < 200 || firstResp.StatusCode >= 300 {
-		return false, nil
+	code, msg := parseAPICodeMessage(firstResp.Body)
+	if isHTTPAuthFailure(firstResp.StatusCode, code, msg, firstResp.Body) {
+		errKind := RefreshErrorAuthRejected
+		if code == 12153 || containsSessionDeadMarker(msg) || containsSessionDeadMarker(string(firstResp.Body)) {
+			errKind = RefreshErrorSessionDead
+		}
+		authErr := fmt.Errorf("buddy first auth rejected: status=%d code=%d msg=%s", firstResp.StatusCode, code, msg)
+		_, autoDisabled, _ := s.handleAuthFailure(ctx, cfg, acct, acct.Cred, errKind, authErr)
+		if autoDisabled {
+			return "auto_disabled", authErr
+		}
+		return "auth_failed", authErr
 	}
-	code, _ := parseAPICodeMessage(firstResp.Body)
-	return code == 0 || code == -1, nil
+	if firstResp.StatusCode == http.StatusBadRequest && containsAnyMarker(msg, "first_buddy task not completed yet") {
+		s.markAdoptTriedToday(acct.Cred.UID)
+		return "skipped_first_buddy_precondition", nil
+	}
+	if firstResp.StatusCode >= 200 && firstResp.StatusCode < 300 && code == 0 {
+		s.clearAdoptTriedToday(acct.Cred.UID)
+		return "adopted", nil
+	}
+	if firstResp.StatusCode >= 200 && firstResp.StatusCode < 300 {
+		return "", fmt.Errorf("buddy first failed: code=%d msg=%s", code, msg)
+	}
+	return "", fmt.Errorf("buddy first http %d: %s", firstResp.StatusCode, firstNonEmpty(msg, truncateText(string(firstResp.Body), 120)))
 }
 
 // runExperimentalAccount executes TaskExperimental for one account (strictly opt-in & CN-only).
@@ -1496,21 +2420,42 @@ func (s *Scheduler) runExperimentalAccount(
 		res.Error = authErr.Error()
 		return res
 	}
-	if growthResp.StatusCode >= 200 && growthResp.StatusCode < 300 {
+	if growthResp.StatusCode >= 200 && growthResp.StatusCode < 300 && code == 0 {
 		for _, taskCode := range extractClaimableTaskCodes(growthResp.Body) {
-			claimURL := fmt.Sprintf("%s/v2/activity/growth/tasks/%s/claim", ep.ChatBase, url.PathEscape(taskCode))
+			claimURL := fmt.Sprintf("%s/activity/growth/tasks/%s/claim", ep.ChatBase, url.PathEscape(taskCode))
 			cResp, cErr := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
 				Method:  http.MethodPost,
 				URL:     claimURL,
 				Headers: headers,
 				Body:    []byte("{}"),
 			})
-			if cErr == nil && cResp.StatusCode >= 200 && cResp.StatusCode < 300 {
-				cCode, _ := parseAPICodeMessage(cResp.Body)
-				if cCode == 0 || cCode == -1 {
+			if cErr != nil {
+				continue
+			}
+			cCode, cMsg := parseAPICodeMessage(cResp.Body)
+			if cResp.StatusCode == http.StatusBadRequest {
+				// Fall back to the web domain with web headers.
+				webHeaders := webClaimHeaders(acct.Cred)
+				webResp, wErr := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
+					Method:  http.MethodPost,
+					URL:     "https://www.workbuddy.cn/activity/growth/tasks/" + url.PathEscape(taskCode) + "/claim",
+					Headers: webHeaders,
+					Body:    []byte("{}"),
+				})
+				if wErr != nil {
+					continue
+				}
+				wCode, wMsg := parseAPICodeMessage(webResp.Body)
+				if webResp.StatusCode >= 200 && webResp.StatusCode < 300 && wCode == 0 {
 					claimedGrowth++
 				}
+				_ = wMsg
+				continue
 			}
+			if cResp.StatusCode >= 200 && cResp.StatusCode < 300 && cCode == 0 {
+				claimedGrowth++
+			}
+			_ = cMsg
 		}
 	}
 
@@ -1533,7 +2478,7 @@ func (s *Scheduler) runExperimentalAccount(
 				})
 				if cErr == nil && cResp.StatusCode >= 200 && cResp.StatusCode < 300 {
 					cCode, _ := parseAPICodeMessage(cResp.Body)
-					if cCode == 0 || cCode == -1 {
+					if cCode == 0 {
 						claimedSchool++
 					}
 				}
@@ -1547,6 +2492,23 @@ func (s *Scheduler) runExperimentalAccount(
 		"school_claimed": claimedSchool,
 	}
 	return res
+}
+
+// webClaimHeaders builds the web-domain claim headers (upstream _web_claim_headers).
+func webClaimHeaders(cred authstore.Credential) http.Header {
+	h := make(http.Header)
+	h.Set("Authorization", "Bearer "+cred.AccessToken)
+	h.Set("Accept", "application/json, text/plain, */*")
+	h.Set("Content-Type", "application/json")
+	h.Set("Origin", "https://www.workbuddy.cn")
+	h.Set("Referer", "https://www.workbuddy.cn/profile/growth-center")
+	h.Set("x-client-platform", "web")
+	h.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36")
+	if cred.UID != "" {
+		h.Set("X-User-Id", cred.UID)
+	}
+	h.Set("X-Domain", "https://www.workbuddy.cn")
+	return h
 }
 
 // --- JSON & response parsing helpers ---
@@ -1595,6 +2557,7 @@ func isHTTPAuthFailure(statusCode, code int, msg string, body []byte) bool {
 type parsedTravelStatus struct {
 	Status            string
 	RecordID          int64
+	RewardCredit      int64
 	Completed         bool
 	Idle              bool
 	DailyLimitReached bool
@@ -1655,6 +2618,12 @@ func parseTravelStatus(body []byte) parsedTravelStatus {
 		out.DailyLimitReached = v
 	} else if v, ok := anyToBool(target["dailyLimitReached"]); ok {
 		out.DailyLimitReached = v
+	}
+
+	if v, ok := anyToInt64(target["reward_credit"]); ok && v > 0 {
+		out.RewardCredit = v
+	} else if v, ok := anyToInt64(target["rewardCredit"]); ok && v > 0 {
+		out.RewardCredit = v
 	}
 
 	if v, ok := anyToBool(target["can_claim"]); ok && v {
@@ -1786,22 +2755,44 @@ func isTaskClaimable(m map[string]any) bool {
 	if received, ok := anyToBool(m["received"]); ok && received {
 		return false
 	}
-	if canClaim, ok := anyToBool(m["can_claim"]); ok {
-		return canClaim
-	}
-	if canClaim, ok := anyToBool(m["canClaim"]); ok {
-		return canClaim
-	}
-	status := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+	acceptStatus := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+		anyToString(m["accept_status"]),
+		anyToString(m["acceptStatus"]),
 		anyToString(m["status"]),
 		anyToString(m["state"]),
 	)))
-	switch status {
-	case "claimable", "can_claim", "completed", "complete", "finished", "unclaimed", "ready_to_claim":
-		return true
-	default:
+	// Already claimed/received states are terminal.
+	switch acceptStatus {
+	case "claimed", "received", "rewarded", "already_claimed":
 		return false
 	}
+
+	// Explicit completion/claimable markers.
+	switch acceptStatus {
+	case "completed", "complete", "finished", "unaccepted_completed",
+		"unclaimed", "claimable", "can_claim", "ready_to_claim":
+		return true
+	}
+	if canClaim, ok := anyToBool(m["can_claim"]); ok && canClaim {
+		return true
+	}
+	if canClaim, ok := anyToBool(m["canClaim"]); ok && canClaim {
+		return true
+	}
+
+	// progress.current >= progress.target > 0 with a not-yet-claimed status.
+	return curTargetComplete(m)
+}
+
+// curTargetComplete reports whether progress.current >= progress.target > 0.
+func curTargetComplete(m map[string]any) bool {
+	progress, ok := m["progress"].(map[string]any)
+	if !ok || progress == nil {
+		return false
+	}
+	cur, curOK := anyToInt(progress["current"])
+	tgt, tgtOK := anyToInt(progress["target"])
+	return curOK && tgtOK && tgt > 0 && cur >= tgt
 }
 
 func anyToString(v any) string {

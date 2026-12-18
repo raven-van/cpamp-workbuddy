@@ -680,19 +680,75 @@ func firstNonEmpty(vals ...string) string {
 // Post-login hooks
 // ---------------------------------------------------------------------------
 
+// cnCheckinDuplicateCodes are CN daily check-in business codes that mean the
+// user already checked in today (idempotent, not a failure).
+var cnCheckinDuplicateCodes = map[int]bool{10001: true, 14001: true}
+
+// cnCheckinAlreadyMarkers are message substrings indicating today's check-in
+// already happened; used to distinguish a duplicate code from a transient one.
+var cnCheckinAlreadyMarkers = []string{
+	"already checked",
+	"already check",
+	"already signed",
+	"今日已签到",
+	"已签到",
+	"daily check-in already",
+}
+
+func isAlreadyCheckedIn(code int, msg string) bool {
+	if !cnCheckinDuplicateCodes[code] {
+		return false
+	}
+	lowered := strings.ToLower(msg)
+	for _, marker := range cnCheckinAlreadyMarkers {
+		if strings.Contains(lowered, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Provider) runPostLoginHooks(ctx context.Context, reg region.Region, cfg config.Config, ep region.Endpoints, cred authstore.Credential) {
 	acct := cred.AccountContext()
 	opts := cfg.HeaderOptions()
 
 	if reg == region.RegionCN && cfg.PostLoginCheckin {
-		headers := region.BillingHeaders(reg, ep, opts, acct)
-		if _, err := p.do(ctx, http.MethodPost, ep.BillingBase+region.DailyCheckinPaths(reg)[0], headers, []byte("{}")); err != nil {
-			p.log(ctx, "warn", "workbuddy post-login checkin failed", map[string]any{"error": err.Error()})
-		}
+		p.runCNPostLoginCheckin(ctx, ep, opts, acct)
 	}
 
 	if reg == region.RegionGlobal {
 		p.runGlobalPostLoginHooks(ctx, cfg, ep, cred, opts)
+	}
+}
+
+// runCNPostLoginCheckin performs the best-effort CN daily check-in, logging
+// idempotent already-checked-in responses at info/debug and other failures as warnings.
+func (p *Provider) runCNPostLoginCheckin(ctx context.Context, ep region.Endpoints, opts region.HeaderOptions, acct region.AccountContext) {
+	headers := region.BillingHeaders(region.RegionCN, ep, opts, acct)
+	checkinURL := ep.BillingBase + region.DailyCheckinPaths(region.RegionCN)[0]
+	resp, err := p.do(ctx, http.MethodPost, checkinURL, headers, []byte("{}"))
+	if err != nil {
+		p.log(ctx, "warn", "workbuddy post-login checkin failed", map[string]any{"error": err.Error()})
+		return
+	}
+	env, decoded := decodeEnvelope(resp.Body)
+	if decoded && isAlreadyCheckedIn(env.Code, env.Msg) {
+		p.log(ctx, "info", "workbuddy post-login checkin already done", map[string]any{"code": env.Code, "msg": strings.TrimSpace(env.Msg)})
+		return
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		p.log(ctx, "warn", "workbuddy post-login checkin failed", map[string]any{
+			"status": resp.StatusCode,
+			"detail": detailFrom(env, decoded, resp.Body, resp.StatusCode),
+		})
+		return
+	}
+	if !decoded {
+		p.log(ctx, "warn", "workbuddy post-login checkin returned invalid body", map[string]any{"status": resp.StatusCode})
+		return
+	}
+	if env.Code != 0 {
+		p.log(ctx, "warn", "workbuddy post-login checkin failed", map[string]any{"code": env.Code, "msg": strings.TrimSpace(env.Msg)})
 	}
 }
 
@@ -702,9 +758,10 @@ func (p *Provider) runGlobalPostLoginHooks(ctx context.Context, cfg config.Confi
 
 	registered, registerErr := p.checkGlobalRegistered(ctx, ep, headers, cred.UID)
 	if registerErr != nil {
+		// Never submit a region when the registration state could not be
+		// determined: an error response must not be mistaken for "not registered".
 		p.log(ctx, "warn", "workbuddy global registration check failed", map[string]any{"error": registerErr.Error()})
-	}
-	if !registered {
+	} else if !registered {
 		country := strings.ToUpper(strings.TrimSpace(cred.Region))
 		if country == "" {
 			country = strings.ToUpper(strings.TrimSpace(cfg.GlobalDefaultRegion))
@@ -717,14 +774,51 @@ func (p *Provider) runGlobalPostLoginHooks(ctx context.Context, cfg config.Confi
 	}
 
 	if cfg.PostLoginCheckin {
-		if _, err := p.do(ctx, http.MethodPost, ep.BillingBase+region.GlobalTrialPath, headers, []byte("{}")); err != nil {
-			p.log(ctx, "warn", "workbuddy global trial failed", map[string]any{"error": err.Error()})
+		p.runGlobalTrial(ctx, ep, headers)
+	}
+}
+
+// runGlobalTrial claims the one-off global IDE trial (best-effort). Code 14051
+// means the trial was already claimed and is logged cleanly as idempotent.
+func (p *Provider) runGlobalTrial(ctx context.Context, ep region.Endpoints, headers http.Header) {
+	resp, err := p.do(ctx, http.MethodPost, ep.BillingBase+region.GlobalTrialPath, headers, []byte("{}"))
+	if err != nil {
+		p.log(ctx, "warn", "workbuddy global trial failed", map[string]any{"error": err.Error()})
+		return
+	}
+	env, decoded := decodeEnvelope(resp.Body)
+	if decoded && env.Code == 14051 {
+		p.log(ctx, "info", "workbuddy global trial already claimed", map[string]any{"code": env.Code})
+		return
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// A non-2xx response can still carry the idempotent 14051 envelope.
+		if decoded {
+			p.log(ctx, "warn", "workbuddy global trial failed", map[string]any{
+				"status": resp.StatusCode,
+				"code":   env.Code,
+				"msg":    strings.TrimSpace(env.Msg),
+			})
+		} else {
+			p.log(ctx, "warn", "workbuddy global trial failed", map[string]any{
+				"status": resp.StatusCode,
+				"body":   strings.TrimSpace(string(resp.Body)),
+			})
 		}
+		return
+	}
+	if !decoded {
+		p.log(ctx, "warn", "workbuddy global trial returned invalid body", map[string]any{"status": resp.StatusCode})
+		return
+	}
+	if env.Code != 0 {
+		p.log(ctx, "warn", "workbuddy global trial failed", map[string]any{"code": env.Code, "msg": strings.TrimSpace(env.Msg)})
 	}
 }
 
 // checkGlobalRegistered returns true when the global account is already
-// registered for the copilot realm.
+// registered for the copilot realm. Any network/HTTP/undecodable response is
+// returned as an error so callers never submit a region on indeterminate state.
 func (p *Provider) checkGlobalRegistered(ctx context.Context, ep region.Endpoints, headers http.Header, uid string) (bool, error) {
 	u := ep.BillingBase + region.GlobalRegisterPath + "?userId=" + url.QueryEscape(uid)
 	resp, err := p.do(ctx, http.MethodGet, u, headers, nil)
@@ -738,7 +832,9 @@ func (p *Provider) checkGlobalRegistered(ctx context.Context, ep region.Endpoint
 	if !ok {
 		return false, errors.New("register check: invalid response body")
 	}
-	if env.Code == 0 {
+	// 0 and 200 both mean already registered; the payload may carry the
+	// registration state inside a nested JSON-string `data` field.
+	if env.Code == 0 || env.Code == 200 {
 		return true, nil
 	}
 	if env.Code == 500 || strings.Contains(strings.ToLower(env.Msg), "region") {
@@ -747,10 +843,45 @@ func (p *Provider) checkGlobalRegistered(ctx context.Context, ep region.Endpoint
 	return false, fmt.Errorf("register check: code %d: %s", env.Code, env.Msg)
 }
 
+// countryInfo is a normalized country/region entry from
+// /billing/area/get-country-code. It accepts both the legacy
+// countryCode/countryFullName/countryName shape and the real IOS2/EnName/Code
+// shape.
 type countryInfo struct {
 	CountryCode     string `json:"countryCode"`
 	CountryFullName string `json:"countryFullName"`
 	CountryName     string `json:"countryName"`
+}
+
+// UnmarshalJSON normalizes the real upstream payload
+// ({"IOS2":"SG","EnName":"Singapore","Code":"65","IOS3":"SGP","Name":"新加坡"})
+// onto the canonical submission fields:
+//
+//	CountryName (ISO2)          <- IOS2
+//	CountryFullName (English)   <- EnName
+//	CountryCode (dialing code)  <- Code
+//
+// Legacy countryCode/countryFullName/countryName fields remain supported and
+// take precedence when present.
+func (c *countryInfo) UnmarshalJSON(data []byte) error {
+	type rawCountry struct {
+		CountryCode     string `json:"countryCode"`
+		CountryFullName string `json:"countryFullName"`
+		CountryName     string `json:"countryName"`
+		IOS2            string `json:"IOS2"`
+		EnName          string `json:"EnName"`
+		Code            string `json:"Code"`
+		IOS3            string `json:"IOS3"`
+		Name            string `json:"Name"`
+	}
+	var raw rawCountry
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	c.CountryCode = firstNonEmpty(raw.CountryCode, raw.Code)
+	c.CountryFullName = firstNonEmpty(raw.CountryFullName, raw.EnName, raw.Name)
+	c.CountryName = firstNonEmpty(raw.CountryName, raw.IOS2, raw.IOS3)
+	return nil
 }
 
 func (p *Provider) lookupCountry(ctx context.Context, ep region.Endpoints, headers http.Header, iso2 string) (countryInfo, bool) {
@@ -771,6 +902,7 @@ func (p *Provider) lookupCountry(ctx context.Context, ep region.Endpoints, heade
 	if !ok {
 		return countryInfo{}, false
 	}
+	iso2 = strings.TrimSpace(iso2)
 	for _, e := range entries {
 		if strings.EqualFold(strings.TrimSpace(e.CountryName), iso2) {
 			return e, true
@@ -780,16 +912,21 @@ func (p *Provider) lookupCountry(ctx context.Context, ep region.Endpoints, heade
 }
 
 // decodeCountryEntries handles the nested JSON-string `data` payload returned
-// by /billing/area/get-country-code.
+// by /billing/area/get-country-code. The real upstream envelope is
+// {"code":0,"data":"{\"list\":[{\"IOS2\":\"SG\",...}]}"} where `data` may be a
+// JSON-encoded string containing an object with a list, or a direct array.
 func decodeCountryEntries(raw json.RawMessage) ([]countryInfo, bool) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, false
 	}
 	// data may be a JSON-encoded string containing a JSON array or object.
 	var asString string
 	if err := json.Unmarshal(trimmed, &asString); err == nil {
 		trimmed = bytes.TrimSpace([]byte(asString))
+		if len(trimmed) == 0 || trimmed[0] != '{' && trimmed[0] != '[' {
+			return nil, false
+		}
 	}
 	var direct []countryInfo
 	if err := json.Unmarshal(trimmed, &direct); err == nil && len(direct) > 0 {
@@ -955,8 +1092,11 @@ func (p *Provider) refreshOnce(ctx context.Context, reg region.Region, cred auth
 	}
 	updated.LastRefreshAt = now.Unix()
 	updated.ConsecutiveAuthFailures = 0
-	updated.Disabled = false
-	updated.DisabledReason = ""
+	if cred.IsAutoDisabled() {
+		updated.Disabled = false
+		updated.DisabledReason = ""
+		updated.DisabledBy = ""
+	}
 	return updated, nil
 }
 

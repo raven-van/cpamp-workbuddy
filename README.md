@@ -13,14 +13,16 @@ Native **CLIProxyAPI v8** (`ABIVersion=1`, `SchemaVersion=15`) + **CPAMP v2** C-
 - **Streaming & Non-Streaming `ProviderExecutor`**
   - OpenAI-compatible input/output (`executor_input_formats: ["openai"]`, `executor_output_formats: ["openai"]`), leveraging CPA v8's built-in format translators (Claude, Responses, Gemini, etc.).
   - Region-accurate endpoints, headers, User-Agent profiles, DeepSeek thinking/effort clamping (preserving Global `deepseek-v4.1-flash` `max` effort), `reasoning_as_content` fallback, `/v2` → `/console` channel-check fallback (`11128`), and async `host.stream.emit`/`host.stream.close` bridging.
-  - Structured `pluginabi.Error` envelopes carrying `http_status`, `retry_after_seconds`, `credential_scoped`, and CPA routing codes (`credential_quota`, `transient_rate_limit`, `model_not_found`, `request_scoped`, `stream_truncated`, `transient_transport`, `not_implemented`).
+  - Bounded pre-first-byte transport retry (3 attempts / 6s budget, reusing prepared request bytes; never retries an HTTP response or post-chunk stream failures).
+  - Structured `pluginabi.Error` envelopes carrying `http_status`, `retry_after_seconds`, `credential_scoped`, and CPA routing codes (`credential_quota`, `transient_rate_limit`, `model_not_found`, `request_scoped`, `stream_truncated`, `transient_transport`, `not_implemented`), including PHX nested `error.data` envelopes (`14018`), model-scoped `6004` reset timestamps, and free-tier `11158` → `404 model_not_found`.
+  - Credential-wide quota exhaustion (`14018`) is reported to the scheduler (the executor's `req.AuthID` is translated to the runtime `auth_index`), which issues a bounded `host.routing.reset_cooldown` callback only after a fresh balance snapshot observes credit recovery (`remaining > 0` or `unlimited`) on an enabled account (`no-op` on older CPA hosts, with a one-time warning).
 - **Native `QuotaProvider`**
   - Serves `GET`/`POST /v8/management/plugins/<id>/quota` for both `workbuddy-cn` and `workbuddy-global` credentials, returning CPAMP v2-compatible `Subscription`, `Summary`, `Groups`, and `Buckets` (remaining credits, active packages, RFC3339 reset timestamps).
 - **Built-in Lifecycle-Managed Background Scheduler**
   - Runs inside CPA using `host.auth.*` and `host.http.do` callbacks; hot-reloads on `plugin.reconfigure` and drains cleanly on `plugin.quiesce` / `shutdown`.
-  - Daily check-in for CN (with throttle retry and already-checked-in idempotency) + read-only balance refresh for Global.
-  - Proactive near-expiry token keepalive (72h / 24h unknown / 14d rotation) with optional auto-disable on repeated 401/12153 rejections.
-  - Routine daily activity reporting (CN & Global) and CN-only buddy travel patrol (strictly gated out for Global).
+  - Daily check-in for CN (5xx/`10001`-only retry backoff, already-checked-in idempotency, balance refresh even after business failure) + read-only balance refresh for Global.
+  - Proactive near-expiry token keepalive (72h / 24h unknown / 14d rotation) with optional auto-disable on repeated 401/12153 rejections; scheduler auto-disables carry `disabled_by: "scheduler_auth"`, never empty a provider/region pool (pool-empty guard), and successful refreshes never clear manual user disables. Auto-disabled credentials are probed by keepalive at most once per hour and recover on a successful refresh.
+  - Routine daily activity reporting (CN & Global, full `chat_request_send` event shape, 1.5s spacing) with a CN-only post-report streak/reward chain (streak, gift/compensation, reward-state, makeup, redeem, lottery, forced buddy adoption; daily idempotent) and CN-only buddy travel patrol (strictly gated out for Global; agreement-before-adopt, precondition/no-buddy skips, `location_id: 4`).
   - Deterministic daily random delay window (`random_delay_minutes`) and per-account stagger (`account_delay_min_seconds` / `account_delay_max_seconds`).
   - Seasonal/promotional activity tasks isolated behind `experimental_activity_tasks_enabled: false`.
 - **CPAMP v2 Visual Config, Tier 2 Open-Access Extension & Embedded Views**

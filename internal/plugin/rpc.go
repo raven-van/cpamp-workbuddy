@@ -180,16 +180,22 @@ func New(hostClient *hostclient.Client) *Runtime {
 		rt.cfg,
 	)
 	rt.scheduler.SetRefreshErrorClassifier(scheduler.RefreshErrorClassifierFunc(classifyOAuthRefreshError))
+	rt.executor.SetQuotaErrorObserver(func(authIndex string) {
+		rt.scheduler.MarkQuotaExhausted(authIndex)
+	})
 	rt.quota.SetBalanceObserver(func(cred authstore.Credential, summary quota.BalanceSummary) {
 		if rt.scheduler == nil {
 			return
 		}
-		rt.scheduler.RecordBalance(cred, "", scheduler.BalanceSnapshot{
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		rt.scheduler.RecordBalanceAndRecover(ctx, cred, "", scheduler.BalanceSnapshot{
 			Remaining:      summary.Remaining,
 			Used:           summary.Used,
 			Total:          summary.Total,
 			ActivePackages: summary.ActivePackages,
 			ExpiringSoon:   summary.ExpiringSoon,
+			Unlimited:      summary.Unlimited,
 			FetchedAt:      summary.FetchedAt,
 		})
 	})
@@ -625,7 +631,10 @@ type balanceFetcherAdapter struct {
 }
 
 func (a balanceFetcherAdapter) FetchBalance(ctx context.Context, cred authstore.Credential) (scheduler.BalanceSnapshot, error) {
-	summary, err := a.quota.FetchBalance(ctx, cred)
+	// The scheduler records the snapshot itself with full account context
+	// (key, auth_index, disabled), so suppress the quota observer here to avoid
+	// a second observation with a detached context and empty file name.
+	summary, err := a.quota.FetchBalance(quota.WithObserverSuppressed(ctx), cred)
 	if err != nil {
 		return scheduler.BalanceSnapshot{}, err
 	}
@@ -635,6 +644,7 @@ func (a balanceFetcherAdapter) FetchBalance(ctx context.Context, cred authstore.
 		Total:          summary.Total,
 		ActivePackages: summary.ActivePackages,
 		ExpiringSoon:   summary.ExpiringSoon,
+		Unlimited:      summary.Unlimited,
 		FetchedAt:      summary.FetchedAt,
 	}, nil
 }

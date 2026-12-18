@@ -4,9 +4,12 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 
 	"github.com/raven-van/cpamp-workbuddy/internal/authstore"
 	"github.com/raven-van/cpamp-workbuddy/internal/config"
@@ -87,6 +90,46 @@ type Scheduler struct {
 	// Per-account lock registry serializing read-modify-write credential saves.
 	acctLocksMu sync.Mutex
 	acctLocks   map[string]*sync.Mutex
+
+	// disableMu serializes the auto-disable threshold check + pool-empty guard
+	// + credential persistence so concurrent tasks cannot race to empty a
+	// provider/region pool.
+	disableMu sync.Mutex
+
+	// Daily per-account (uid → CST date YYYY-MM-DD) idempotency markers.
+	rewardClaimed   map[string]string
+	adoptTriedToday map[string]string
+
+	// autoDisabledProbeAt is the per-account probe cooldown for keepalive
+	// recovery of scheduler auto-disabled credentials (key → last attempt).
+	autoDisabledProbeAt map[string]time.Time
+
+	// Credential-wide quota exhaustion recovery. Populated by the executor's
+	// quota observer and by balance snapshots; cleared after one successful
+	// host.routing.reset_cooldown request or on the next CST day rollover.
+	// Keyed by auth_index. quotaExhaustedByKey mirrors the same markers by
+	// accountKey so balance observers (which only know the credential) can
+	// resolve a credential to its auth_index.
+	quotaExhausted      map[string]time.Time
+	quotaExhaustedByKey map[string]time.Time
+	quotaResetAttempt   map[string]int
+	quotaResetDay       string
+	quotaResetLastAt    map[string]time.Time
+	// keyToAuthIndex maps accountKey → auth_index, learned from
+	// enumerateAccounts / RecordBalance so recovery can resolve the host
+	// auth_index without a full auth listing on the hot path.
+	keyToAuthIndex map[string]string
+	// keyDisabled records the last observed disabled state for an account key
+	// (from enumerateAccounts), so balance-triggered recovery never acts on a
+	// disabled credential.
+	keyDisabled map[string]bool
+	// authIDToIndex maps the credential identifiers CPA passes to executors
+	// (auth.ID = credential file ID/name) to the runtime auth_index used by
+	// host.routing.reset_cooldown. ExecutorRequest.AuthID is auth.ID, not
+	// auth.Index, so 14018 markers must be translated through this map.
+	authIDToIndex map[string]string
+	// unsupportedResetLogged guards the one-time "older host" warning.
+	unsupportedResetLogged bool
 }
 
 // New constructs a Scheduler with the given narrow host/domain dependencies and config.
@@ -103,30 +146,369 @@ func New(
 	copy(delays, defaultCheckinRetryDelays)
 
 	return &Scheduler{
-		authHost:           authHost,
-		httpClient:         httpClient,
-		refresher:          refresher,
-		balances:           balances,
-		logger:             logger,
-		cfg:                cloneConfig(cfg),
-		clock:              time.Now,
-		sleepFn:            SleepWithContext,
-		checkinRetryDelays: delays,
-		accountBaseGap:     0,
-		randIntn:           cryptoRandIntn,
-		errClassifier:      RefreshErrorClassifierFunc(ClassifyRefreshError),
-		taskBaseCtx:        taskCtx,
-		taskBaseCancel:     taskCancel,
-		reconfigCh:         make(chan struct{}, 1),
-		runningTasks:       make(map[TaskKind]bool),
-		lastFired:          make(map[TaskKind]map[string]struct{}),
-		lastRuns:           make(map[TaskKind]RunRecord),
-		history:            make([]RunRecord, 0, 32),
-		balanceCache:       make(map[string]BalanceSnapshot),
-		balanceAttemptAt:   make(map[string]time.Time),
-		accountMeta:        make(map[string]*accountRuntimeMeta),
-		acctLocks:          make(map[string]*sync.Mutex),
+		authHost:            authHost,
+		httpClient:          httpClient,
+		refresher:           refresher,
+		balances:            balances,
+		logger:              logger,
+		cfg:                 cloneConfig(cfg),
+		clock:               time.Now,
+		sleepFn:             SleepWithContext,
+		checkinRetryDelays:  delays,
+		accountBaseGap:      0,
+		randIntn:            cryptoRandIntn,
+		errClassifier:       RefreshErrorClassifierFunc(ClassifyRefreshError),
+		taskBaseCtx:         taskCtx,
+		taskBaseCancel:      taskCancel,
+		reconfigCh:          make(chan struct{}, 1),
+		runningTasks:        make(map[TaskKind]bool),
+		lastFired:           make(map[TaskKind]map[string]struct{}),
+		lastRuns:            make(map[TaskKind]RunRecord),
+		history:             make([]RunRecord, 0, 32),
+		balanceCache:        make(map[string]BalanceSnapshot),
+		balanceAttemptAt:    make(map[string]time.Time),
+		accountMeta:         make(map[string]*accountRuntimeMeta),
+		acctLocks:           make(map[string]*sync.Mutex),
+		rewardClaimed:       make(map[string]string),
+		adoptTriedToday:     make(map[string]string),
+		autoDisabledProbeAt: make(map[string]time.Time),
+		quotaExhausted:      make(map[string]time.Time),
+		quotaExhaustedByKey: make(map[string]time.Time),
+		quotaResetAttempt:   make(map[string]int),
+		quotaResetLastAt:    make(map[string]time.Time),
+		keyToAuthIndex:      make(map[string]string),
+		keyDisabled:         make(map[string]bool),
+		authIDToIndex:       make(map[string]string),
 	}
+}
+
+// quotaResetMaxAttemptsPerDay bounds how many host.routing.reset_cooldown
+// attempts are made for one credential between CST day rollovers.
+const quotaResetMaxAttemptsPerDay = 3
+
+// quotaResetRetryBackoff is the minimum delay between two failed
+// host.routing.reset_cooldown attempts for the same credential, preventing a
+// tight retry loop. A real credit recovery (0 → >0) is never delayed by this:
+// it only applies after a ResetCooldown call returns an error.
+const quotaResetRetryBackoff = 5 * time.Minute
+
+// MarkQuotaExhausted records that a credential hit credential-wide quota
+// exhaustion (upstream PHX code 14018) at the scheduler clock time. Marking is
+// idempotent: while a credential remains marked, repeated 14018 observations
+// do not extend the recovery timer or reset the day's attempt budget.
+func (s *Scheduler) MarkQuotaExhausted(authID string) {
+	if s == nil {
+		return
+	}
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return
+	}
+	now := s.now()
+	day := cstDay(now)
+	s.mu.Lock()
+	s.ensureQuotaMapsLocked()
+	s.rollQuotaBudgetLocked(day)
+	// The executor passes ExecutorRequest.AuthID, which CPA sets to auth.ID
+	// (the credential record ID / file name), NOT auth.Index. Translate it to
+	// the runtime auth_index so recovery can hand the right index to
+	// host.routing.reset_cooldown. Fall back to storing the raw identifier when
+	// no mapping is known yet.
+	authIndex := s.resolveAuthIndexLocked(authID)
+	if _, ok := s.quotaExhausted[authIndex]; !ok {
+		s.quotaExhausted[authIndex] = now
+	}
+	// Mirror by accountKey when the auth_index ↔ accountKey mapping is known,
+	// so a subsequent balance recovery can find this marker from the credential
+	// alone.
+	for key, idx := range s.keyToAuthIndex {
+		if idx != authIndex {
+			continue
+		}
+		if _, ok := s.quotaExhaustedByKey[key]; !ok {
+			s.quotaExhaustedByKey[key] = now
+		}
+		break
+	}
+	s.mu.Unlock()
+}
+
+// resolveAuthIndexLocked maps any credential identifier CPA may pass
+// (auth.ID / file name / auth_index) to the runtime auth_index. Must be called
+// with s.mu held.
+func (s *Scheduler) resolveAuthIndexLocked(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	if idx, ok := s.authIDToIndex[id]; ok && idx != "" {
+		return idx
+	}
+	for _, idx := range s.keyToAuthIndex {
+		if idx == id {
+			return id
+		}
+	}
+	return id
+}
+
+// ClearQuotaExhausted removes a credential from quota-exhaustion recovery
+// (called after a successful reset_cooldown request or when quota is
+// replenished). The day's attempt budget is kept until the next CST day.
+func (s *Scheduler) ClearQuotaExhausted(authIndex string) {
+	if s == nil {
+		return
+	}
+	authIndex = strings.TrimSpace(authIndex)
+	if authIndex == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.quotaExhausted, authIndex)
+	for key, idx := range s.keyToAuthIndex {
+		if idx == authIndex {
+			delete(s.quotaExhaustedByKey, key)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) ensureQuotaMapsLocked() {
+	if s.quotaExhausted == nil {
+		s.quotaExhausted = make(map[string]time.Time)
+	}
+	if s.quotaExhaustedByKey == nil {
+		s.quotaExhaustedByKey = make(map[string]time.Time)
+	}
+	if s.quotaResetAttempt == nil {
+		s.quotaResetAttempt = make(map[string]int)
+	}
+	if s.quotaResetLastAt == nil {
+		s.quotaResetLastAt = make(map[string]time.Time)
+	}
+}
+
+func (s *Scheduler) rollQuotaBudgetLocked(day string) {
+	if s.quotaResetDay != day {
+		// New CST day: start a fresh recovery budget.
+		s.quotaResetDay = day
+		s.quotaResetAttempt = make(map[string]int)
+	}
+}
+
+// quotaExhaustedAtLocked reports whether authIndex is currently marked
+// quota-exhausted and, if so, when the marker was first recorded.
+func (s *Scheduler) quotaExhaustedAtLocked(authIndex string) (time.Time, bool) {
+	if t, ok := s.quotaExhausted[authIndex]; ok {
+		return t, true
+	}
+	for key, idx := range s.keyToAuthIndex {
+		if idx == authIndex {
+			if t, ok := s.quotaExhaustedByKey[key]; ok {
+				return t, true
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
+// quotaExhaustedAtByKeyLocked reports whether accountKey is currently marked
+// quota-exhausted and, if so, when the marker was first recorded.
+func (s *Scheduler) quotaExhaustedAtByKeyLocked(key string) (time.Time, bool) {
+	if t, ok := s.quotaExhaustedByKey[key]; ok {
+		return t, true
+	}
+	if idx := s.keyToAuthIndex[key]; idx != "" {
+		if t, ok := s.quotaExhausted[idx]; ok {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// markQuotaExhaustedByKey records quota exhaustion for an account key (used
+// when a balance snapshot observes zero remaining credit on an enabled
+// account). Marking is idempotent and also mirrors to the resolved auth_index.
+func (s *Scheduler) markQuotaExhaustedByKey(key string) {
+	if s == nil || key == "" {
+		return
+	}
+	now := s.now()
+	day := cstDay(now)
+	s.mu.Lock()
+	s.ensureQuotaMapsLocked()
+	s.rollQuotaBudgetLocked(day)
+	if _, ok := s.quotaExhaustedByKey[key]; !ok {
+		s.quotaExhaustedByKey[key] = now
+	}
+	if idx := s.keyToAuthIndex[key]; idx != "" {
+		if _, ok := s.quotaExhausted[idx]; !ok {
+			s.quotaExhausted[idx] = now
+		}
+	}
+	s.mu.Unlock()
+}
+
+// resolveAuthIndexForAccount resolves the host auth_index for key. The mapping
+// is learned from enumerateAccounts / RecordBalance; when it is missing (for
+// example a quota observer that fired before any account enumeration), it
+// performs one host.auth.list lookup.
+func (s *Scheduler) resolveAuthIndexForAccount(ctx context.Context, key string) (string, error) {
+	if s == nil || key == "" {
+		return "", nil
+	}
+	s.mu.Lock()
+	idx := s.keyToAuthIndex[key]
+	s.mu.Unlock()
+	if idx != "" {
+		return idx, nil
+	}
+	if s.authHost == nil {
+		return "", nil
+	}
+	accounts, err := s.enumerateAccounts(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, acct := range accounts {
+		if acct.Key == key {
+			s.mu.Lock()
+			idx = s.keyToAuthIndex[key]
+			s.mu.Unlock()
+			return idx, nil
+		}
+	}
+	return "", nil
+}
+
+// maybeRecoverQuotaExhausted triggers host.routing.reset_cooldown only when
+// all of the following hold:
+//   - the credential is enabled (not disabled by the user or by auto-disable);
+//   - it was previously marked quota-exhausted (14018 or a zero-credit balance);
+//   - a fresh balance snapshot now reports credit recovery (Remaining > 0 or
+//     Unlimited), passed through recovered;
+//   - the daily attempt budget is not spent, and either no prior attempt
+//     failed within quotaResetRetryBackoff.
+//
+// It is a no-op when the host client does not expose ResetCooldown.
+func (s *Scheduler) maybeRecoverQuotaExhausted(ctx context.Context, authIndex string, disabled, recovered bool) {
+	if s == nil || s.authHost == nil {
+		return
+	}
+	if disabled || !recovered {
+		return
+	}
+	authIndex = strings.TrimSpace(authIndex)
+	if authIndex == "" {
+		return
+	}
+	// Check the host capability before touching any budget or state: hosts
+	// that do not implement ResetCooldown must not burn attempts or start a
+	// retry backoff.
+	resetter, ok := s.authHost.(interface {
+		ResetCooldown(context.Context, string) (*pluginapi.HostRoutingResetCooldownResponse, error)
+	})
+	if !ok {
+		s.ClearQuotaExhausted(authIndex)
+		return
+	}
+	// If a previous call already latched that this CPA host does not implement
+	// reset_cooldown, do not burn attempt budget or spam "requested" logs.
+	if u, ok := s.authHost.(interface{ ResetCooldownUnsupported() bool }); ok && u.ResetCooldownUnsupported() {
+		s.ClearQuotaExhausted(authIndex)
+		return
+	}
+
+	now := s.now()
+	day := cstDay(now)
+	s.mu.Lock()
+	s.ensureQuotaMapsLocked()
+	s.rollQuotaBudgetLocked(day)
+	if _, marked := s.quotaExhaustedAtLocked(authIndex); !marked {
+		s.mu.Unlock()
+		return
+	}
+	attempts := s.quotaResetAttempt[authIndex]
+	if attempts >= quotaResetMaxAttemptsPerDay {
+		s.mu.Unlock()
+		return
+	}
+	if last, ok := s.quotaResetLastAt[authIndex]; ok && now.Before(last.Add(quotaResetRetryBackoff)) {
+		s.mu.Unlock()
+		return
+	}
+	s.quotaResetAttempt[authIndex] = attempts + 1
+	s.mu.Unlock()
+
+	resp, err := resetter.ResetCooldown(ctx, authIndex)
+	if err != nil {
+		// Keep the marker and start the retry backoff: a later recovery pass
+		// may succeed once the host is healthy again.
+		s.mu.Lock()
+		s.quotaResetLastAt[authIndex] = now
+		s.mu.Unlock()
+		s.log(ctx, "warn", "scheduler quota reset_cooldown attempt failed", map[string]any{
+			"auth_index": authIndex,
+			"attempt":    attempts + 1,
+			"error":      err.Error(),
+		})
+		return
+	}
+	// Successful reset: clear both the marker and the failed-attempt backoff so
+	// a fresh exhaustion + recovery cycle is never suppressed by a prior success.
+	s.mu.Lock()
+	delete(s.quotaResetLastAt, authIndex)
+	s.mu.Unlock()
+	// Older CPA hosts silently no-op ResetCooldown (returning nil, nil). The
+	// host client latches that state; surface a one-time diagnostic through the
+	// scheduler's logger since the client's own logger is usually unset in
+	// production, and treat the no-op as a non-reset (no "requested" log).
+	if u, ok := s.authHost.(interface{ ResetCooldownUnsupported() bool }); ok && u.ResetCooldownUnsupported() {
+		s.logUnsupportedResetCooldownOnce(ctx, authIndex)
+		s.ClearQuotaExhausted(authIndex)
+		return
+	}
+	models := 0
+	if resp != nil {
+		models = len(resp.Models)
+	}
+	s.log(ctx, "info", "scheduler quota reset_cooldown requested", map[string]any{
+		"auth_index": authIndex,
+		"attempt":    attempts + 1,
+		"models":     models,
+	})
+	s.ClearQuotaExhausted(authIndex)
+}
+
+// logUnsupportedResetCooldownOnce emits a single warning when the CPA host does
+// not implement host.routing.reset_cooldown.
+func (s *Scheduler) logUnsupportedResetCooldownOnce(ctx context.Context, authIndex string) {
+	s.mu.Lock()
+	already := s.unsupportedResetLogged
+	s.unsupportedResetLogged = true
+	s.mu.Unlock()
+	if already {
+		return
+	}
+	s.log(ctx, "warn", "host.routing.reset_cooldown unsupported by this CPA host; continuing without cooldown reset", map[string]any{
+		"auth_index": authIndex,
+	})
+}
+
+// QuotaExhaustedIndices returns a snapshot of credential auth indices currently
+// tracked in quota-exhaustion recovery (for diagnostics/tests).
+func (s *Scheduler) QuotaExhaustedIndices() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.quotaExhausted))
+	for idx := range s.quotaExhausted {
+		out = append(out, idx)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // --- Test & runtime injection hooks ---
@@ -895,15 +1277,132 @@ func (s *Scheduler) storeBalance(key string, snap BalanceSnapshot) {
 	s.mu.Unlock()
 }
 
+// observeBalanceForRecovery records quota-exhaustion / credit-recovery state
+// from a fresh balance snapshot and triggers a bounded
+// host.routing.reset_cooldown when an enabled, previously exhausted credential
+// observes credit recovery (Remaining > 0 or Unlimited).
+//
+// Rules:
+//   - Remaining <= 0 && !Unlimited on an enabled account marks it
+//     quota-exhausted (mirroring 14018 recovery eligibility).
+//   - Remaining > 0 || Unlimited is the ONLY trigger for recovery, and only
+//     when the credential was previously marked. Routine balance refreshes on
+//     healthy credentials never call ResetCooldown.
+//   - Disabled accounts are never acted on.
+func (s *Scheduler) observeBalanceForRecovery(
+	ctx context.Context,
+	key string,
+	authIndex string,
+	disabled bool,
+	snap BalanceSnapshot,
+) {
+	if s == nil || key == "" {
+		return
+	}
+	recovered := snap.Remaining > 0 || snap.Unlimited
+	if !disabled && !recovered {
+		s.markQuotaExhaustedByKey(key)
+		return
+	}
+	if disabled || !recovered {
+		return
+	}
+	s.mu.Lock()
+	_, marked := s.quotaExhaustedAtByKeyLocked(key)
+	s.mu.Unlock()
+	if !marked {
+		return
+	}
+	if authIndex == "" {
+		authIndex = s.keyToAuthIndexFor(key)
+	}
+	if authIndex == "" {
+		resolved, err := s.resolveAuthIndexForAccount(ctx, key)
+		if err != nil {
+			s.log(ctx, "warn", "scheduler quota recovery could not resolve auth_index", map[string]any{
+				"account": key,
+				"error":   err.Error(),
+			})
+			return
+		}
+		authIndex = resolved
+	}
+	if authIndex == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	recoverCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	// Re-check live disabled state before acting: a user may have disabled the
+	// credential in CPA since the last enumeration. Only runs on actual
+	// recovery, so the extra AuthGet is bounded. If the live state cannot be
+	// confirmed, do not issue a reset (the next recovery pass will retry).
+	if s.authHost != nil {
+		resp, err := s.authHost.AuthGet(recoverCtx, authIndex)
+		if err != nil {
+			s.log(recoverCtx, "warn", "scheduler quota recovery skipped: could not re-check live credential state", map[string]any{
+				"account":    key,
+				"auth_index": authIndex,
+				"error":      err.Error(),
+			})
+			return
+		}
+		live, handled, parseErr := authstore.Parse(resp.JSON, "")
+		if parseErr != nil || !handled {
+			return
+		}
+		s.mu.Lock()
+		if s.keyDisabled == nil {
+			s.keyDisabled = make(map[string]bool)
+		}
+		s.keyDisabled[key] = live.Disabled
+		s.mu.Unlock()
+		if live.Disabled {
+			return
+		}
+	}
+	s.maybeRecoverQuotaExhausted(recoverCtx, authIndex, disabled, true)
+}
+
+func (s *Scheduler) keyToAuthIndexFor(key string) string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.keyToAuthIndex[key]
+}
+
 // RecordBalance caches a credit balance snapshot fetched outside the scheduler
 // (for example, by on-demand QuotaProvider queries) so status views immediately
-// reflect live balances.
+// reflect live balances. It also feeds quota-exhaustion / credit-recovery state
+// (marking zero-credit accounts and triggering reset_cooldown on recovery).
 func (s *Scheduler) RecordBalance(cred authstore.Credential, fileName string, snap BalanceSnapshot) {
 	if s == nil {
 		return
 	}
 	key := accountKey(cred, fileName)
 	s.storeBalance(key, snap)
+	s.observeBalanceForRecovery(context.Background(), key, s.keyToAuthIndexFor(key), cred.Disabled, snap)
+}
+
+// RecordBalanceAndRecover caches a credit balance snapshot and, when the
+// credential was previously quota-exhausted and now shows credit recovery
+// (Remaining > 0 or Unlimited) while enabled, immediately issues one bounded
+// host.routing.reset_cooldown so CPA's runtime cooldown clears without waiting
+// for the next scheduled task pass.
+func (s *Scheduler) RecordBalanceAndRecover(ctx context.Context, cred authstore.Credential, fileName string, snap BalanceSnapshot) {
+	if s == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key := accountKey(cred, fileName)
+	s.storeBalance(key, snap)
+	s.observeBalanceForRecovery(ctx, key, s.keyToAuthIndexFor(key), cred.Disabled, snap)
 }
 
 // WarmMissingBalances performs a bounded best-effort balance fetch for active
@@ -965,6 +1464,7 @@ func (s *Scheduler) WarmMissingBalances(ctx context.Context) {
 				return
 			}
 			s.storeBalance(acct.Key, snap)
+			s.observeBalanceForRecovery(warmCtx, acct.Key, acct.AuthIndex, acct.Disabled, snap)
 		}()
 	}
 	wg.Wait()

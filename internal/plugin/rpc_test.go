@@ -888,3 +888,58 @@ func TestRPCManagementTriggerTaskAfterShutdownReturns503(t *testing.T) {
 		t.Fatalf("unexpected 503 body: %s", string(resp.Body))
 	}
 }
+
+func TestRPCQuotaExhaustionObserverWiresSchedulerRecovery(t *testing.T) {
+	host := newFakeHost()
+	cred := authstore.Credential{
+		Type:        region.ProviderCN,
+		Realm:       string(region.RegionCN),
+		AccessToken: "at-cn-secret",
+		UID:         "uid-cn-quota",
+		Nickname:    "Quota",
+		ExpiresAt:   time.Now().Add(24 * time.Hour).Unix(),
+	}
+	raw, _ := authstore.Marshal(cred)
+	host.authFiles = []pluginapi.HostAuthFileEntry{
+		{
+			ID:        cred.FileName(),
+			AuthIndex: "idx-quota-1",
+			Name:      cred.FileName(),
+			Provider:  region.ProviderCN,
+			Type:      region.ProviderCN,
+		},
+	}
+	host.authPayloads["idx-quota-1"] = raw
+	host.httpHandler = func(method, rawURL string, headers http.Header, body []byte) (int, http.Header, []byte) {
+		if strings.Contains(rawURL, "/v2/chat/completions") {
+			return http.StatusTooManyRequests, http.Header{"Content-Type": []string{"application/json"}},
+				[]byte(`{"error":{"data":{"code":14018,"msg":"Credits exhausted. Please visit the link below to purchase add-on packs and get more credits","requestId":"rid-1"}}}`)
+		}
+		return http.StatusNotFound, http.Header{}, []byte(`{"code":404,"msg":"not found"}`)
+	}
+
+	rt := wbplugin.New(hostclient.New(host))
+	defer rt.Shutdown()
+
+	_, abiErr := callRPC[map[string]any](t, rt, pluginabi.MethodPluginRegister, map[string]any{
+		"config_yaml": []byte("enabled: true\nscheduler_enabled: false\n"),
+	})
+	if abiErr != nil {
+		t.Fatalf("register failed: %+v", abiErr)
+	}
+
+	_, execErr := callRPC[pluginapi.ExecutorResponse](t, rt, pluginabi.MethodExecutorExecute, map[string]any{
+		"AuthProvider": region.ProviderCN,
+		"AuthID":       cred.FileName(),
+		"Model":        "deepseek-v4.1-flash",
+		"Payload":      []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`),
+		"StorageJSON":  raw,
+	})
+	if execErr == nil || execErr.Code != pluginabi.ErrorCodeCredentialQuota {
+		t.Fatalf("expected credential_quota error, got %+v", execErr)
+	}
+	indices := rt.Scheduler().QuotaExhaustedIndices()
+	if len(indices) != 1 || indices[0] != cred.FileName() {
+		t.Fatalf("quota exhausted indices = %v, want [%s]", indices, cred.FileName())
+	}
+}

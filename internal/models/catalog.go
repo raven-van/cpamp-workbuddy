@@ -65,6 +65,9 @@ type cachedCatalog struct {
 	models    []remoteModel
 	fetchedAt time.Time
 	ok        bool
+	// failedAt records the last failed refresh while stale-good models were
+	// retained, enforcing the failure cooldown before retrying discovery.
+	failedAt time.Time
 }
 
 type catalogCall struct {
@@ -225,7 +228,10 @@ func credentialRegion(typeVal, realm, regionVal, provider, domain string) (regio
 }
 
 // fetchRegion returns the cached dynamic catalog for reg, refreshing from
-// upstream when the success (1h) or failure (5m) TTL has elapsed.
+// upstream when the success (1h) or failure (5m) TTL has elapsed. A previously
+// successful dynamic catalog is served stale on refresh failure instead of
+// being overwritten; static fallback happens only when no successful dynamic
+// discovery has ever been cached.
 func (c *Catalog) fetchRegion(ctx context.Context, reg region.Region, cfg config.Config, storageJSON []byte) ([]remoteModel, bool) {
 	now := c.now()
 	c.mu.Lock()
@@ -238,6 +244,10 @@ func (c *Catalog) fetchRegion(ctx context.Context, reg region.Region, cfg config
 		if now.Sub(cached.fetchedAt) < ttl {
 			c.mu.Unlock()
 			return cached.models, cached.ok
+		}
+		if cached.ok && !cached.failedAt.IsZero() && now.Sub(cached.failedAt) < cacheFailureTTL {
+			c.mu.Unlock()
+			return cached.models, true
 		}
 	}
 	if c.inflight == nil {
@@ -256,8 +266,29 @@ func (c *Catalog) fetchRegion(ctx context.Context, reg region.Region, cfg config
 	fetchedAt := c.now()
 
 	c.mu.Lock()
-	if !res.authErr {
-		c.cache[reg] = cachedCatalog{models: res.models, fetchedAt: fetchedAt, ok: res.ok}
+	var staleModels []remoteModel
+	staleOK := false
+	var prevFetchedAt time.Time
+	if prev, ok := c.cache[reg]; ok && prev.ok {
+		staleModels = prev.models
+		prevFetchedAt = prev.fetchedAt
+		staleOK = true
+	}
+	switch {
+	case res.authErr:
+		// Auth errors must not poison a cached good catalog or failure cache.
+		if staleOK {
+			res.models, res.ok = staleModels, true
+		}
+	case res.ok:
+		c.cache[reg] = cachedCatalog{models: res.models, fetchedAt: fetchedAt, ok: true}
+	case staleOK:
+		// Keep last-known-good dynamic catalog; failedAt starts the 5m
+		// cooldown without resetting the success TTL for other regions/calls.
+		c.cache[reg] = cachedCatalog{models: staleModels, fetchedAt: prevFetchedAt, ok: true, failedAt: fetchedAt}
+		res.models, res.ok = staleModels, true
+	default:
+		c.cache[reg] = cachedCatalog{models: res.models, fetchedAt: fetchedAt, ok: false}
 	}
 	delete(c.inflight, reg)
 	call.models = res.models

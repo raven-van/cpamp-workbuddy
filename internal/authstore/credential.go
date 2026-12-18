@@ -32,9 +32,24 @@ type Credential struct {
 	SkipTasks               bool           `json:"skip_tasks,omitempty"`
 	Disabled                bool           `json:"disabled,omitempty"`
 	DisabledReason          string         `json:"disabled_reason,omitempty"`
+	DisabledBy              string         `json:"disabled_by,omitempty"`
 	ConsecutiveAuthFailures int            `json:"consecutive_auth_failures,omitempty"`
 	LastRefreshAt           int64          `json:"last_refresh_at,omitempty"`
 	Extra                   map[string]any `json:"-"`
+}
+
+// DisabledBy provenance values. Legacy files with disabled=true and no
+// disabled_by are treated as user-managed manual disables.
+const (
+	DisabledByUser          = "user"
+	DisabledBySchedulerAuth = "scheduler_auth"
+)
+
+// IsAutoDisabled reports whether the credential was disabled automatically by
+// the scheduler after repeated auth failures (safe for refresh to auto-clear).
+// A credential with disabled=true and empty DisabledBy is a manual user disable.
+func (c Credential) IsAutoDisabled() bool {
+	return c.Disabled && c.DisabledBy == DisabledBySchedulerAuth
 }
 
 // Parse decodes canonical plugin JSON or legacy workbuddy2api flat/nested auth JSON.
@@ -163,6 +178,7 @@ func Parse(rawJSON []byte, hintProvider string) (Credential, bool, error) {
 		SkipTasks:               boolField(obj, "skip_tasks"),
 		Disabled:                boolField(obj, "disabled"),
 		DisabledReason:          stringField(obj, "disabled_reason"),
+		DisabledBy:              stringField(obj, "disabled_by"),
 		ConsecutiveAuthFailures: consecutiveFails,
 		LastRefreshAt:           lastRefreshAt,
 		Extra:                   extra,
@@ -198,6 +214,7 @@ func Marshal(cred Credential) ([]byte, error) {
 		delete(out, "disabled")
 	}
 	setOrDeleteString(out, "disabled_reason", cred.DisabledReason)
+	setOrDeleteString(out, "disabled_by", cred.DisabledBy)
 	if cred.ConsecutiveAuthFailures > 0 {
 		out["consecutive_auth_failures"] = cred.ConsecutiveAuthFailures
 	} else {
@@ -442,7 +459,7 @@ func isManagedField(key string) bool {
 	case "type", "realm", "access_token", "accessToken", "refresh_token", "refreshToken",
 		"expires_at", "expiresAt", "domain", "uid", "user_id", "enterprise_id", "enterpriseId",
 		"nickname", "device_token", "deviceToken", "region", "skip_tasks",
-		"disabled", "disabled_reason", "consecutive_auth_failures",
+		"disabled", "disabled_reason", "disabled_by", "consecutive_auth_failures",
 		"last_refresh_at", "lastRefreshAt", "auth", "account":
 		return true
 	default:

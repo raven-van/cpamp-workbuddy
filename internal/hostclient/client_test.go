@@ -526,6 +526,90 @@ func TestLog(t *testing.T) {
 	nilClient.Log(context.Background(), "info", "no-op", nil)
 }
 
+func TestResetCooldown(t *testing.T) {
+	var gotMethod string
+	var gotAuthIndex string
+	inv := InvokerFunc(func(method string, payload []byte) ([]byte, error) {
+		gotMethod = method
+		var req pluginapi.HostRoutingResetCooldownRequest
+		if err := json.Unmarshal(payload, &req); err != nil {
+			t.Fatalf("unmarshal reset_cooldown request: %v", err)
+		}
+		gotAuthIndex = req.AuthIndex
+		return envelope(t, pluginapi.HostRoutingResetCooldownResponse{AuthIndex: req.AuthIndex, Models: []string{"m1"}}), nil
+	})
+	c := New(inv)
+	resp, err := c.ResetCooldown(context.Background(), "  idx-9 ")
+	if err != nil {
+		t.Fatalf("ResetCooldown error: %v", err)
+	}
+	if gotMethod != pluginabi.MethodHostRoutingResetCooldown || gotAuthIndex != "idx-9" {
+		t.Fatalf("method=%q auth_index=%q", gotMethod, gotAuthIndex)
+	}
+	if resp == nil || resp.AuthIndex != "idx-9" || len(resp.Models) != 1 {
+		t.Fatalf("resp = %+v", resp)
+	}
+}
+
+func TestResetCooldownOlderHostUnsupportedIsNoop(t *testing.T) {
+	calls := 0
+	logged := 0
+	logger := loggerFunc(func(_ context.Context, level, _ string, _ map[string]any) {
+		if level == "warn" {
+			logged++
+		}
+	})
+	inv := InvokerFunc(func(method string, payload []byte) ([]byte, error) {
+		calls++
+		return nil, errors.New("unsupported host callback host.routing.reset_cooldown")
+	})
+	c := NewWithLogger(inv, logger)
+	for range 2 {
+		resp, err := c.ResetCooldown(context.Background(), "idx-old")
+		if err != nil || resp != nil {
+			t.Fatalf("ResetCooldown on older host = (%+v, %v), want (nil, nil)", resp, err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("host callback calls = %d, want 1 (latched after first unsupported)", calls)
+	}
+	if logged != 1 {
+		t.Fatalf("warn logs = %d, want 1", logged)
+	}
+}
+
+func TestResetCooldownUnsupportedAccessor(t *testing.T) {
+	inv := InvokerFunc(func(method string, payload []byte) ([]byte, error) {
+		return nil, errors.New("unknown method host.routing.reset_cooldown")
+	})
+	c := New(inv)
+	if c.ResetCooldownUnsupported() {
+		t.Fatal("ResetCooldownUnsupported must be false before any call")
+	}
+	if _, err := c.ResetCooldown(context.Background(), "idx-old"); err != nil {
+		t.Fatalf("ResetCooldown on older host: %v", err)
+	}
+	if !c.ResetCooldownUnsupported() {
+		t.Fatal("ResetCooldownUnsupported must latch true after an unsupported response")
+	}
+}
+
+func TestResetCooldownPropagatesOtherErrors(t *testing.T) {
+	inv := InvokerFunc(func(method string, payload []byte) ([]byte, error) {
+		return errorEnvelope(t, "auth_not_found", "auth not found for auth_index idx-x", 404), nil
+	})
+	c := New(inv)
+	if _, err := c.ResetCooldown(context.Background(), "idx-x"); err == nil {
+		t.Fatal("expected error for non-unsupported host failure")
+	}
+}
+
+type loggerFunc func(ctx context.Context, level, message string, fields map[string]any)
+
+func (f loggerFunc) Log(ctx context.Context, level, message string, fields map[string]any) {
+	f(ctx, level, message, fields)
+}
+
 func TestAuthCallbacks(t *testing.T) {
 	inv := InvokerFunc(func(method string, payload []byte) ([]byte, error) {
 		var req map[string]any

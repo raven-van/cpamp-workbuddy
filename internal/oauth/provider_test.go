@@ -1016,6 +1016,7 @@ func makeCred(t *testing.T, provider string, refreshToken string) authstore.Cred
 		ConsecutiveAuthFailures: 2,
 		Disabled:                true,
 		DisabledReason:          "auth_rejected",
+		DisabledBy:              authstore.DisabledBySchedulerAuth,
 	}
 }
 
@@ -1481,5 +1482,447 @@ func TestRefreshCredentialDetachesFirstCallerCancellation(t *testing.T) {
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatalf("RefreshCredential should detach first caller cancellation: %v", err)
+	}
+}
+
+func TestRefreshAuthPreservesManualDisable(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		disabledBy string
+	}{
+		{name: "empty legacy provenance", disabledBy: ""},
+		{name: "explicit user provenance", disabledBy: authstore.DisabledByUser},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(1_700_000_000, 0).UTC()
+			client := &fakeHTTPClient{handler: func(_ context.Context, _ pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				return jsonResp(200, envOK(map[string]any{
+					"accessToken":  "new-access",
+					"refreshToken": "new-refresh",
+					"expiresIn":    3600,
+					"domain":       "www.codebuddy.cn",
+				})), nil
+			}}
+			p := newTestProvider(client, config.Default(), &now)
+
+			cred := makeCred(t, region.ProviderCN, "cn-rt")
+			cred.Disabled = true
+			cred.DisabledReason = "manual by user"
+			cred.DisabledBy = tc.disabledBy
+			resp, err := p.RefreshAuth(context.Background(), pluginapi.AuthRefreshRequest{
+				AuthID:       "workbuddy-cn-uid.json",
+				AuthProvider: region.ProviderCN,
+				StorageJSON:  marshalCred(t, cred),
+			})
+			if err != nil {
+				t.Fatalf("RefreshAuth: %v", err)
+			}
+			updated, handled, err := authstore.Parse(resp.Auth.StorageJSON, region.ProviderCN)
+			if err != nil || !handled {
+				t.Fatalf("parse: %v handled=%v", err, handled)
+			}
+			if updated.AccessToken != "new-access" || updated.RefreshToken != "new-refresh" {
+				t.Errorf("tokens = %q / %q", updated.AccessToken, updated.RefreshToken)
+			}
+			if !updated.Disabled {
+				t.Error("manual disable must be preserved across refresh")
+			}
+			if updated.DisabledReason != "manual by user" {
+				t.Errorf("DisabledReason = %q, want preserved", updated.DisabledReason)
+			}
+			if updated.DisabledBy != tc.disabledBy {
+				t.Errorf("DisabledBy = %q, want %q", updated.DisabledBy, tc.disabledBy)
+			}
+			if updated.ConsecutiveAuthFailures != 0 {
+				t.Errorf("ConsecutiveAuthFailures = %d, want 0", updated.ConsecutiveAuthFailures)
+			}
+			if !resp.Auth.Disabled {
+				t.Error("AuthData.Disabled = false, want true for manual disable")
+			}
+		})
+	}
+}
+
+func TestCheckGlobalRegisteredCode200IsAlreadyRegistered(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	const (
+		globalChat    = "https://global-chat.test"
+		globalBilling = "https://global-billing.test"
+	)
+	cfg := cfgWithGlobalBases(globalChat, globalBilling)
+	cfg.PostLoginCheckin = false
+	client := &fakeHTTPClient{}
+	p := newTestProvider(client, cfg, &now)
+
+	submitCalled := false
+	client.handler = func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		switch {
+		case req.URL == globalChat+"/v2/plugin/auth/state?platform=CLI":
+			return jsonResp(200, envOK(map[string]any{"state": "gl-state-200", "authUrl": "https://login.global"})), nil
+		case strings.HasPrefix(req.URL, globalChat+"/v2/plugin/auth/token"):
+			return jsonResp(200, envOK(map[string]any{"accessToken": "gl-access-200", "refreshToken": "gl-refresh-200", "expiresIn": 7200})), nil
+		case strings.HasPrefix(req.URL, globalChat+"/v2/plugin/login/account"):
+			return jsonResp(200, envOK(map[string]any{"uid": "gl-uid-200"})), nil
+		case strings.Contains(req.URL, "/auth/realms/copilot/overseas/user/register"):
+			return jsonResp(200, envCode(200, "already registered", nil)), nil
+		case strings.Contains(req.URL, "/console/login/account"):
+			submitCalled = true
+			return jsonResp(200, envOK(map[string]any{})), nil
+		default:
+			t.Errorf("unexpected url: %s", req.URL)
+			return jsonResp(404, "not found"), nil
+		}
+	}
+	start, _ := p.StartLogin(context.Background(), pluginapi.AuthLoginStartRequest{Provider: region.ProviderGlobal})
+	poll, err := p.PollLogin(context.Background(), pluginapi.AuthLoginPollRequest{Provider: region.ProviderGlobal, State: start.State})
+	if err != nil {
+		t.Fatalf("PollLogin: %v", err)
+	}
+	if poll.Status != pluginapi.AuthLoginStatusSuccess {
+		t.Fatalf("status = %q msg=%q", poll.Status, poll.Message)
+	}
+	if submitCalled {
+		t.Errorf("region submit must not run when register check returns code 200")
+	}
+}
+
+func TestCheckErrorSkipsGlobalRegionSubmit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		handler func() (pluginapi.HTTPResponse, error)
+	}{
+		{
+			name: "network error",
+			handler: func() (pluginapi.HTTPResponse, error) {
+				return pluginapi.HTTPResponse{}, errors.New("dial tcp: connection refused")
+			},
+		},
+		{
+			name: "non-200 HTTP status",
+			handler: func() (pluginapi.HTTPResponse, error) {
+				return jsonResp(502, "bad gateway"), nil
+			},
+		},
+		{
+			name: "unexpected business code",
+			handler: func() (pluginapi.HTTPResponse, error) {
+				return jsonResp(200, envCode(40001, "upstream busy", nil)), nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(1_700_000_000, 0).UTC()
+			const (
+				globalChat    = "https://global-chat.test"
+				globalBilling = "https://global-billing.test"
+			)
+			cfg := cfgWithGlobalBases(globalChat, globalBilling)
+			cfg.PostLoginCheckin = false
+			cfg.GlobalDefaultRegion = "US"
+			client := &fakeHTTPClient{}
+			p := newTestProvider(client, cfg, &now)
+
+			submitCalled := false
+			client.handler = func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				switch {
+				case req.URL == globalChat+"/v2/plugin/auth/state?platform=CLI":
+					return jsonResp(200, envOK(map[string]any{"state": "gl-state-err", "authUrl": "https://login.global"})), nil
+				case strings.HasPrefix(req.URL, globalChat+"/v2/plugin/auth/token"):
+					return jsonResp(200, envOK(map[string]any{"accessToken": "gl-access-err", "refreshToken": "gl-refresh-err", "expiresIn": 7200})), nil
+				case strings.HasPrefix(req.URL, globalChat+"/v2/plugin/login/account"):
+					return jsonResp(200, envOK(map[string]any{"uid": "gl-uid-err"})), nil
+				case strings.Contains(req.URL, "/auth/realms/copilot/overseas/user/register"):
+					return tc.handler()
+				case strings.Contains(req.URL, "/console/login/account"):
+					submitCalled = true
+					return jsonResp(200, envOK(map[string]any{})), nil
+				default:
+					t.Errorf("unexpected url: %s", req.URL)
+					return jsonResp(404, "not found"), nil
+				}
+			}
+			start, _ := p.StartLogin(context.Background(), pluginapi.AuthLoginStartRequest{Provider: region.ProviderGlobal})
+			poll, err := p.PollLogin(context.Background(), pluginapi.AuthLoginPollRequest{Provider: region.ProviderGlobal, State: start.State})
+			if err != nil {
+				t.Fatalf("PollLogin: %v", err)
+			}
+			if poll.Status != pluginapi.AuthLoginStatusSuccess {
+				t.Fatalf("status = %q msg=%q", poll.Status, poll.Message)
+			}
+			if submitCalled {
+				t.Errorf("region submit must not run when register check errored")
+			}
+		})
+	}
+}
+
+func TestPollLoginGlobalRealNestedCountryPayload(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	const (
+		globalChat    = "https://global-chat.test"
+		globalBilling = "https://global-billing.test"
+	)
+	cfg := cfgWithGlobalBases(globalChat, globalBilling)
+	cfg.PostLoginCheckin = false
+	client := &fakeHTTPClient{}
+	p := newTestProvider(client, cfg, &now)
+
+	var accountBody map[string]any
+	client.handler = func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		switch {
+		case req.URL == globalChat+"/v2/plugin/auth/state?platform=CLI":
+			return jsonResp(200, envOK(map[string]any{"state": "gl-state-sg", "authUrl": "https://login.global"})), nil
+		case strings.HasPrefix(req.URL, globalChat+"/v2/plugin/auth/token"):
+			return jsonResp(200, envOK(map[string]any{"accessToken": "gl-access-sg", "refreshToken": "gl-refresh-sg", "expiresIn": 7200, "domain": "www.workbuddy.ai"})), nil
+		case strings.HasPrefix(req.URL, globalChat+"/v2/plugin/login/account"):
+			return jsonResp(200, envOK(map[string]any{"uid": "gl-uid-sg"})), nil
+		case strings.Contains(req.URL, "/auth/realms/copilot/overseas/user/register"):
+			return jsonResp(200, envCode(500, "region not registered", nil)), nil
+		case strings.Contains(req.URL, "/billing/area/get-country-code"):
+			// Real upstream: outer envelope `data` is a JSON-encoded string
+			// whose object contains a list of IOS2/EnName/Code entries.
+			nested, _ := json.Marshal(map[string]any{
+				"list": []map[string]any{
+					{"IOS2": "US", "EnName": "United States", "Code": "1", "IOS3": "USA", "Name": "美国"},
+					{"IOS2": "SG", "EnName": "Singapore", "Code": "65", "IOS3": "SGP", "Name": "新加坡"},
+				},
+			})
+			return jsonResp(200, envOK(string(nested))), nil
+		case strings.Contains(req.URL, "/console/login/account"):
+			_ = json.Unmarshal(req.Body, &accountBody)
+			return jsonResp(200, envOK(map[string]any{"ok": true})), nil
+		default:
+			t.Errorf("unexpected url: %s", req.URL)
+			return jsonResp(404, "not found"), nil
+		}
+	}
+	start, err := p.StartLogin(context.Background(), pluginapi.AuthLoginStartRequest{
+		Provider: region.ProviderGlobal,
+		Metadata: map[string]any{"country_region": "sg"},
+	})
+	if err != nil {
+		t.Fatalf("StartLogin: %v", err)
+	}
+	poll, err := p.PollLogin(context.Background(), pluginapi.AuthLoginPollRequest{
+		Provider: region.ProviderGlobal,
+		State:    start.State,
+	})
+	if err != nil {
+		t.Fatalf("PollLogin: %v", err)
+	}
+	if poll.Status != pluginapi.AuthLoginStatusSuccess {
+		t.Fatalf("status = %q msg=%q", poll.Status, poll.Message)
+	}
+	attrs, _ := accountBody["attributes"].(map[string]any)
+	if attrs == nil {
+		t.Fatalf("account body = %v", accountBody)
+	}
+	assertAttr := func(key, want string) {
+		t.Helper()
+		vals, _ := attrs[key].([]any)
+		if len(vals) != 1 || vals[0] != want {
+			t.Errorf("%s = %v, want [%q]", key, attrs[key], want)
+		}
+	}
+	assertAttr("countryCode", "65")
+	assertAttr("countryFullName", "Singapore")
+	assertAttr("countryName", "SG")
+}
+
+func TestPollLoginGlobalTrial14051LoggedCleanly(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   any
+	}{
+		{name: "200 envelope 14051", status: 200, body: envCode(14051, "already claimed", nil)},
+		{name: "non-2xx envelope 14051", status: 409, body: envCode(14051, "already claimed", nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(1_700_000_000, 0).UTC()
+			const (
+				globalChat    = "https://global-chat.test"
+				globalBilling = "https://global-billing.test"
+			)
+			cfg := cfgWithGlobalBases(globalChat, globalBilling)
+			cfg.PostLoginCheckin = true
+			client := &fakeHTTPClient{}
+			logger := &fakeLogger{}
+			p := New(client, logger, func() config.Config { return cfg })
+			p.SetClock(func() time.Time { return now })
+
+			trialPosted := false
+			client.handler = func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				switch {
+				case req.URL == globalChat+"/v2/plugin/auth/state?platform=CLI":
+					return jsonResp(200, envOK(map[string]any{"state": "gl-state-trial", "authUrl": "https://login.global"})), nil
+				case strings.HasPrefix(req.URL, globalChat+"/v2/plugin/auth/token"):
+					return jsonResp(200, envOK(map[string]any{"accessToken": "gl-access-trial", "refreshToken": "gl-refresh-trial", "expiresIn": 7200, "domain": "www.workbuddy.ai"})), nil
+				case strings.HasPrefix(req.URL, globalChat+"/v2/plugin/login/account"):
+					return jsonResp(200, envOK(map[string]any{"uid": "gl-uid-trial"})), nil
+				case strings.Contains(req.URL, "/auth/realms/copilot/overseas/user/register"):
+					return jsonResp(200, envOK(map[string]any{"registered": true})), nil
+				case strings.Contains(req.URL, "/billing/ide/trial"):
+					trialPosted = true
+					return jsonResp(tc.status, tc.body), nil
+				default:
+					t.Errorf("unexpected url: %s", req.URL)
+					return jsonResp(404, "not found"), nil
+				}
+			}
+			start, _ := p.StartLogin(context.Background(), pluginapi.AuthLoginStartRequest{Provider: region.ProviderGlobal})
+			poll, err := p.PollLogin(context.Background(), pluginapi.AuthLoginPollRequest{Provider: region.ProviderGlobal, State: start.State})
+			if err != nil {
+				t.Fatalf("PollLogin: %v", err)
+			}
+			if poll.Status != pluginapi.AuthLoginStatusSuccess {
+				t.Fatalf("status = %q msg=%q", poll.Status, poll.Message)
+			}
+			if !trialPosted {
+				t.Fatal("trial endpoint not called")
+			}
+			logger.mu.Lock()
+			defer logger.mu.Unlock()
+			for i, level := range logger.levels {
+				if level == "warn" && strings.Contains(logger.logs[i], "trial") {
+					t.Errorf("14051 trial must not log a warning: %q (%s)", logger.logs[i], level)
+				}
+			}
+			foundClean := false
+			for i, level := range logger.levels {
+				if (level == "info" || level == "debug") && strings.Contains(logger.logs[i], "trial") {
+					foundClean = true
+				}
+			}
+			if !foundClean {
+				t.Errorf("expected an info/debug trial log, got levels=%v logs=%v", logger.levels, logger.logs)
+			}
+		})
+	}
+}
+
+func TestPollLoginCNCheckinAlreadyCheckedInLoggedCleanly(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		msg  string
+	}{
+		{name: "10001 already", code: 10001, msg: "今日已签到"},
+		{name: "14001 already", code: 14001, msg: "already checked in"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(1_700_000_000, 0).UTC()
+			cfg := config.Default()
+			cfg.PostLoginCheckin = true
+			client := &fakeHTTPClient{}
+			logger := &fakeLogger{}
+			p := New(client, logger, func() config.Config { return cfg })
+			p.SetClock(func() time.Time { return now })
+
+			client.handler = func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				switch {
+				case strings.Contains(req.URL, "/v2/plugin/auth/state"):
+					return jsonResp(200, envOK(map[string]any{"state": "cn-checkin-state", "authUrl": "https://login.cn"})), nil
+				case strings.Contains(req.URL, "/v2/plugin/auth/token"):
+					return jsonResp(200, envOK(map[string]any{"accessToken": "cn-a", "refreshToken": "cn-r", "expiresIn": 3600, "domain": "www.codebuddy.cn"})), nil
+				case strings.Contains(req.URL, "/v2/plugin/login/account"):
+					return jsonResp(200, envOK(map[string]any{"uid": "cn-uid-ci"})), nil
+				case strings.Contains(req.URL, "/daily-checkin"):
+					return jsonResp(200, envCode(tc.code, tc.msg, nil)), nil
+				default:
+					t.Errorf("unexpected url: %s", req.URL)
+					return jsonResp(404, "not found"), nil
+				}
+			}
+			start, _ := p.StartLogin(context.Background(), pluginapi.AuthLoginStartRequest{Provider: region.ProviderCN})
+			poll, err := p.PollLogin(context.Background(), pluginapi.AuthLoginPollRequest{Provider: region.ProviderCN, State: start.State})
+			if err != nil {
+				t.Fatalf("PollLogin: %v", err)
+			}
+			if poll.Status != pluginapi.AuthLoginStatusSuccess {
+				t.Fatalf("status = %q msg=%q", poll.Status, poll.Message)
+			}
+			logger.mu.Lock()
+			defer logger.mu.Unlock()
+			for i, level := range logger.levels {
+				if level == "warn" && strings.Contains(logger.logs[i], "checkin") {
+					t.Errorf("already-checked-in must not log a warning: %q (%s)", logger.logs[i], level)
+				}
+			}
+			foundClean := false
+			for i, level := range logger.levels {
+				if (level == "info" || level == "debug") && strings.Contains(logger.logs[i], "checkin") {
+					foundClean = true
+				}
+			}
+			if !foundClean {
+				t.Errorf("expected an info/debug checkin log, got levels=%v logs=%v", logger.levels, logger.logs)
+			}
+		})
+	}
+}
+
+func TestPollLoginCNCheckinOtherCodeWarns(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	cfg := config.Default()
+	cfg.PostLoginCheckin = true
+	client := &fakeHTTPClient{}
+	logger := &fakeLogger{}
+	p := New(client, logger, func() config.Config { return cfg })
+	p.SetClock(func() time.Time { return now })
+
+	client.handler = func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		switch {
+		case strings.Contains(req.URL, "/v2/plugin/auth/state"):
+			return jsonResp(200, envOK(map[string]any{"state": "cn-checkin-warn", "authUrl": "https://login.cn"})), nil
+		case strings.Contains(req.URL, "/v2/plugin/auth/token"):
+			return jsonResp(200, envOK(map[string]any{"accessToken": "cn-a", "refreshToken": "cn-r", "expiresIn": 3600, "domain": "www.codebuddy.cn"})), nil
+		case strings.Contains(req.URL, "/v2/plugin/login/account"):
+			return jsonResp(200, envOK(map[string]any{"uid": "cn-uid-ci-warn"})), nil
+		case strings.Contains(req.URL, "/daily-checkin"):
+			return jsonResp(200, envCode(50001, "unexpected failure", nil)), nil
+		default:
+			t.Errorf("unexpected url: %s", req.URL)
+			return jsonResp(404, "not found"), nil
+		}
+	}
+	start, _ := p.StartLogin(context.Background(), pluginapi.AuthLoginStartRequest{Provider: region.ProviderCN})
+	if _, err := p.PollLogin(context.Background(), pluginapi.AuthLoginPollRequest{Provider: region.ProviderCN, State: start.State}); err != nil {
+		t.Fatalf("PollLogin: %v", err)
+	}
+	logger.mu.Lock()
+	defer logger.mu.Unlock()
+	foundWarn := false
+	for i, level := range logger.levels {
+		if level == "warn" && strings.Contains(logger.logs[i], "checkin") {
+			foundWarn = true
+		}
+	}
+	if !foundWarn {
+		t.Errorf("expected warn log for non-idempotent checkin failure, got levels=%v logs=%v", logger.levels, logger.logs)
+	}
+}
+
+func TestDecodeCountryEntriesHandlesRealAndLegacyShapes(t *testing.T) {
+	// Real upstream: nested JSON string containing {"list":[IOS2/EnName/Code]}.
+	raw := json.RawMessage(`"{\"list\":[{\"IOS2\":\"SG\",\"EnName\":\"Singapore\",\"Code\":\"65\",\"IOS3\":\"SGP\",\"Name\":\"新加坡\"}]}"`)
+	entries, ok := decodeCountryEntries(raw)
+	if !ok || len(entries) != 1 {
+		t.Fatalf("decodeCountryEntries(real) = %+v ok=%v", entries, ok)
+	}
+	if entries[0].CountryName != "SG" || entries[0].CountryFullName != "Singapore" || entries[0].CountryCode != "65" {
+		t.Errorf("real entry = %+v", entries[0])
+	}
+	// Direct array (no string wrapping).
+	direct := json.RawMessage(`[{"IOS2":"US","EnName":"United States","Code":"1"}]`)
+	entries, ok = decodeCountryEntries(direct)
+	if !ok || len(entries) != 1 || entries[0].CountryName != "US" {
+		t.Errorf("decodeCountryEntries(direct array) = %+v ok=%v", entries, ok)
+	}
+	// Legacy fields still work and take precedence.
+	legacy := json.RawMessage(`"{\"list\":[{\"countryCode\":\"+1\",\"countryFullName\":\"United States\",\"countryName\":\"US\"}]}"`)
+	entries, ok = decodeCountryEntries(legacy)
+	if !ok || len(entries) != 1 || entries[0].CountryCode != "+1" || entries[0].CountryName != "US" {
+		t.Errorf("decodeCountryEntries(legacy) = %+v ok=%v", entries, ok)
 	}
 }

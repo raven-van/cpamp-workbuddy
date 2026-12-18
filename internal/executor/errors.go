@@ -3,6 +3,7 @@ package executor
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -20,6 +21,12 @@ var (
 	reResetZHDate = regexp.MustCompile(`(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})`)
 	reResetSecZh  = regexp.MustCompile(`(\d+)\s*(?:秒|s|seconds?)\s*后?\s*(?:重置|恢复)`)
 )
+
+// nowFn is injectable for deterministic retry/reset-time tests.
+var nowFn = time.Now
+
+// maxRetryAfterSeconds bounds upstream retry hints (24h).
+const maxRetryAfterSeconds = 24 * 60 * 60
 
 // errorEnvelope is the optional `{code, msg, data}` upstream envelope shape.
 type errorEnvelope struct {
@@ -52,16 +59,43 @@ func parseErrorBody(raw []byte) parsedBody {
 	return out
 }
 
+// codeKeys are the envelope field names that may carry a business code.
+var codeKeys = []string{"code", "error_code", "errorCode"}
+
+// fieldCode extracts the business code from the known nested envelope shapes:
+// error.data.code, error.code, data.code, then top-level code/error_code/errorCode.
 func fieldCode(obj map[string]any) string {
-	for _, k := range []string{"code", "error_code", "errorCode"} {
-		if v, ok := obj[k]; ok && v != nil {
-			return codeToString(v)
+	if errObj, ok := obj["error"].(map[string]any); ok {
+		if sub, ok := errObj["data"].(map[string]any); ok {
+			for _, k := range codeKeys {
+				if v, ok := sub[k]; ok && v != nil {
+					if c := codeToString(v); c != "" {
+						return c
+					}
+				}
+			}
+		}
+		for _, k := range codeKeys {
+			if v, ok := errObj[k]; ok && v != nil {
+				if c := codeToString(v); c != "" {
+					return c
+				}
+			}
 		}
 	}
 	if sub, ok := obj["data"].(map[string]any); ok {
-		for _, k := range []string{"code", "error_code", "errorCode"} {
+		for _, k := range codeKeys {
 			if v, ok := sub[k]; ok && v != nil {
-				return codeToString(v)
+				if c := codeToString(v); c != "" {
+					return c
+				}
+			}
+		}
+	}
+	for _, k := range codeKeys {
+		if v, ok := obj[k]; ok && v != nil {
+			if c := codeToString(v); c != "" {
+				return c
 			}
 		}
 	}
@@ -130,6 +164,10 @@ func collectMessages(obj map[string]any) string {
 		add(e["msg"])
 		add(e["type"])
 		add(e["code"])
+		if sub, ok := e["data"].(map[string]any); ok {
+			add(sub["msg"])
+			add(sub["message"])
+		}
 		if ce := codeToString(e["code"]); ce != "" && len(parts) == 0 {
 			parts = append(parts, ce)
 		}
@@ -169,6 +207,14 @@ func isChannelCheck(_ int, body parsedBody) bool {
 // a structured *pluginabi.Error plus whether the failure was a channel-check
 // rejection (eligible for the /console fallback).
 func ClassifyHTTPError(status int, headers http.Header, rawBody []byte) (*pluginabi.Error, bool) {
+	abiErr, isChannel := classifyHTTPError(status, headers, rawBody)
+	if abiErr != nil && abiErr.Code == pluginabi.ErrorCodeCredentialQuota {
+		abiErr.Retryable = true
+	}
+	return abiErr, isChannel
+}
+
+func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*pluginabi.Error, bool) {
 	body := parseErrorBody(rawBody)
 	status = normalizeStatus(status, body)
 	msg := strings.TrimSpace(body.messageText)
@@ -199,16 +245,6 @@ func ClassifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 		}, true
 	}
 
-	// 12153 / Offline user session -> authentication error (credential-scoped).
-	if code == "12153" || containsAny(lowerMsg, "offline user session not found") || containsAny(lowerRaw, "offline user session not found") {
-		return &pluginabi.Error{
-			Code:             "authentication_error",
-			Message:          msg,
-			HTTPStatus:       http.StatusUnauthorized,
-			CredentialScoped: true,
-		}, false
-	}
-
 	// 11140 ban / risk / request illegal -> permission error (credential-scoped).
 	if (code == "11140" && (containsAny(lowerMsg, "unusual activity", "异常行为", "account banned", "已被限制") ||
 		containsAny(lowerRaw, "unusual activity", "异常行为", "account banned", "已被限制"))) ||
@@ -221,24 +257,45 @@ func ClassifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 		}, false
 	}
 
+	// 11158 / free-tier restriction -> model not found (404). Must precede the
+	// generic status==400 request_scoped branch so CPA cools only (credential, model).
+	if code == "11158" || containsAny(lowerMsg, "not allowed for user type") || containsAny(lowerRaw, "not allowed for user type") {
+		return &pluginabi.Error{
+			Code:       pluginabi.ErrorCodeModelNotFound,
+			Message:    msg,
+			HTTPStatus: http.StatusNotFound,
+			Retryable:  true,
+		}, false
+	}
+
 	// 402 / 14018 / credit keywords -> credential quota (429, credential-scoped).
+	// Preserve upstream 402 when explicitly returned; HTTP 200 envelopes map to 429.
+	quotaStatus := http.StatusTooManyRequests
+	if status == http.StatusPaymentRequired {
+		quotaStatus = http.StatusPaymentRequired
+	}
 	if status == http.StatusPaymentRequired || code == "14018" || isCreditKeyword(lowerMsg) || isCreditKeyword(lowerRaw) {
 		return &pluginabi.Error{
 			Code:              pluginabi.ErrorCodeCredentialQuota,
 			Message:           msg,
-			HTTPStatus:        http.StatusTooManyRequests,
+			HTTPStatus:        quotaStatus,
 			CredentialScoped:  true,
+			Retryable:         true,
 			RetryAfterSeconds: parseRetryAfter(headers, msg, rawBody),
 		}, false
 	}
 
-	// 401 -> authentication error (credential-scoped).
-	if status == http.StatusUnauthorized {
+	// 6004 / 频率限制 -> model-scoped transient rate limit (CredentialScoped=false).
+	// Must precede the 400 request_scoped branch: a rate-limit message on HTTP 400
+	// is not a request-scoped rejection.
+	if code == "6004" || containsAny(lowerMsg, "频率限制") || containsAny(lowerRaw, "频率限制") {
 		return &pluginabi.Error{
-			Code:             "authentication_error",
-			Message:          msg,
-			HTTPStatus:       http.StatusUnauthorized,
-			CredentialScoped: true,
+			Code:              pluginabi.ErrorCodeTransientRateLimit,
+			Message:           msg,
+			HTTPStatus:        http.StatusTooManyRequests,
+			CredentialScoped:  false,
+			Retryable:         true,
+			RetryAfterSeconds: parseRetryAfter(headers, msg, rawBody),
 		}, false
 	}
 
@@ -252,6 +309,16 @@ func ClassifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 		}, false
 	}
 
+	// 401 / 12153 offline user session -> authentication error (credential-scoped).
+	if status == http.StatusUnauthorized || code == "12153" || containsAny(lowerMsg, "offline user session not found") || containsAny(lowerRaw, "offline user session not found") {
+		return &pluginabi.Error{
+			Code:             "authentication_error",
+			Message:          msg,
+			HTTPStatus:       http.StatusUnauthorized,
+			CredentialScoped: true,
+		}, false
+	}
+
 	// Request-scoped 400 conditions.
 	if isRequestScopedCode(code) || isRequestScopedKeyword(lowerMsg) || isRequestScopedKeyword(lowerRaw) || status == http.StatusBadRequest {
 		return &pluginabi.Error{
@@ -261,10 +328,11 @@ func ClassifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 		}, false
 	}
 
-	// Rate-limit (429 + 6020/queue.waiting, 6004, or 429 / rate keywords) -> transient.
+	// Rate-limit (429 + 6020/queue.waiting, or 429 / rate keywords) -> transient.
 	if status == http.StatusTooManyRequests ||
-		code == "6004" || code == "6020" ||
-		containsAny(lowerMsg, "rate limit", "too many", "限流") || containsAny(lowerRaw, "rate limit", "too many", "限流") {
+		code == "6020" ||
+		containsAny(lowerMsg, "rate limit", "too many", "限流", "频率限制") ||
+		containsAny(lowerRaw, "rate limit", "too many", "限流", "频率限制") {
 		return &pluginabi.Error{
 			Code:              pluginabi.ErrorCodeTransientRateLimit,
 			Message:           msg,
@@ -322,6 +390,8 @@ func normalizeStatus(status int, body parsedBody) int {
 	switch body.codeText {
 	case "11102":
 		return http.StatusNotFound
+	case "11158":
+		return http.StatusNotFound
 	case "14018", "6020", "6004":
 		return http.StatusTooManyRequests
 	case "12153":
@@ -337,6 +407,7 @@ func normalizeStatus(status int, body parsedBody) int {
 func isCreditKeyword(lower string) bool {
 	for _, kw := range []string{
 		"insufficient credit", "quota exceeded", "积分不足", "额度不足", "余额不足", "积分耗尽",
+		"credits exhausted", "credit exhausted",
 	} {
 		if strings.Contains(lower, kw) {
 			return true
@@ -368,63 +439,91 @@ func isRequestScopedKeyword(lower string) bool {
 }
 
 // parseRetryAfter extracts a retry hint in seconds from headers or body text.
+// Explicit future reset timestamps in the body are never truncated by a shorter
+// generic Retry-After header: the longer of header/body guidance wins, capped at
+// maxRetryAfterSeconds.
 func parseRetryAfter(headers http.Header, msg string, rawBody []byte) int {
-	now := time.Now()
-	if headers != nil {
-		if v := strings.TrimSpace(headers.Get("Retry-After-Ms")); v != "" {
-			if ms, err := strconv.ParseFloat(v, 64); err == nil && ms > 0 {
-				secs := int((ms + 999) / 1000)
-				if secs < 1 {
-					secs = 1
-				}
+	now := nowFn()
+	headerSecs := parseRetryAfterHeader(headers, now)
+	text := msg + "\n" + string(rawBody)
+	bodySecs := parseResetFromText(text, now)
+	secs := headerSecs
+	if bodySecs > secs {
+		secs = bodySecs
+	}
+	if secs > maxRetryAfterSeconds {
+		secs = maxRetryAfterSeconds
+	}
+	return secs
+}
+
+func parseRetryAfterHeader(headers http.Header, now time.Time) int {
+	if headers == nil {
+		return 0
+	}
+	if v := strings.TrimSpace(headers.Get("Retry-After-Ms")); v != "" {
+		if ms, err := strconv.ParseFloat(v, 64); err == nil && ms > 0 {
+			secs := int((ms + 999) / 1000)
+			if secs < 1 {
+				secs = 1
+			}
+			return secs
+		}
+	}
+	if v := strings.TrimSpace(headers.Get("Retry-After")); v != "" {
+		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+			return secs
+		}
+		if t, err := http.ParseTime(v); err == nil {
+			if secs := ceilSecondsUntil(t, now); secs > 0 {
 				return secs
 			}
 		}
-		if v := strings.TrimSpace(headers.Get("Retry-After")); v != "" {
-			if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
-				return secs
-			}
-			if t, err := http.ParseTime(v); err == nil {
-				if d := int(t.Sub(now).Seconds()); d > 0 {
-					return d
-				}
-			}
-		}
-		if v := strings.TrimSpace(headers.Get("X-Ratelimit-Reset")); v != "" {
-			if reset, err := strconv.ParseFloat(v, 64); err == nil && reset > 0 {
-				var secs int
-				if reset > 1e12 { // epoch milliseconds
-					secs = int((reset - float64(now.UnixMilli())) / 1000)
-				} else if reset > 1e9 { // epoch seconds
-					secs = int(reset) - int(now.Unix())
-				} else { // relative seconds
-					secs = int(reset)
-				}
-				if secs > 0 {
+	}
+	if v := strings.TrimSpace(headers.Get("X-Ratelimit-Reset")); v != "" {
+		if reset, err := strconv.ParseFloat(v, 64); err == nil && reset > 0 {
+			if reset > 1e12 { // epoch milliseconds
+				if secs := int((reset - float64(now.UnixMilli())) / 1000); secs > 0 {
 					return secs
 				}
+			} else if reset > 1e9 { // epoch seconds
+				if secs := int(reset) - int(now.Unix()); secs > 0 {
+					return secs
+				}
+			} else if secs := int(reset); secs > 0 { // relative seconds
+				return secs
 			}
 		}
 	}
-	text := msg + "\n" + string(rawBody)
-	if secs := parseResetFromText(text, now); secs > 0 {
-		return secs
-	}
 	return 0
+}
+
+// ceilSecondsUntil returns the number of whole seconds until t, rounded up,
+// with a minimum of 1 when t is in the future. Returns 0 when t is not future.
+func ceilSecondsUntil(t, now time.Time) int {
+	d := t.Sub(now)
+	if d <= 0 {
+		return 0
+	}
+	secs := int(math.Ceil(d.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	return secs
 }
 
 func parseResetFromText(text string, now time.Time) int {
 	if m := reResetAt.FindStringSubmatch(text); len(m) == 2 {
 		if t, ok := parseSh(m[1]); ok {
-			if d := int(t.Sub(now).Seconds() + 0.5); d > 0 {
-				return d
+			if secs := ceilSecondsUntil(t, now); secs > 0 {
+				return secs
 			}
 		}
 	}
 	if m := reResetZHDate.FindStringSubmatch(text); len(m) == 2 {
 		if t, ok := parseSh(m[1]); ok {
-			if d := int(t.Sub(now).Seconds() + 0.5); d > 0 {
-				return d
+			if secs := ceilSecondsUntil(t, now); secs > 0 {
+				return secs
 			}
 		}
 	}

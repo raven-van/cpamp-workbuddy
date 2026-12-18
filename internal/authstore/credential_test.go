@@ -561,3 +561,101 @@ func TestMaskedUIDAndLabel(t *testing.T) {
 		t.Errorf("MaskedUID multi-byte = %q, want 用户标***456", got)
 	}
 }
+
+func TestDisabledByRoundTrip(t *testing.T) {
+	cred := Credential{
+		Type:           region.ProviderCN,
+		Realm:          string(region.RegionCN),
+		AccessToken:    "acc",
+		RefreshToken:   "ref",
+		UID:            "uid-1",
+		Disabled:       true,
+		DisabledReason: "auth rejected",
+		DisabledBy:     DisabledBySchedulerAuth,
+	}
+	raw, err := Marshal(cred)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got, _ := obj["disabled_by"].(string); got != DisabledBySchedulerAuth {
+		t.Fatalf("disabled_by = %v, want %q", obj["disabled_by"], DisabledBySchedulerAuth)
+	}
+	parsed, handled, err := Parse(raw, "")
+	if err != nil || !handled {
+		t.Fatalf("Parse: handled=%v err=%v", handled, err)
+	}
+	if parsed.DisabledBy != DisabledBySchedulerAuth || !parsed.Disabled || parsed.DisabledReason != "auth rejected" {
+		t.Errorf("parsed = %+v", parsed)
+	}
+	if _, leaked := parsed.Extra["disabled_by"]; leaked {
+		t.Errorf("disabled_by must be a managed field, Extra = %v", parsed.Extra)
+	}
+	if !parsed.IsAutoDisabled() {
+		t.Error("IsAutoDisabled() = false, want true")
+	}
+
+	// Clearing provenance deletes the managed key.
+	cred.DisabledBy = ""
+	cred.Disabled = false
+	cred.DisabledReason = ""
+	raw, err = Marshal(cred)
+	if err != nil {
+		t.Fatalf("Marshal cleared: %v", err)
+	}
+	var cleared map[string]any
+	if err := json.Unmarshal(raw, &cleared); err != nil {
+		t.Fatalf("unmarshal cleared: %v", err)
+	}
+	if _, exists := cleared["disabled_by"]; exists {
+		t.Errorf("disabled_by should be deleted when empty, json = %s", raw)
+	}
+	if _, exists := cleared["disabled"]; exists {
+		t.Errorf("disabled should be deleted when false, json = %s", raw)
+	}
+}
+
+func TestIsAutoDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cred Credential
+		want bool
+	}{
+		{"scheduler auto-disabled", Credential{Disabled: true, DisabledBy: DisabledBySchedulerAuth}, true},
+		{"manual user disable", Credential{Disabled: true, DisabledBy: DisabledByUser}, false},
+		{"legacy manual disable empty disabled_by", Credential{Disabled: true}, false},
+		{"not disabled but provenance set", Credential{Disabled: false, DisabledBy: DisabledBySchedulerAuth}, false},
+		{"plain enabled credential", Credential{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cred.IsAutoDisabled(); got != tc.want {
+				t.Errorf("IsAutoDisabled() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseLegacyDisabledWithoutDisabledByIsManual(t *testing.T) {
+	raw := []byte(`{
+		"type": "workbuddy-cn",
+		"realm": "cn",
+		"access_token": "acc",
+		"refresh_token": "ref",
+		"uid": "uid-legacy-disabled",
+		"disabled": true,
+		"disabled_reason": "manual"
+	}`)
+	cred, handled, err := Parse(raw, "")
+	if err != nil || !handled {
+		t.Fatalf("Parse: handled=%v err=%v", handled, err)
+	}
+	if cred.DisabledBy != "" {
+		t.Errorf("DisabledBy = %q, want empty", cred.DisabledBy)
+	}
+	if cred.IsAutoDisabled() {
+		t.Error("legacy disabled credential must not be treated as auto-disabled")
+	}
+}

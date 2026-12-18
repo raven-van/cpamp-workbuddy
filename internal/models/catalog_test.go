@@ -871,3 +871,83 @@ func TestModelsForAuthAuthFailureDoesNotPoisonCache(t *testing.T) {
 		t.Fatal("healthy account did not trigger fresh discovery after auth rejection was not cached")
 	}
 }
+
+func TestModelsForAuthStaleOnErrorKeepsLastKnownGoodCatalog(t *testing.T) {
+	var v3Calls int32
+	var fail atomic.Bool
+	fc := &fakeHTTPClient{
+		handler: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if !strings.HasSuffix(req.URL, "/v3/config") {
+				return pluginapi.HTTPResponse{StatusCode: 404}, nil
+			}
+			atomic.AddInt32(&v3Calls, 1)
+			if fail.Load() {
+				return pluginapi.HTTPResponse{
+					StatusCode: http.StatusTooManyRequests,
+					Body:       []byte(`{"code":429,"msg":"rate limited"}`),
+				}, nil
+			}
+			return pluginapi.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Body:       []byte(`{"models":[{"id":"dynamic-only-model","max_output_tokens":131072}]}`),
+			}, nil
+		},
+	}
+	c := New(fc, &fakeLogger{}, func() config.Config { return testConfig() })
+	now := time.Unix(1_700_000_000, 0)
+	c.SetClock(func() time.Time { return now })
+
+	req := pluginapi.AuthModelRequest{AuthProvider: region.ProviderCN}
+
+	// Initial discovery succeeds and is cached.
+	resp, err := c.ModelsForAuth(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ModelsForAuth initial: %v", err)
+	}
+	if !modelIDSet(resp.Models)["dynamic-only-model"] {
+		t.Fatalf("initial discovery missing dynamic-only-model")
+	}
+	if got := atomic.LoadInt32(&v3Calls); got != 1 {
+		t.Fatalf("v3 calls = %d after initial success, want 1", got)
+	}
+
+	// Advance past the 1h success TTL; upstream now returns HTTP 429.
+	now = now.Add(cacheSuccessTTL + time.Minute)
+	fail.Store(true)
+	resp, err = c.ModelsForAuth(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ModelsForAuth stale on 429: %v", err)
+	}
+	if !modelIDSet(resp.Models)["dynamic-only-model"] {
+		t.Fatalf("stale-on-error dropped dynamic-only-model: %v", modelIDSet(resp.Models))
+	}
+	if got := atomic.LoadInt32(&v3Calls); got != 2 {
+		t.Fatalf("v3 calls = %d after expired success refresh, want 2", got)
+	}
+
+	// Within the 5m failure cooldown, no re-fetch occurs and stale models stay.
+	now = now.Add(4 * time.Minute)
+	resp, err = c.ModelsForAuth(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ModelsForAuth within cooldown: %v", err)
+	}
+	if !modelIDSet(resp.Models)["dynamic-only-model"] {
+		t.Fatalf("within cooldown dropped dynamic-only-model: %v", modelIDSet(resp.Models))
+	}
+	if got := atomic.LoadInt32(&v3Calls); got != 2 {
+		t.Fatalf("v3 calls = %d within failure cooldown, want 2", got)
+	}
+
+	// After the cooldown, discovery is retried.
+	now = now.Add(2 * time.Minute)
+	resp, err = c.ModelsForAuth(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ModelsForAuth after cooldown: %v", err)
+	}
+	if !modelIDSet(resp.Models)["dynamic-only-model"] {
+		t.Fatalf("after cooldown dropped dynamic-only-model: %v", modelIDSet(resp.Models))
+	}
+	if got := atomic.LoadInt32(&v3Calls); got != 3 {
+		t.Fatalf("v3 calls = %d after failure cooldown, want 3", got)
+	}
+}

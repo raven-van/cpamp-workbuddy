@@ -856,8 +856,9 @@ func TestClassifyHTTPErrorMatrix(t *testing.T) {
 			status:         402,
 			body:           `{"code":14018,"msg":"insufficient credit"}`,
 			wantCode:       pluginabi.ErrorCodeCredentialQuota,
-			wantStatus:     429,
+			wantStatus:     402,
 			wantCredScoped: true,
+			wantRetryable:  true,
 		},
 		{
 			name:           "14018 on 200 body",
@@ -866,6 +867,7 @@ func TestClassifyHTTPErrorMatrix(t *testing.T) {
 			wantCode:       pluginabi.ErrorCodeCredentialQuota,
 			wantStatus:     429,
 			wantCredScoped: true,
+			wantRetryable:  true,
 		},
 		{
 			name:           "credit keyword 积分不足",
@@ -874,6 +876,7 @@ func TestClassifyHTTPErrorMatrix(t *testing.T) {
 			wantCode:       pluginabi.ErrorCodeCredentialQuota,
 			wantStatus:     429,
 			wantCredScoped: true,
+			wantRetryable:  true,
 		},
 		{
 			name:              "429/6004 transient",
@@ -1075,8 +1078,8 @@ func TestExecuteStreamUpstreamErrorReturnsSynchronously(t *testing.T) {
 		StorageJSON:  cnCredJSON(t),
 	}, "stream-err")
 	abiErr := asABIError(t, err)
-	if abiErr.Code != pluginabi.ErrorCodeCredentialQuota || abiErr.HTTPStatus != 429 || !abiErr.CredentialScoped {
-		t.Fatalf("got %+v, want credential_quota 429 credential-scoped", abiErr)
+	if abiErr.Code != pluginabi.ErrorCodeCredentialQuota || abiErr.HTTPStatus != 402 || !abiErr.CredentialScoped {
+		t.Fatalf("got %+v, want credential_quota 402 credential-scoped", abiErr)
 	}
 	// No bridge emit/close should have happened on synchronous pre-stream error.
 	bridge.mu.Lock()
@@ -1448,5 +1451,361 @@ func TestRepairToolCallsSkipsConsumedToolResponses(t *testing.T) {
 	// Next user message must follow the tool response.
 	if out[2].(map[string]any)["content"] != "next" {
 		t.Fatalf("third message = %+v, want user next", out[2])
+	}
+}
+
+// ---- slice 1: error compat, 6004 reset, 11158, retry, quota observer ----
+
+func TestClassify401WithQuotaOrRateBodyKeepsSpecificClassification(t *testing.T) {
+	// A 401 carrying a 14018 body must classify as credential quota (the quota
+	// branch precedes the generic 401 auth branch), so the quota observer fires.
+	e, _ := ClassifyHTTPError(401, nil, []byte(`{"error":{"data":{"code":14018,"msg":"Credits exhausted"}}}`))
+	if e.Code != pluginabi.ErrorCodeCredentialQuota || !e.CredentialScoped {
+		t.Fatalf("401+14018: code=%q credScoped=%v, want credential_quota", e.Code, e.CredentialScoped)
+	}
+	// A 401 carrying a 6004 body must classify as the model-scoped rate limit.
+	e2, _ := ClassifyHTTPError(401, nil, []byte(`{"code":6004,"msg":"频率限制"}`))
+	if e2.Code != pluginabi.ErrorCodeTransientRateLimit || e2.CredentialScoped {
+		t.Fatalf("401+6004: code=%q credScoped=%v, want transient_rate_limit (model-scoped)", e2.Code, e2.CredentialScoped)
+	}
+	// A plain 401 stays an authentication error.
+	e3, _ := ClassifyHTTPError(401, nil, []byte(`{"msg":"unauthorized"}`))
+	if e3.Code != "authentication_error" || !e3.CredentialScoped {
+		t.Fatalf("401 plain: code=%q credScoped=%v, want authentication_error", e3.Code, e3.CredentialScoped)
+	}
+}
+
+func TestClassifyPHXNested14018Envelope(t *testing.T) {
+	raw := []byte(`{"error":{"data":{"code":14018,"msg":"Credits exhausted. Please visit the link below to purchase add-on packs and get more credits: https://www.codebuddy.ai/profile/usage ","requestId":"req-1"}}}`)
+	for _, tc := range []struct {
+		status     int
+		wantStatus int
+	}{
+		{429, 429},
+		{402, 402},
+		{200, 429},
+	} {
+		e, ch := ClassifyHTTPError(tc.status, nil, raw)
+		if ch {
+			t.Fatalf("status %d: channelCheck = true, want false", tc.status)
+		}
+		if e.Code != pluginabi.ErrorCodeCredentialQuota {
+			t.Errorf("status %d: code = %q", tc.status, e.Code)
+		}
+		if e.HTTPStatus != tc.wantStatus {
+			t.Errorf("status %d: httpStatus = %d, want %d", tc.status, e.HTTPStatus, tc.wantStatus)
+		}
+		if !e.CredentialScoped || !e.Retryable {
+			t.Errorf("status %d: credScoped=%v retryable=%v", tc.status, e.CredentialScoped, e.Retryable)
+		}
+		if !strings.Contains(e.Message, "Credits exhausted.") || !strings.Contains(e.Message, "codebuddy.ai") {
+			t.Errorf("status %d: message = %q, want upstream msg preserved", tc.status, e.Message)
+		}
+	}
+}
+
+func TestCreditKeywordExhaustedVariants(t *testing.T) {
+	for _, body := range []string{
+		`{"msg":"credits exhausted"}`,
+		`{"msg":"credit exhausted"}`,
+	} {
+		e, _ := ClassifyHTTPError(400, nil, []byte(body))
+		if e.Code != pluginabi.ErrorCodeCredentialQuota || !e.CredentialScoped {
+			t.Fatalf("body %s: got %+v", body, e)
+		}
+	}
+}
+
+func TestClassify6004BodyResetTimeNotTruncatedByHeader(t *testing.T) {
+	oldNow := nowFn
+	defer func() { nowFn = oldNow }()
+	nowFn = func() time.Time { return time.Date(2026, 12, 18, 12, 0, 0, 0, shanghai) }
+
+	body := []byte(`{"code":6004,"msg":"您的使用量已超出频率限制，将在 2026-12-18 12:14:03 UTC+8 重置，您也可以切换其他模型继续使用。"}`)
+	hdr := http.Header{"Retry-After": []string{"55"}}
+	e, _ := ClassifyHTTPError(429, hdr, body)
+	if e.Code != pluginabi.ErrorCodeTransientRateLimit {
+		t.Fatalf("code = %q", e.Code)
+	}
+	if e.HTTPStatus != 429 || e.CredentialScoped || !e.Retryable {
+		t.Fatalf("got %+v, want 429 model-scoped retryable", e)
+	}
+	// 12:14:03 - 12:00:00 = 843 seconds, derived from body and >= header(55).
+	if e.RetryAfterSeconds != 843 {
+		t.Fatalf("RetryAfterSeconds = %d, want 843", e.RetryAfterSeconds)
+	}
+	if e.RetryAfterSeconds < 55 {
+		t.Fatalf("body reset time truncated by header: %d < 55", e.RetryAfterSeconds)
+	}
+}
+
+func TestClassify6004RateLimitKeywordAndCeil(t *testing.T) {
+	oldNow := nowFn
+	defer func() { nowFn = oldNow }()
+	nowFn = func() time.Time { return time.Date(2026, 12, 18, 12, 0, 0, 500_000_000, shanghai) }
+
+	body := []byte(`{"msg":"频率限制，请稍后再试"}`)
+	e, _ := ClassifyHTTPError(400, nil, body)
+	if e.Code != pluginabi.ErrorCodeTransientRateLimit || e.HTTPStatus != 429 || !e.Retryable || e.CredentialScoped {
+		t.Fatalf("频率限制 classification = %+v", e)
+	}
+
+	// Body reset 1.5s in the future should ceil to 2.
+	e2, _ := ClassifyHTTPError(429, nil, []byte(`{"code":6004,"msg":"将在 2026-12-18 12:00:02 UTC+8 重置"}`))
+	if e2.RetryAfterSeconds != 2 {
+		t.Fatalf("RetryAfterSeconds = %d, want 2 (ceil)", e2.RetryAfterSeconds)
+	}
+}
+
+func TestClassify11158FreeTierModelRestriction(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{400, `{"code":11158,"msg":"model not allowed for user type"}`},
+		{200, `{"code":"11158","msg":"model not allowed for user type"}`},
+		{400, `{"msg":"deepseek-r1 is not allowed for user type free"}`},
+	} {
+		e, ch := ClassifyHTTPError(tc.status, nil, []byte(tc.body))
+		if ch {
+			t.Fatalf("status %d: channelCheck = true", tc.status)
+		}
+		if e.Code != pluginabi.ErrorCodeModelNotFound || e.HTTPStatus != 404 || e.CredentialScoped || !e.Retryable {
+			t.Fatalf("status %d body %s: got %+v", tc.status, tc.body, e)
+		}
+		if e.IsRequestScoped() {
+			t.Fatalf("status %d: must not be request_scoped", tc.status)
+		}
+		if e.Message == "" || !strings.Contains(strings.ToLower(e.Message), "not allowed for user type") {
+			t.Fatalf("message = %q, want upstream msg preserved", e.Message)
+		}
+	}
+}
+
+func withFastRetry(t *testing.T) {
+	t.Helper()
+	oldMax, oldBudget, oldBase, oldJitter := transportRetryMaxAttempts, transportRetryBudget, transportRetryBaseBackoff, transportRetryJitter
+	transportRetryMaxAttempts = 3
+	transportRetryBudget = 2 * time.Second
+	transportRetryBaseBackoff = time.Millisecond
+	transportRetryJitter = 0
+	t.Cleanup(func() {
+		transportRetryMaxAttempts, transportRetryBudget, transportRetryBaseBackoff, transportRetryJitter = oldMax, oldBudget, oldBase, oldJitter
+	})
+}
+
+func TestExecutePreFirstByteTransportRetrySucceedsOnThirdAttempt(t *testing.T) {
+	withFastRetry(t)
+	calls := 0
+	var bodies [][]byte
+	httpFake := &fakeHTTP{
+		do: func(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			calls++
+			bodies = append(bodies, req.Body)
+			if calls < 3 {
+				return pluginapi.HTTPResponse{}, errors.New("dial tcp: connection reset")
+			}
+			return pluginapi.HTTPResponse{
+				StatusCode: 200,
+				Body:       []byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+			}, nil
+		},
+	}
+	ex := New(httpFake, &fakeBridge{}, &fakeResolver{}, nopLogger{}, testCfg)
+	_, err := ex.Execute(context.Background(), pluginapi.ExecutorRequest{
+		AuthProvider: region.ProviderCN,
+		Model:        "glm-5",
+		Payload:      []byte(`{"model":"glm-5","messages":[{"role":"user","content":"hi"}]}`),
+		StorageJSON:  cnCredJSON(t),
+	})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("HTTPDo calls = %d, want 3", calls)
+	}
+	if len(bodies[0]) == 0 || string(bodies[0]) != string(bodies[1]) || string(bodies[1]) != string(bodies[2]) {
+		t.Fatalf("retried bodies differ: %q / %q / %q", bodies[0], bodies[1], bodies[2])
+	}
+}
+
+func TestExecuteNoRetryAfterHTTPResponseReturned(t *testing.T) {
+	withFastRetry(t)
+	calls := 0
+	httpFake := &fakeHTTP{
+		do: func(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			calls++
+			return pluginapi.HTTPResponse{StatusCode: 500, Body: []byte("internal error")}, nil
+		},
+	}
+	ex := New(httpFake, &fakeBridge{}, &fakeResolver{}, nopLogger{}, testCfg)
+	_, err := ex.Execute(context.Background(), pluginapi.ExecutorRequest{
+		AuthProvider: region.ProviderCN,
+		Model:        "glm-5",
+		Payload:      []byte(`{"model":"glm-5","messages":[{"role":"user","content":"hi"}]}`),
+		StorageJSON:  cnCredJSON(t),
+	})
+	if e := asABIError(t, err); e.HTTPStatus != 500 {
+		t.Fatalf("got %+v, want 500", e)
+	}
+	if calls != 1 {
+		t.Fatalf("HTTPDo calls = %d, want 1 (no retry after response)", calls)
+	}
+}
+
+func TestExecuteRetryInterruptedByContextCancel(t *testing.T) {
+	withFastRetry(t)
+	transportRetryBaseBackoff = 2 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	httpFake := &fakeHTTP{
+		do: func(c context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			calls++
+			cancel()
+			return pluginapi.HTTPResponse{}, errors.New("dial tcp: timeout")
+		},
+	}
+	ex := New(httpFake, &fakeBridge{}, &fakeResolver{}, nopLogger{}, testCfg)
+	start := time.Now()
+	_, err := ex.Execute(ctx, pluginapi.ExecutorRequest{
+		AuthProvider: region.ProviderCN,
+		Model:        "glm-5",
+		Payload:      []byte(`{"model":"glm-5","messages":[{"role":"user","content":"hi"}]}`),
+		StorageJSON:  cnCredJSON(t),
+	})
+	if err == nil {
+		t.Fatal("expected error on canceled ctx")
+	}
+	if calls != 1 {
+		t.Fatalf("HTTPDo calls = %d, want 1 (cancel interrupts retry)", calls)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("retry waited too long after cancel: %v", time.Since(start))
+	}
+}
+
+func TestStreamRetryOnlyBeforeResponse(t *testing.T) {
+	withFastRetry(t)
+	calls := 0
+	httpFake := &fakeHTTP{
+		doStream: func(ctx context.Context, req pluginapi.HTTPRequest) (*hostclient.HTTPStream, error) {
+			calls++
+			if calls < 2 {
+				return nil, errors.New("dial tcp: connection reset")
+			}
+			return hostclient.NewInlineHTTPStream(200, nil,
+				[]byte(chunkFrame("ok", "stop")),
+				[]byte("data: [DONE]\n\n"),
+			), nil
+		},
+	}
+	bridge := &fakeBridge{}
+	ex := New(httpFake, bridge, &fakeResolver{}, nopLogger{}, testCfg)
+	_, err := ex.ExecuteStreamWithID(context.Background(), pluginapi.ExecutorRequest{
+		AuthProvider: region.ProviderCN,
+		Model:        "glm-5",
+		Payload:      []byte(`{"model":"glm-5","messages":[{"role":"user","content":"hi"}]}`),
+		StorageJSON:  cnCredJSON(t),
+	}, "stream-retry")
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("HTTPDoStream calls = %d, want 2", calls)
+	}
+	dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dcancel()
+	_ = ex.Drain(dctx)
+}
+
+func TestQuotaObserverCalledOnInStream14018Envelope(t *testing.T) {
+	// HTTP 200 SSE stream that carries a 14018 error frame (e.g. crafted via
+	// {"error":{...}} or a non-zero business code envelope).
+	sseBody := []byte("data: {\"error\":{\"data\":{\"code\":14018,\"msg\":\"Credits exhausted\"}}}\n\n")
+	for _, tc := range []struct {
+		name string
+		run  func(ex *Executor, req pluginapi.ExecutorRequest) error
+	}{
+		{"execute", func(ex *Executor, req pluginapi.ExecutorRequest) error {
+			_, err := ex.Execute(context.Background(), req)
+			return err
+		}},
+		{"stream", func(ex *Executor, req pluginapi.ExecutorRequest) error {
+			_, err := ex.ExecuteStreamWithID(context.Background(), req, "")
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			httpFake := &fakeHTTP{
+				do: func(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+					return pluginapi.HTTPResponse{StatusCode: 200, Body: sseBody}, nil
+				},
+				doStream: func(ctx context.Context, req pluginapi.HTTPRequest) (*hostclient.HTTPStream, error) {
+					return hostclient.NewInlineHTTPStream(200, nil, sseBody), nil
+				},
+			}
+			ex := New(httpFake, &fakeBridge{}, &fakeResolver{}, nopLogger{}, testCfg)
+			var got []string
+			ex.SetQuotaErrorObserver(func(authIndex string) { got = append(got, authIndex) })
+			req := pluginapi.ExecutorRequest{
+				AuthID:       "auth-idx-instream",
+				AuthProvider: region.ProviderCN,
+				Model:        "glm-5",
+				Payload:      []byte(`{"model":"glm-5","messages":[{"role":"user","content":"hi"}]}`),
+				StorageJSON:  cnCredJSON(t),
+			}
+			err := tc.run(ex, req)
+			if err == nil {
+				t.Fatal("expected an error from the in-stream 14018 envelope")
+			}
+			if len(got) != 1 || got[0] != "auth-idx-instream" {
+				t.Fatalf("observer calls = %v, want [auth-idx-instream]", got)
+			}
+		})
+	}
+}
+
+func TestQuotaObserverCalledOn14018(t *testing.T) {
+	body := []byte(`{"error":{"data":{"code":14018,"msg":"Credits exhausted. Please visit the link below"}}}`)
+	for _, tc := range []struct {
+		name string
+		run  func(ex *Executor, req pluginapi.ExecutorRequest) error
+	}{
+		{"execute", func(ex *Executor, req pluginapi.ExecutorRequest) error {
+			_, err := ex.Execute(context.Background(), req)
+			return err
+		}},
+		{"stream", func(ex *Executor, req pluginapi.ExecutorRequest) error {
+			_, err := ex.ExecuteStreamWithID(context.Background(), req, "stream-quota")
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			httpFake := &fakeHTTP{
+				do: func(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+					return pluginapi.HTTPResponse{StatusCode: 429, Body: body}, nil
+				},
+				doStream: func(ctx context.Context, req pluginapi.HTTPRequest) (*hostclient.HTTPStream, error) {
+					return hostclient.NewInlineHTTPStream(429, nil, body), nil
+				},
+			}
+			ex := New(httpFake, &fakeBridge{}, &fakeResolver{}, nopLogger{}, testCfg)
+			var got []string
+			ex.SetQuotaErrorObserver(func(authIndex string) { got = append(got, authIndex) })
+			req := pluginapi.ExecutorRequest{
+				AuthID:       "auth-idx-quota",
+				AuthProvider: region.ProviderCN,
+				Model:        "glm-5",
+				Payload:      []byte(`{"model":"glm-5","messages":[{"role":"user","content":"hi"}]}`),
+				StorageJSON:  cnCredJSON(t),
+			}
+			err := tc.run(ex, req)
+			if e := asABIError(t, err); e.Code != pluginabi.ErrorCodeCredentialQuota {
+				t.Fatalf("got %+v, want credential_quota", e)
+			}
+			if len(got) != 1 || got[0] != "auth-idx-quota" {
+				t.Fatalf("observer calls = %v, want [auth-idx-quota]", got)
+			}
+		})
 	}
 }

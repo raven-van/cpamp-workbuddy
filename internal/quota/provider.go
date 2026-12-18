@@ -116,6 +116,28 @@ func (p *Provider) SetBalanceObserver(fn func(authstore.Credential, BalanceSumma
 	p.mu.Unlock()
 }
 
+type suppressObserverKey struct{}
+
+// WithObserverSuppressed returns a context that prevents FetchBalance from
+// invoking the registered balance observer. Scheduler-initiated balance
+// fetches use it because the scheduler already records the snapshot with full
+// account context (key, auth_index, disabled state) and would otherwise
+// observe the same balance twice.
+func WithObserverSuppressed(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, suppressObserverKey{}, true)
+}
+
+func observerSuppressed(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(suppressObserverKey{}).(bool)
+	return v
+}
+
 func (p *Provider) now() time.Time {
 	p.mu.RLock()
 	fn := p.clock
@@ -235,11 +257,13 @@ func (p *Provider) FetchBalance(ctx context.Context, cred authstore.Credential) 
 	}
 
 	summary.FetchedAt = now
-	p.mu.RLock()
-	observer := p.balanceObserver
-	p.mu.RUnlock()
-	if observer != nil {
-		observer(cred, summary)
+	if !observerSuppressed(ctx) {
+		p.mu.RLock()
+		observer := p.balanceObserver
+		p.mu.RUnlock()
+		if observer != nil {
+			observer(cred, summary)
+		}
 	}
 	return summary, nil
 }
@@ -603,13 +627,17 @@ func isCreditPackage(capacityUnit, originUnit string) bool {
 	if capUnit == "" && origUnit == "" {
 		return true
 	}
-	if capUnit != "" && !strings.EqualFold(capUnit, "credits") {
+	if capUnit != "" && !isCreditUnit(capUnit) {
 		return false
 	}
-	if origUnit != "" && !strings.EqualFold(origUnit, "credits") {
+	if origUnit != "" && !isCreditUnit(origUnit) {
 		return false
 	}
 	return true
+}
+
+func isCreditUnit(unit string) bool {
+	return strings.EqualFold(unit, "credits") || strings.EqualFold(unit, "credit")
 }
 
 // buildPackage computes a normalized PackageInfo from one upstream account.

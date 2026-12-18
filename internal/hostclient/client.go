@@ -78,11 +78,21 @@ func CallbackIDFromContext(ctx context.Context) string {
 type Client struct {
 	mu      sync.RWMutex
 	invoker Invoker
+	logger  Logger
+	// resetCooldownUnsupported latches once the host reports that
+	// host.routing.reset_cooldown is not implemented (older CPA hosts).
+	resetCooldownUnsupported bool
 }
 
 // New creates a Client backed by invoker.
 func New(invoker Invoker) *Client {
 	return &Client{invoker: invoker}
+}
+
+// NewWithLogger creates a Client backed by invoker that also emits one-time
+// compatibility warnings through logger.
+func NewWithLogger(invoker Invoker, logger Logger) *Client {
+	return &Client{invoker: invoker, logger: logger}
 }
 
 // SetInvoker atomically replaces the host callback invoker.
@@ -550,6 +560,114 @@ func (c *Client) AuthSave(ctx context.Context, name string, rawJSON json.RawMess
 		return pluginapi.HostAuthSaveResponse{}, fmt.Errorf("decode host.auth.save response: %w", err)
 	}
 	return resp, nil
+}
+
+// ResetCooldown asks the CPA host (v8.1.29+) to clear quota and cooldown
+// routing state for one credential. Older hosts that do not implement the
+// host.routing.reset_cooldown callback are handled as a non-fatal no-op: the
+// unsupported state is latched and (nil, nil) is returned so callers never
+// fail on older CPA builds.
+func (c *Client) ResetCooldown(ctx context.Context, authIndex string) (*pluginapi.HostRoutingResetCooldownResponse, error) {
+	if c == nil {
+		return nil, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	c.mu.RLock()
+	unsupported := c.resetCooldownUnsupported
+	logger := c.logger
+	c.mu.RUnlock()
+	if unsupported {
+		return nil, nil
+	}
+	authIndex = strings.TrimSpace(authIndex)
+	if authIndex == "" {
+		return nil, nil
+	}
+	raw, err := c.call(pluginabi.MethodHostRoutingResetCooldown, pluginapi.HostRoutingResetCooldownRequest{
+		AuthIndex: authIndex,
+	})
+	if err != nil {
+		if isUnsupportedHostMethodError(err) {
+			c.mu.Lock()
+			c.resetCooldownUnsupported = true
+			c.mu.Unlock()
+			if logger != nil {
+				logger.Log(ctx, "warn", "host.routing.reset_cooldown unsupported by this CPA host; continuing without cooldown reset", map[string]any{
+					"auth_index": authIndex,
+					"error":      err.Error(),
+				})
+			}
+			return nil, nil
+		}
+		return nil, err
+	}
+	var resp pluginapi.HostRoutingResetCooldownResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("decode host.routing.reset_cooldown response: %w", err)
+	}
+	return &resp, nil
+}
+
+// ResetCooldownUnsupported reports whether a previous ResetCooldown call
+// latched the "host does not implement host.routing.reset_cooldown" state.
+// Callers can use this to emit a one-time diagnostic through their own logger
+// (the Client's logger is optional and usually unset in production).
+func (c *Client) ResetCooldownUnsupported() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.resetCooldownUnsupported
+}
+
+// SetLogger attaches a logger used for one-time compatibility warnings.
+func (c *Client) SetLogger(logger Logger) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.logger = logger
+	c.mu.Unlock()
+}
+
+// isUnsupportedHostMethodError reports whether a host callback error means the
+// host build does not know the method (older CPA host) rather than a runtime
+// failure while executing it.
+func isUnsupportedHostMethodError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errors.ErrUnsupported) {
+		return true
+	}
+	var abiErr *pluginabi.Error
+	if errors.As(err, &abiErr) && abiErr != nil {
+		switch strings.ToLower(strings.TrimSpace(abiErr.Code)) {
+		case "unknown_method", "method_not_found", "unsupported_method":
+			return true
+		}
+	}
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	for _, marker := range []string{
+		"unknown method",
+		"method not found",
+		"unsupported method",
+		"method unsupported",
+		"method is not supported",
+		"method not supported",
+		"unknown callback",
+		"unsupported host callback",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // AuthModels returns runtime model assignments across credentials.

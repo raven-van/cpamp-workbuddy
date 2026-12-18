@@ -371,6 +371,31 @@ func TestCNPersonalCreditPackages(t *testing.T) {
 	}
 }
 
+func TestFetchBalanceObserverSuppressedContext(t *testing.T) {
+	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	body := `{"code":0,"data":{"Response":{"Data":{"TotalDosage":0,"Accounts":[
+		{"PackageName":"Buddy AI个人体验版","CapacityUnit":"credits","CycleCapacitySize":500,"CycleCapacityRemain":500,"CycleEndTime":"2026-12-31 23:59:59"}
+	]}}}}`
+	client := &fakeHTTPClient{handlers: []func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error){okJSON(body)}}
+	p := newTestProvider(client, now)
+
+	var count int
+	p.SetBalanceObserver(func(_ authstore.Credential, _ BalanceSummary) { count++ })
+
+	if _, err := p.FetchBalance(context.Background(), cnCredential()); err != nil {
+		t.Fatalf("FetchBalance: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("observer count after plain FetchBalance = %d, want 1", count)
+	}
+	if _, err := p.FetchBalance(WithObserverSuppressed(context.Background()), cnCredential()); err != nil {
+		t.Fatalf("FetchBalance suppressed: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("observer count after suppressed FetchBalance = %d, want 1 (unchanged)", count)
+	}
+}
+
 func TestQuotaOptionAMergesDuplicatesAndExcludesDepleted(t *testing.T) {
 	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
 	body := `{"code":0,"data":{"Response":{"Data":{"TotalDosage":0,"Accounts":[
@@ -796,5 +821,67 @@ func TestStringEncodedNumbersAccepted(t *testing.T) {
 	}
 	if summary.Remaining != 300 || summary.Used != 300 || summary.Total != 600 {
 		t.Errorf("summary = %+v", summary)
+	}
+}
+
+func TestIsCreditPackageAcceptsSingularCredit(t *testing.T) {
+	cases := []struct {
+		name string
+		cap  string
+		orig string
+		want bool
+	}{
+		{name: "singular both", cap: "credit", orig: "credit", want: true},
+		{name: "singular capacity only", cap: "credit", orig: "", want: true},
+		{name: "singular origin only", cap: "", orig: "credit", want: true},
+		{name: "singular mixed case", cap: "Credit", orig: "CREDIT", want: true},
+		{name: "plural mixed case", cap: "CrEdItS", orig: "", want: true},
+		{name: "empty defaults to credit", cap: "", orig: "", want: true},
+		{name: "points excluded", cap: "points", orig: "points", want: false},
+		{name: "singular point excluded", cap: "point", orig: "point", want: false},
+		{name: "credit capacity with point origin excluded", cap: "credit", orig: "point", want: false},
+		{name: "other unit excluded", cap: "tokens", orig: "credits", want: false},
+	}
+	for _, tc := range cases {
+		if got := isCreditPackage(tc.cap, tc.orig); got != tc.want {
+			t.Errorf("%s: isCreditPackage(%q, %q) = %v, want %v", tc.name, tc.cap, tc.orig, got, tc.want)
+		}
+	}
+}
+
+func TestAggregatePersonalPackagesSingularCreditGlobalBonus(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	data := userResourceData{
+		Accounts: []userResourceAccount{
+			{
+				PackageName:         "Global Bonus Pack",
+				CapacityUnit:        "credit",
+				OriginUnit:          "credit",
+				CycleCapacitySize:   200,
+				CycleCapacityRemain: 50,
+				CycleCapacityUsed:   150,
+				CycleEndTime:        "2026-12-17 12:00:00",
+			},
+			{
+				PackageName:         "Global Points Pack",
+				CapacityUnit:        "point",
+				OriginUnit:          "point",
+				CycleCapacitySize:   999,
+				CycleCapacityRemain: 999,
+			},
+		},
+	}
+	summary := aggregatePersonalPackages(region.RegionGlobal, data, now)
+	if len(summary.Packages) != 1 {
+		t.Fatalf("Packages = %+v, want only the singular-credit bonus pack", summary.Packages)
+	}
+	if summary.Packages[0].Name != "Global Bonus Pack" {
+		t.Errorf("package name = %q, want Global Bonus Pack", summary.Packages[0].Name)
+	}
+	if summary.Remaining != 50 || summary.Total != 200 || summary.Used != 150 {
+		t.Errorf("summary = %+v, want remaining=50 total=200 used=150", summary)
+	}
+	if summary.ExpiringSoon != 50 {
+		t.Errorf("ExpiringSoon = %v, want 50", summary.ExpiringSoon)
 	}
 }

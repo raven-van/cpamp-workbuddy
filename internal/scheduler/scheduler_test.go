@@ -77,6 +77,32 @@ func (f *fakeAuthHost) addCredential(authIndex, fileName string, cred authstore.
 	f.payload[authIndex] = raw
 }
 
+// addCredentialWithID registers a credential whose CPA auth.ID (credential
+// record ID, passed to executors as ExecutorRequest.AuthID) differs from its
+// runtime auth_index (used by host.routing.reset_cooldown).
+func (f *fakeAuthHost) addCredentialWithID(authID, authIndex, fileName string, cred authstore.Credential) {
+	raw, err := authstore.Marshal(cred)
+	if err != nil {
+		panic(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if fileName == "" {
+		fileName = cred.FileName()
+	}
+	entry := pluginapi.HostAuthFileEntry{
+		ID:        authID,
+		AuthIndex: authIndex,
+		Name:      fileName,
+		Type:      cred.ProviderID(),
+		Provider:  cred.ProviderID(),
+		Disabled:  cred.Disabled,
+	}
+	f.runtime[authIndex] = entry
+	f.entries = append(f.entries, entry)
+	f.payload[authIndex] = raw
+}
+
 func (f *fakeAuthHost) addNonWorkBuddy(authIndex, provider string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -571,7 +597,7 @@ func TestCheckinCNThrottleRetryAlreadyIdempotentAndGlobalReadOnlyBalance(t *test
 	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
 
 	authHost := newFakeAuthHost()
-	// CN account 1: expires in 5m (triggers proactive refresh), then hits 502 -> 429 -> transient 10001 -> 0!
+	// CN account 1: expires in 5m (triggers proactive refresh), then hits 502 -> 503 -> transient 10001 -> 0!
 	authHost.addCredential("idx-cn-retry", "", cnCred("uid-cn-1", now.Add(5*time.Minute).Unix()), nil)
 	// CN account 2: returns already checked in (10001 + 今日已签到) -> 0 retries!
 	authHost.addCredential("idx-cn-already", "", cnCred("uid-cn-2", farExpiry), nil)
@@ -601,7 +627,7 @@ func TestCheckinCNThrottleRetryAlreadyIdempotentAndGlobalReadOnlyBalance(t *test
 				case 1:
 					return pluginapi.HTTPResponse{StatusCode: 502, Body: []byte("bad gateway")}, nil
 				case 2:
-					return pluginapi.HTTPResponse{StatusCode: 429, Body: []byte(`{"code":429,"msg":"rate limit"}`)}, nil
+					return pluginapi.HTTPResponse{StatusCode: 503, Body: []byte(`{"code":503,"msg":"unavailable"}`)}, nil
 				case 3:
 					return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":10001,"msg":"system busy, try again"}`)}, nil
 				default:
@@ -863,6 +889,9 @@ func TestKeepaliveRateLimitAutoDisableAndOptOut(t *testing.T) {
 	if !failParsed.Disabled || failParsed.ConsecutiveAuthFailures != 3 || failParsed.DisabledReason == "" {
 		t.Fatalf("expected persisted disabled=true, failures=3, reason!=empty; got %+v", failParsed)
 	}
+	if failParsed.DisabledBy != authstore.DisabledBySchedulerAuth || !failParsed.IsAutoDisabled() {
+		t.Fatalf("expected scheduler auto-disable provenance, got disabled_by=%q", failParsed.DisabledBy)
+	}
 
 	// Now verify auto_disable_on_auth_rejected: false does NOT disable account even past threshold!
 	authHost2 := newFakeAuthHost()
@@ -896,6 +925,316 @@ func TestKeepaliveRateLimitAutoDisableAndOptOut(t *testing.T) {
 	}
 }
 
+// --- Pool-empty guard on scheduler auto-disable ---
+
+func TestAutoDisablePoolEmptyGuardSingleAccount(t *testing.T) {
+	now := time.Date(2026, 12, 16, 22, 0, 0, 0, time.UTC)
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-solo", "", cnCred("uid-solo", now.Add(1*time.Hour).Unix()), nil)
+
+	ref := &fakeRefresher{
+		fn: func(_ context.Context, _ authstore.Credential) (authstore.Credential, error) {
+			return authstore.Credential{}, &pluginabi.Error{
+				Code:       "session_dead",
+				HTTPStatus: 401,
+				Message:    "code 12153 Offline user session not found",
+			}
+		},
+	}
+	cfg := config.Default()
+	cfg.AutoDisableOnAuthRejected = true
+	cfg.AuthFailureDisableThreshold = 3
+
+	sched := New(authHost, &fakeHTTPClient{}, ref, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+
+	for i := 0; i < 4; i++ {
+		if _, err := sched.TriggerNow(context.Background(), TaskKeepalive); err != nil {
+			t.Fatalf("run %d: %v", i+1, err)
+		}
+	}
+
+	resp, _ := authHost.AuthGet(context.Background(), "idx-solo")
+	parsed, _, _ := authstore.Parse(resp.JSON, region.ProviderCN)
+	if parsed.ConsecutiveAuthFailures != 4 {
+		t.Fatalf("ConsecutiveAuthFailures=%d, want 4", parsed.ConsecutiveAuthFailures)
+	}
+	if parsed.Disabled {
+		t.Fatalf("single enabled account must NOT be auto-disabled (pool-empty guard); disabled_by=%q", parsed.DisabledBy)
+	}
+	if parsed.DisabledBy != "" {
+		t.Fatalf("DisabledBy=%q, want empty for pool-empty-protected account", parsed.DisabledBy)
+	}
+}
+
+func TestAutoDisablePoolEmptyGuardTwoAccountsAndIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 16, 22, 0, 0, 0, time.UTC)
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-a", "", cnCred("uid-a", now.Add(1*time.Hour).Unix()), nil)
+	authHost.addCredential("idx-b", "", cnCred("uid-b", now.Add(1*time.Hour).Unix()), nil)
+	authHost.addCredential("idx-gl", "", globalCred("uid-gl", now.Add(1*time.Hour).Unix()), nil)
+
+	ref := &fakeRefresher{
+		fn: func(_ context.Context, _ authstore.Credential) (authstore.Credential, error) {
+			return authstore.Credential{}, &pluginabi.Error{
+				Code:       "session_dead",
+				HTTPStatus: 401,
+				Message:    "code 12153 Offline user session not found",
+			}
+		},
+	}
+	cfg := config.Default()
+	cfg.AutoDisableOnAuthRejected = true
+	cfg.AuthFailureDisableThreshold = 3
+
+	sched := New(authHost, &fakeHTTPClient{}, ref, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+
+	// Drive 3 keepalive runs: all three accounts hit auth failures.
+	for i := 0; i < 3; i++ {
+		if _, err := sched.TriggerNow(context.Background(), TaskKeepalive); err != nil {
+			t.Fatalf("run %d: %v", i+1, err)
+		}
+	}
+
+	get := func(idx string) authstore.Credential {
+		resp, _ := authHost.AuthGet(context.Background(), idx)
+		parsed, _, _ := authstore.Parse(resp.JSON, region.ProviderCN)
+		return parsed
+	}
+	a := get("idx-a")
+	b := get("idx-b")
+	gl := get("idx-gl")
+
+	// Both CN accounts reached the threshold on the same run. One of them must
+	// be auto-disabled and the other protected by the pool-empty guard.
+	cnDisabled := 0
+	for _, c := range []authstore.Credential{a, b} {
+		if c.Disabled && c.IsAutoDisabled() {
+			cnDisabled++
+		}
+	}
+	if cnDisabled != 1 {
+		t.Fatalf("expected exactly one CN account auto-disabled (pool-empty guard for the other), got %d (a=%+v b=%+v)", cnDisabled, a, b)
+	}
+
+	// Global has a single account: pool-empty guard must keep it enabled.
+	if gl.Disabled {
+		t.Fatalf("global single account must NOT be auto-disabled, got %+v", gl)
+	}
+}
+
+func TestAutoDisablePoolEmptyGuardConcurrentRace(t *testing.T) {
+	now := time.Date(2026, 12, 16, 22, 0, 0, 0, time.UTC)
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-r1", "", cnCred("uid-r1", now.Add(1*time.Hour).Unix()), nil)
+	authHost.addCredential("idx-r2", "", cnCred("uid-r2", now.Add(1*time.Hour).Unix()), nil)
+
+	ref := &fakeRefresher{
+		fn: func(_ context.Context, _ authstore.Credential) (authstore.Credential, error) {
+			return authstore.Credential{}, &pluginabi.Error{
+				Code:       "session_dead",
+				HTTPStatus: 401,
+				Message:    "code 12153 Offline user session not found",
+			}
+		},
+	}
+	cfg := config.Default()
+	cfg.AutoDisableOnAuthRejected = true
+	cfg.AuthFailureDisableThreshold = 3
+
+	sched := New(authHost, &fakeHTTPClient{}, ref, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+
+	for i := 0; i < 3; i++ {
+		if _, err := sched.TriggerNow(context.Background(), TaskKeepalive); err != nil {
+			t.Fatalf("run %d: %v", i+1, err)
+		}
+	}
+
+	get := func(idx string) authstore.Credential {
+		resp, _ := authHost.AuthGet(context.Background(), idx)
+		parsed, _, _ := authstore.Parse(resp.JSON, region.ProviderCN)
+		return parsed
+	}
+	enabledCN := 0
+	for _, idx := range []string{"idx-r1", "idx-r2"} {
+		c := get(idx)
+		if c.ConsecutiveAuthFailures < 3 {
+			t.Fatalf("%s failures=%d, want >=3", idx, c.ConsecutiveAuthFailures)
+		}
+		if !c.Disabled {
+			enabledCN++
+		}
+	}
+	if enabledCN < 1 {
+		t.Fatalf("pool emptied by concurrent auto-disable: both CN accounts disabled")
+	}
+	if enabledCN > 1 {
+		t.Fatalf("expected one CN account auto-disabled, got %d enabled", enabledCN)
+	}
+}
+
+// --- Keepalive auto-disabled recovery probe ---
+
+func TestKeepaliveManualDisabledNeverProbed(t *testing.T) {
+	now := time.Date(2026, 12, 16, 22, 0, 0, 0, time.UTC)
+
+	authHost := newFakeAuthHost()
+	// Legacy/manual: disabled=true, no disabled_by.
+	legacy := cnCred("uid-legacy", now.Add(-1*time.Hour).Unix())
+	legacy.Disabled = true
+	legacy.ConsecutiveAuthFailures = 5
+	authHost.addCredential("idx-legacy", "", legacy, nil)
+
+	// Explicit user provenance.
+	userDis := globalCred("uid-user", now.Add(-1*time.Hour).Unix())
+	userDis.Disabled = true
+	userDis.DisabledBy = authstore.DisabledByUser
+	authHost.addCredential("idx-user", "", userDis, nil)
+
+	ref := &fakeRefresher{}
+	cfg := config.Default()
+	cfg.AutoDisableOnAuthRejected = true
+	cfg.AuthFailureDisableThreshold = 3
+
+	sched := New(authHost, &fakeHTTPClient{}, ref, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+
+	rec, err := sched.TriggerNow(context.Background(), TaskKeepalive)
+	if err != nil {
+		t.Fatalf("keepalive: %v", err)
+	}
+	if ref.callCount() != 0 {
+		t.Fatalf("manual-disabled accounts must never be probed; refresher called %d times", ref.callCount())
+	}
+	for _, r := range rec.Results {
+		if r.Status != "skipped_disabled" {
+			t.Fatalf("%s status=%q, want skipped_disabled", r.AccountKey, r.Status)
+		}
+	}
+}
+
+func TestKeepaliveAutoDisabledProbeRecoversAndCooldowns(t *testing.T) {
+	now := time.Date(2026, 12, 16, 22, 0, 0, 0, time.UTC)
+
+	authHost := newFakeAuthHost()
+	auto := cnCred("uid-auto", now.Add(-1*time.Hour).Unix())
+	auto.Disabled = true
+	auto.DisabledBy = authstore.DisabledBySchedulerAuth
+	auto.DisabledReason = "auto-disabled after 3 consecutive auth failures"
+	auto.ConsecutiveAuthFailures = 3
+	authHost.addCredential("idx-auto", "", auto, nil)
+
+	ref := &fakeRefresher{
+		fn: func(_ context.Context, cred authstore.Credential) (authstore.Credential, error) {
+			cred.AccessToken = "recovered-token"
+			cred.ExpiresAt = now.Add(30 * 24 * time.Hour).Unix()
+			cred.LastRefreshAt = now.Unix()
+			return cred, nil
+		},
+	}
+	cfg := config.Default()
+	cfg.AutoDisableOnAuthRejected = true
+	cfg.AuthFailureDisableThreshold = 3
+
+	sched := New(authHost, &fakeHTTPClient{}, ref, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+
+	rec, err := sched.TriggerNow(context.Background(), TaskKeepalive)
+	if err != nil {
+		t.Fatalf("keepalive: %v", err)
+	}
+	if rec.Succeeded != 1 || rec.Failed != 0 {
+		t.Fatalf("recovery probe counts: ok=%d fail=%d results=%+v", rec.Succeeded, rec.Failed, rec.Results)
+	}
+	if rec.Results[0].Status != "recovered_auto_disabled" {
+		t.Fatalf("status=%q, want recovered_auto_disabled", rec.Results[0].Status)
+	}
+	resp, _ := authHost.AuthGet(context.Background(), "idx-auto")
+	parsed, _, _ := authstore.Parse(resp.JSON, region.ProviderCN)
+	if parsed.Disabled || parsed.DisabledBy != "" || parsed.ConsecutiveAuthFailures != 0 {
+		t.Fatalf("expected recovered credential: %+v", parsed)
+	}
+	if parsed.AccessToken != "recovered-token" {
+		t.Fatalf("token not persisted: %q", parsed.AccessToken)
+	}
+}
+
+func TestKeepaliveAutoDisabledProbeFailureCooldown(t *testing.T) {
+	now := time.Date(2026, 12, 16, 22, 0, 0, 0, time.UTC)
+
+	authHost := newFakeAuthHost()
+	auto := cnCred("uid-auto-fail", now.Add(-1*time.Hour).Unix())
+	auto.Disabled = true
+	auto.DisabledBy = authstore.DisabledBySchedulerAuth
+	auto.DisabledReason = "auto-disabled after 3 consecutive auth failures"
+	auto.ConsecutiveAuthFailures = 3
+	authHost.addCredential("idx-auto-fail", "", auto, nil)
+
+	ref := &fakeRefresher{
+		fn: func(_ context.Context, _ authstore.Credential) (authstore.Credential, error) {
+			return authstore.Credential{}, &pluginabi.Error{
+				Code:       "session_dead",
+				HTTPStatus: 401,
+				Message:    "code 12153 Offline user session not found",
+			}
+		},
+	}
+	cfg := config.Default()
+	cfg.AutoDisableOnAuthRejected = true
+	cfg.AuthFailureDisableThreshold = 3
+
+	sched := New(authHost, &fakeHTTPClient{}, ref, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+
+	rec1, err := sched.TriggerNow(context.Background(), TaskKeepalive)
+	if err != nil {
+		t.Fatalf("keepalive 1: %v", err)
+	}
+	if rec1.Results[0].Status != "skipped_disabled_probe_failed" {
+		t.Fatalf("status=%q, want skipped_disabled_probe_failed", rec1.Results[0].Status)
+	}
+	if ref.callCount() != 1 {
+		t.Fatalf("refresher calls=%d, want 1", ref.callCount())
+	}
+	// Failure must not increment failures or clear the reason.
+	resp, _ := authHost.AuthGet(context.Background(), "idx-auto-fail")
+	parsed, _, _ := authstore.Parse(resp.JSON, region.ProviderCN)
+	if parsed.ConsecutiveAuthFailures != 3 || parsed.DisabledReason == "" || !parsed.Disabled {
+		t.Fatalf("probe failure must not mutate auth-failure state: %+v", parsed)
+	}
+
+	// Within one hour: cooldown skips probing.
+	now = now.Add(30 * time.Minute)
+	rec2, err := sched.TriggerNow(context.Background(), TaskKeepalive)
+	if err != nil {
+		t.Fatalf("keepalive 2: %v", err)
+	}
+	if rec2.Results[0].Status != "skipped_disabled_probe_cooldown" {
+		t.Fatalf("status=%q, want skipped_disabled_probe_cooldown", rec2.Results[0].Status)
+	}
+	if ref.callCount() != 1 {
+		t.Fatalf("refresher calls during cooldown=%d, want 1", ref.callCount())
+	}
+
+	// After one hour: probe allowed again.
+	now = now.Add(40 * time.Minute)
+	rec3, err := sched.TriggerNow(context.Background(), TaskKeepalive)
+	if err != nil {
+		t.Fatalf("keepalive 3: %v", err)
+	}
+	if rec3.Results[0].Status != "skipped_disabled_probe_failed" {
+		t.Fatalf("status=%q, want skipped_disabled_probe_failed after cooldown", rec3.Results[0].Status)
+	}
+	if ref.callCount() != 2 {
+		t.Fatalf("refresher calls after cooldown=%d, want 2", ref.callCount())
+	}
+}
+
 // --- 6. Activity & Buddy Travel ---
 
 func TestActivityReportsBothRegionsAndGatesGlobalStreakGift(t *testing.T) {
@@ -912,6 +1251,7 @@ func TestActivityReportsBothRegionsAndGatesGlobalStreakGift(t *testing.T) {
 
 	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
 	sched.SetClock(func() time.Time { return now })
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
 
 	rec, err := sched.TriggerNow(context.Background(), TaskActivity)
 	if err != nil {
@@ -922,6 +1262,7 @@ func TestActivityReportsBothRegionsAndGatesGlobalStreakGift(t *testing.T) {
 	}
 
 	var cnReports, glReports, cnStreak, cnGift, cnComp, glNonReport int
+	var cnBuddyInfo int
 	for _, req := range httpClient.recordedRequests() {
 		uid := req.Headers.Get("X-User-Id")
 		switch {
@@ -949,6 +1290,8 @@ func TestActivityReportsBothRegionsAndGatesGlobalStreakGift(t *testing.T) {
 			cnGift++
 		case strings.HasSuffix(req.URL, "/billing/meter/claim-compensation"):
 			cnComp++
+		case strings.HasSuffix(req.URL, "/activity/growth/buddy/info"):
+			cnBuddyInfo++
 		}
 	}
 
@@ -1017,6 +1360,7 @@ func TestTravelCNClaimDepartAdoptAndGlobalZeroCalls(t *testing.T) {
 
 	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
 	sched.SetClock(func() time.Time { return now })
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
 
 	rec, err := sched.TriggerNow(context.Background(), TaskTravel)
 	if err != nil {
@@ -1028,8 +1372,8 @@ func TestTravelCNClaimDepartAdoptAndGlobalZeroCalls(t *testing.T) {
 	if claimedRecordID != 77 {
 		t.Fatalf("expected claim record_id=77, got %v", claimedRecordID)
 	}
-	if departedLocationID != 1 {
-		t.Fatalf("expected depart location_id=1, got %v", departedLocationID)
+	if departedLocationID != 4 {
+		t.Fatalf("expected depart location_id=4, got %v", departedLocationID)
 	}
 	if !adoptedFirst {
 		t.Fatal("expected buddy/first adoption call for CN account without buddy")
@@ -1122,7 +1466,8 @@ func TestExperimentalTasksStrictlyGatedAndClaimOnly(t *testing.T) {
 		t.Fatalf("expected CN completed, got %q", res["workbuddy-cn:uid-cn-exp"].Status)
 	}
 	if len(claimedPaths) != 2 ||
-		!strings.HasSuffix(claimedPaths[0], "/v2/activity/growth/tasks/daily_chat/claim") ||
+		!strings.HasSuffix(claimedPaths[0], "/activity/growth/tasks/daily_chat/claim") ||
+		strings.Contains(claimedPaths[0], "/v2/") ||
 		!strings.HasSuffix(claimedPaths[1], "/portal/activity/school/tasks/campus_01/claim") {
 		t.Fatalf("expected only claimable growth & in-period school tasks claimed, got %v", claimedPaths)
 	}
@@ -1133,7 +1478,7 @@ func TestExperimentalTasksStrictlyGatedAndClaimOnly(t *testing.T) {
 	if _, err := sched.TriggerNow(context.Background(), TaskExperimental); err != nil {
 		t.Fatalf("second experimental run error: %v", err)
 	}
-	if len(claimedPaths) != 1 || !strings.HasSuffix(claimedPaths[0], "/v2/activity/growth/tasks/daily_chat/claim") {
+	if len(claimedPaths) != 1 || !strings.HasSuffix(claimedPaths[0], "/activity/growth/tasks/daily_chat/claim") {
 		t.Fatalf("expected 0 school claims when in_period=false, got %v", claimedPaths)
 	}
 }
@@ -1530,6 +1875,7 @@ func TestKeepaliveRefreshDoesNotRegressNewerConcurrentToken(t *testing.T) {
 			concurrent.LastRefreshAt = now.Add(10 * time.Minute).Unix()
 			concurrent.ConsecutiveAuthFailures = 2
 			concurrent.Disabled = true
+			concurrent.DisabledBy = authstore.DisabledBySchedulerAuth
 			concurrent.DisabledReason = "stale failure"
 			raw, err := authstore.Marshal(concurrent)
 			if err != nil {
@@ -1609,6 +1955,52 @@ func TestCheckinRetriesCode10001WithEmptyMessage(t *testing.T) {
 	}
 }
 
+func TestActivityForcedAdoptionAuthFailureSurfacesInResult(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn-act-adopt-auth", "", cnCred("uid-cn-act-adopt-auth", farExpiry), nil)
+
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			switch {
+			case strings.HasSuffix(req.URL, "/v2/report"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/streak"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"days":3}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/info"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"buddy":null}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/agreement"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/first"):
+				return pluginapi.HTTPResponse{StatusCode: 401, Body: []byte(`{"code":12153,"msg":"Offline user session not found"}`)}, nil
+			default:
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+			}
+		},
+	}
+
+	cfg := config.Default()
+	cfg.ActivityReportCount = 1
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
+
+	rec, err := sched.TriggerNow(context.Background(), TaskActivity)
+	if err != nil {
+		t.Fatalf("TriggerNow(activity) error: %v", err)
+	}
+	res := indexResultsByKey(rec.Results)["workbuddy-cn:uid-cn-act-adopt-auth"]
+	if res.Status != "auth_failed" {
+		t.Fatalf("status=%q, want auth_failed (forced adoption auth rejection must surface)", res.Status)
+	}
+	resp, _ := authHost.AuthGet(context.Background(), "idx-cn-act-adopt-auth")
+	parsed, _, _ := authstore.Parse(resp.JSON, region.ProviderCN)
+	if parsed.ConsecutiveAuthFailures != 1 {
+		t.Fatalf("ConsecutiveAuthFailures=%d, want 1", parsed.ConsecutiveAuthFailures)
+	}
+}
+
 func TestActivityReportRejectsHTTP200NonZeroBusinessCode(t *testing.T) {
 	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
@@ -1628,6 +2020,7 @@ func TestActivityReportRejectsHTTP200NonZeroBusinessCode(t *testing.T) {
 	cfg.ActivityReportCount = 2
 	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
 	sched.SetClock(func() time.Time { return now })
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
 
 	rec, err := sched.TriggerNow(context.Background(), TaskActivity)
 	if err != nil {
@@ -1674,6 +2067,7 @@ func TestTravelClaimAndDepartAuthFailuresIncrementFailureCount(t *testing.T) {
 
 	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
 	sched.SetClock(func() time.Time { return now })
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
 
 	rec, err := sched.TriggerNow(context.Background(), TaskTravel)
 	if err != nil {
@@ -1709,4 +2103,1103 @@ func indexResultsByKey(results []AccountTaskResult) map[string]AccountTaskResult
 		out[r.AccountKey] = r
 	}
 	return out
+}
+
+type fakeResetCooldownHost struct {
+	*fakeAuthHost
+	mu                 sync.Mutex
+	resetCalls         []string
+	resetErr           error
+	resp               *pluginapi.HostRoutingResetCooldownResponse
+	unsupported        bool
+	unsupportedLatched bool
+}
+
+func (f *fakeResetCooldownHost) ResetCooldown(_ context.Context, authIndex string) (*pluginapi.HostRoutingResetCooldownResponse, error) {
+	f.mu.Lock()
+	f.resetCalls = append(f.resetCalls, authIndex)
+	unsupported := f.unsupported
+	if unsupported {
+		f.unsupportedLatched = true
+	}
+	f.mu.Unlock()
+	if unsupported {
+		return nil, nil
+	}
+	if f.resetErr != nil {
+		return nil, f.resetErr
+	}
+	if f.resp != nil {
+		return f.resp, nil
+	}
+	return &pluginapi.HostRoutingResetCooldownResponse{AuthIndex: authIndex, Models: []string{"deepseek-v4-flash"}}, nil
+}
+
+func (f *fakeResetCooldownHost) ResetCooldownUnsupported() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.unsupportedLatched
+}
+
+func (f *fakeResetCooldownHost) resetCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.resetCalls)
+}
+
+func (f *fakeResetCooldownHost) resetCallIndices() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.resetCalls...)
+}
+
+func newQuotaRecoveryScheduler(t *testing.T, now *time.Time) (*Scheduler, *fakeResetCooldownHost) {
+	t.Helper()
+	base := newFakeAuthHost()
+	base.addCredential("idx-quota", "", cnCred("uid-quota", (*now).Add(30*24*time.Hour).Unix()), nil)
+	host := &fakeResetCooldownHost{fakeAuthHost: base}
+	sched := New(host, &fakeHTTPClient{}, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	sched.SetClock(func() time.Time { return *now })
+	return sched, host
+}
+
+func quotaExhaustedReset(t *testing.T, sched *Scheduler, authIndex string) {
+	t.Helper()
+	sched.mu.Lock()
+	exhaustedAt, marked := sched.quotaExhaustedAtLocked(authIndex)
+	if !marked {
+		sched.mu.Unlock()
+		t.Fatalf("%s not marked quota-exhausted", authIndex)
+	}
+	sched.quotaResetLastAt[authIndex] = exhaustedAt.Add(-quotaResetRetryBackoff)
+	sched.mu.Unlock()
+}
+
+func TestQuotaExhaustedWithZeroBalanceDoesNotReset(t *testing.T) {
+	now := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	sched, host := newQuotaRecoveryScheduler(t, &now)
+	sched.MarkQuotaExhausted("idx-quota")
+	quotaExhaustedReset(t, sched, "idx-quota")
+
+	// Balance still at zero: recovery must NOT fire.
+	sched.RecordBalance(cnCred("uid-quota", now.Add(30*24*time.Hour).Unix()), "", BalanceSnapshot{
+		Remaining: 0, Used: 100, Total: 100, FetchedAt: now,
+	})
+	if host.resetCallCount() != 0 {
+		t.Fatalf("reset calls with zero balance = %v, want none", host.resetCallIndices())
+	}
+
+	// Disabled account: recovery must NEVER fire.
+	sched.maybeRecoverQuotaExhausted(context.Background(), "idx-quota", true, true)
+	if host.resetCallCount() != 0 {
+		t.Fatalf("reset calls for disabled account = %v, want none", host.resetCallIndices())
+	}
+}
+
+func TestQuotaExhaustedBalanceRecoveryTriggersResetOnce(t *testing.T) {
+	now := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	sched, host := newQuotaRecoveryScheduler(t, &now)
+	sched.enumerateAccounts(context.Background())
+	sched.MarkQuotaExhausted("idx-quota")
+	quotaExhaustedReset(t, sched, "idx-quota")
+
+	// Fresh balance snapshot observes credit recovery: ResetCooldown called once.
+	sched.RecordBalanceAndRecover(context.Background(), cnCred("uid-quota", now.Add(30*24*time.Hour).Unix()), "", BalanceSnapshot{
+		Remaining: 40, Used: 60, Total: 100, FetchedAt: now,
+	})
+	if host.resetCallCount() != 1 || host.resetCallIndices()[0] != "idx-quota" {
+		t.Fatalf("reset calls after balance recovery = %v, want [idx-quota]", host.resetCallIndices())
+	}
+	if got := sched.QuotaExhaustedIndices(); len(got) != 0 {
+		t.Fatalf("exhausted indices after recovery reset = %v, want empty", got)
+	}
+
+	// Marker cleared: a second routine balance refresh must NOT call ResetCooldown.
+	sched.RecordBalanceAndRecover(context.Background(), cnCred("uid-quota", now.Add(30*24*time.Hour).Unix()), "", BalanceSnapshot{
+		Remaining: 55, Used: 45, Total: 100, FetchedAt: now.Add(time.Minute),
+	})
+	if host.resetCallCount() != 1 {
+		t.Fatalf("reset calls after second refresh = %v, want still 1", host.resetCallIndices())
+	}
+}
+
+func TestQuotaExhaustedUnlimitedCountsAsRecovery(t *testing.T) {
+	now := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	sched, host := newQuotaRecoveryScheduler(t, &now)
+	// Seed the accountKey -> auth_index mapping (as enumeration does in prod).
+	sched.mu.Lock()
+	sched.keyToAuthIndex["workbuddy-cn:uid-quota"] = "idx-quota"
+	sched.mu.Unlock()
+	sched.MarkQuotaExhausted("idx-quota")
+	quotaExhaustedReset(t, sched, "idx-quota")
+
+	sched.RecordBalanceAndRecover(context.Background(), cnCred("uid-quota", now.Add(30*24*time.Hour).Unix()), "", BalanceSnapshot{
+		Remaining: 0, Unlimited: true, FetchedAt: now,
+	})
+	if host.resetCallCount() != 1 || host.resetCallIndices()[0] != "idx-quota" {
+		t.Fatalf("reset calls for unlimited recovery = %v, want [idx-quota]", host.resetCallIndices())
+	}
+}
+
+func TestHealthyAccountRoutineBalanceNeverResets(t *testing.T) {
+	now := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	sched, host := newQuotaRecoveryScheduler(t, &now)
+	sched.enumerateAccounts(context.Background())
+
+	sched.RecordBalanceAndRecover(context.Background(), cnCred("uid-quota", now.Add(30*24*time.Hour).Unix()), "", BalanceSnapshot{
+		Remaining: 88, Used: 12, Total: 100, FetchedAt: now,
+	})
+	if host.resetCallCount() != 0 {
+		t.Fatalf("reset calls for never-exhausted account = %v, want none", host.resetCallIndices())
+	}
+}
+
+func TestQuotaRecoveryBoundedPerDayAndResetsNextCSTDay(t *testing.T) {
+	// CST day 2026-12-18 starts at 2026-12-17T16:00Z.
+	now := time.Date(2026, 12, 18, 0, 0, 0, 0, cstZone)
+	sched, host := newQuotaRecoveryScheduler(t, &now)
+	host.resetErr = errors.New("temporary host failure")
+
+	for attempt := 0; attempt < quotaResetMaxAttemptsPerDay+3; attempt++ {
+		sched.MarkQuotaExhausted("idx-quota")
+		quotaExhaustedReset(t, sched, "idx-quota")
+		now = now.Add(quotaResetRetryBackoff + time.Second)
+		sched.maybeRecoverQuotaExhausted(context.Background(), "idx-quota", false, true)
+	}
+	if len(host.resetCalls) != quotaResetMaxAttemptsPerDay {
+		t.Fatalf("reset calls on CST day 1 = %d, want %d", len(host.resetCalls), quotaResetMaxAttemptsPerDay)
+	}
+
+	// Next CST day: fresh attempt budget even though still marked.
+	now = time.Date(2026, 12, 19, 0, 0, 0, 0, cstZone)
+	sched.MarkQuotaExhausted("idx-quota")
+	quotaExhaustedReset(t, sched, "idx-quota")
+	now = now.Add(quotaResetRetryBackoff + time.Second)
+	sched.maybeRecoverQuotaExhausted(context.Background(), "idx-quota", false, true)
+	if len(host.resetCalls) != quotaResetMaxAttemptsPerDay+1 {
+		t.Fatalf("reset calls on CST day 2 = %d, want %d", len(host.resetCalls), quotaResetMaxAttemptsPerDay+1)
+	}
+}
+
+func TestQuotaRecoveryNoOpWithoutResetterCapability(t *testing.T) {
+	now := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	base := newFakeAuthHost()
+	base.addCredential("idx-quota", "", cnCred("uid-quota", now.Add(30*24*time.Hour).Unix()), nil)
+	sched := New(base, &fakeHTTPClient{}, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	sched.SetClock(func() time.Time { return now })
+
+	sched.MarkQuotaExhausted("idx-quota")
+	quotaExhaustedReset(t, sched, "idx-quota")
+	sched.maybeRecoverQuotaExhausted(context.Background(), "idx-quota", false, true)
+	if got := sched.QuotaExhaustedIndices(); len(got) != 0 {
+		t.Fatalf("exhausted indices = %v, want cleared when host lacks ResetCooldown", got)
+	}
+}
+
+func TestQuotaRecoverySuccessfulResetDoesNotSuppressNextRecovery(t *testing.T) {
+	now := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	sched, host := newQuotaRecoveryScheduler(t, &now)
+
+	// First exhaustion + recovery: reset succeeds.
+	sched.MarkQuotaExhausted("idx-quota")
+	quotaExhaustedReset(t, sched, "idx-quota")
+	sched.maybeRecoverQuotaExhausted(context.Background(), "idx-quota", false, true)
+	if host.resetCallCount() != 1 {
+		t.Fatalf("reset calls after first recovery = %d, want 1", host.resetCallCount())
+	}
+
+	// Fresh exhaustion + recovery within the 5m retry window: the prior
+	// successful reset must not suppress it.
+	sched.MarkQuotaExhausted("idx-quota")
+	now = now.Add(30 * time.Second)
+	sched.maybeRecoverQuotaExhausted(context.Background(), "idx-quota", false, true)
+	if host.resetCallCount() != 2 {
+		t.Fatalf("reset calls after second recovery within 5m = %d, want 2", host.resetCallCount())
+	}
+}
+
+func TestQuotaRecoveryWithoutResetterCapabilityDoesNotBurnBudget(t *testing.T) {
+	now := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	// Host without ResetCooldown capability.
+	base := newFakeAuthHost()
+	base.addCredential("idx-quota", "", cnCred("uid-quota", now.Add(30*24*time.Hour).Unix()), nil)
+	sched := New(base, &fakeHTTPClient{}, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	sched.SetClock(func() time.Time { return now })
+
+	sched.MarkQuotaExhausted("idx-quota")
+	quotaExhaustedReset(t, sched, "idx-quota")
+	sched.maybeRecoverQuotaExhausted(context.Background(), "idx-quota", false, true)
+	if got := sched.QuotaExhaustedIndices(); len(got) != 0 {
+		t.Fatalf("exhausted indices = %v, want cleared when host lacks ResetCooldown", got)
+	}
+	sched.mu.Lock()
+	attempts := sched.quotaResetAttempt["idx-quota"]
+	sched.mu.Unlock()
+	if attempts != 0 {
+		t.Fatalf("attempts=%d after capability-missing no-op, want 0 (must not burn budget)", attempts)
+	}
+}
+
+func TestQuotaRecoveryUnsupportedHostLogsOneTimeWarning(t *testing.T) {
+	now := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	base := newFakeAuthHost()
+	base.addCredential("idx-quota", "", cnCred("uid-quota", now.Add(30*24*time.Hour).Unix()), nil)
+	host := &fakeResetCooldownHost{fakeAuthHost: base, unsupported: true}
+	logger := &fakeLogger{}
+	sched := New(host, &fakeHTTPClient{}, &fakeRefresher{}, &fakeBalanceFetcher{}, logger, config.Default())
+	sched.SetClock(func() time.Time { return now })
+
+	sched.MarkQuotaExhausted("idx-quota")
+	quotaExhaustedReset(t, sched, "idx-quota")
+	sched.maybeRecoverQuotaExhausted(context.Background(), "idx-quota", false, true)
+	if got := sched.QuotaExhaustedIndices(); len(got) != 0 {
+		t.Fatalf("exhausted indices = %v, want cleared when host is unsupported", got)
+	}
+
+	logger.mu.Lock()
+	warnings := 0
+	for _, line := range logger.logs {
+		if strings.Contains(line, "reset_cooldown unsupported") {
+			warnings++
+		}
+	}
+	logger.mu.Unlock()
+	if warnings != 1 {
+		t.Fatalf("unsupported reset_cooldown warnings = %d, want exactly 1", warnings)
+	}
+
+	// A second recovery on the same unsupported host must not log again.
+	sched.MarkQuotaExhausted("idx-quota")
+	quotaExhaustedReset(t, sched, "idx-quota")
+	sched.maybeRecoverQuotaExhausted(context.Background(), "idx-quota", false, true)
+	logger.mu.Lock()
+	warnings = 0
+	for _, line := range logger.logs {
+		if strings.Contains(line, "reset_cooldown unsupported") {
+			warnings++
+		}
+	}
+	logger.mu.Unlock()
+	if warnings != 1 {
+		t.Fatalf("unsupported reset_cooldown warnings after second recovery = %d, want still 1", warnings)
+	}
+}
+
+func TestQuotaExhaustedMarkerFromAuthIDResolvesToAuthIndex(t *testing.T) {
+	now := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	cred := cnCred("uid-quota", now.Add(30*24*time.Hour).Unix())
+	base := newFakeAuthHost()
+	// CPA passes auth.ID (credential record ID) as ExecutorRequest.AuthID, while
+	// host.routing.reset_cooldown resolves strictly by auth_index.
+	base.addCredentialWithID("workbuddy-cn-uid-quota.json", "hash-auth-index-1", "workbuddy-cn-uid-quota.json", cred)
+	host := &fakeResetCooldownHost{fakeAuthHost: base}
+	sched := New(host, &fakeHTTPClient{}, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	sched.SetClock(func() time.Time { return now })
+
+	// Establish the auth.ID -> auth_index mapping as enumeration does in prod.
+	if _, err := sched.enumerateAccounts(context.Background()); err != nil {
+		t.Fatalf("enumerateAccounts: %v", err)
+	}
+
+	// Executor reports 14018 using req.AuthID (the file/record ID, not the index).
+	sched.MarkQuotaExhausted("workbuddy-cn-uid-quota.json")
+	if got := sched.QuotaExhaustedIndices(); len(got) != 1 || got[0] != "hash-auth-index-1" {
+		t.Fatalf("exhausted indices = %v, want [hash-auth-index-1] (auth.ID translated to auth_index)", got)
+	}
+
+	quotaExhaustedReset(t, sched, "hash-auth-index-1")
+	// Fresh balance snapshot observes credit recovery -> ResetCooldown with real auth_index.
+	sched.RecordBalanceAndRecover(context.Background(), cred, "", BalanceSnapshot{
+		Remaining: 40, Used: 60, Total: 100, FetchedAt: now,
+	})
+	if host.resetCallCount() != 1 || host.resetCallIndices()[0] != "hash-auth-index-1" {
+		t.Fatalf("reset calls = %v, want [hash-auth-index-1]", host.resetCallIndices())
+	}
+}
+
+func TestQuotaExhaustedMarkerFromAuthIDBeforeEnumerationStillRecovers(t *testing.T) {
+	now := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	cred := cnCred("uid-quota", now.Add(30*24*time.Hour).Unix())
+	base := newFakeAuthHost()
+	base.addCredentialWithID("workbuddy-cn-uid-quota.json", "hash-auth-index-2", "workbuddy-cn-uid-quota.json", cred)
+	host := &fakeResetCooldownHost{fakeAuthHost: base}
+	sched := New(host, &fakeHTTPClient{}, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	sched.SetClock(func() time.Time { return now })
+
+	// 14018 arrives before any enumeration established the mapping.
+	sched.MarkQuotaExhausted("workbuddy-cn-uid-quota.json")
+	// Enumeration later re-keys the raw-ID marker to the runtime auth_index.
+	if _, err := sched.enumerateAccounts(context.Background()); err != nil {
+		t.Fatalf("enumerateAccounts: %v", err)
+	}
+	if got := sched.QuotaExhaustedIndices(); len(got) != 1 || got[0] != "hash-auth-index-2" {
+		t.Fatalf("exhausted indices after enumeration = %v, want [hash-auth-index-2]", got)
+	}
+	quotaExhaustedReset(t, sched, "hash-auth-index-2")
+	sched.RecordBalanceAndRecover(context.Background(), cred, "", BalanceSnapshot{
+		Remaining: 10, Used: 90, Total: 100, FetchedAt: now,
+	})
+	if host.resetCallCount() != 1 || host.resetCallIndices()[0] != "hash-auth-index-2" {
+		t.Fatalf("reset calls = %v, want [hash-auth-index-2]", host.resetCallIndices())
+	}
+}
+
+func TestTravelAdoptionAuthFailureSurfacesStatus(t *testing.T) {
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn-travel-adopt-auth", "", cnCred("uid-cn-travel-adopt-auth", farExpiry), nil)
+
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			switch {
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/travel/status"):
+				return pluginapi.HTTPResponse{StatusCode: 404, Body: []byte(`{"code":404,"msg":"not found"}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/info"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"buddy":null}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/agreement"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/first"):
+				return pluginapi.HTTPResponse{StatusCode: 401, Body: []byte(`{"code":12153,"msg":"Offline user session not found"}`)}, nil
+			default:
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+			}
+		},
+	}
+
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	sched.SetClock(func() time.Time { return now })
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
+
+	rec, err := sched.TriggerNow(context.Background(), TaskTravel)
+	if err != nil {
+		t.Fatalf("TriggerNow(travel) error: %v", err)
+	}
+	res := indexResultsByKey(rec.Results)["workbuddy-cn:uid-cn-travel-adopt-auth"]
+	if res.Status != "auth_failed" {
+		t.Fatalf("status=%q, want auth_failed (travel adoption auth rejection must surface)", res.Status)
+	}
+	if res.Error == "" {
+		t.Fatalf("error empty, want upstream auth rejection detail")
+	}
+	resp, _ := authHost.AuthGet(context.Background(), "idx-cn-travel-adopt-auth")
+	parsed, _, _ := authstore.Parse(resp.JSON, region.ProviderCN)
+	if parsed.ConsecutiveAuthFailures != 1 {
+		t.Fatalf("ConsecutiveAuthFailures=%d, want 1", parsed.ConsecutiveAuthFailures)
+	}
+}
+
+// --- 10. Slice 5: experimental growth claim endpoint/parsing, activity chain, travel, checkin ---
+
+func TestExperimentalGrowthClaimEndpointAndRealisticPayload(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn", "", cnCred("uid-cn-exp2", farExpiry), nil)
+
+	var claimed []string
+	var mu sync.Mutex
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			switch {
+			case strings.HasSuffix(req.URL, "/v2/activity/growth/tasks"):
+				return pluginapi.HTTPResponse{
+					StatusCode: 200,
+					Body: []byte(`{"code":0,"data":{"tasks":[
+						{"task_code":"t_completed_unclaimed","accept_status":"completed","progress":{"current":3,"target":3}},
+						{"task_code":"t_progress_done","accept_status":"accepted","progress":{"current":5,"target":5}},
+						{"task_code":"t_in_progress","accept_status":"accepted","progress":{"current":1,"target":5}},
+						{"task_code":"t_claimed","accept_status":"claimed","progress":{"current":5,"target":5}},
+						{"task_code":"t_received","accept_status":"completed","received":true},
+						{"task_code":"t_legacy","status":"claimable"}
+					]}}`),
+				}, nil
+			case strings.HasSuffix(req.URL, "/portal/activity/school/tasks"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"in_period":true,"tasks":[{"task_code":"school_done","accept_status":"completed"}]}}`)}, nil
+			case strings.HasSuffix(req.URL, "/claim"):
+				mu.Lock()
+				claimed = append(claimed, req.URL)
+				mu.Unlock()
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"credit":10}}`)}, nil
+			}
+			return pluginapi.HTTPResponse{StatusCode: 404}, nil
+		},
+	}
+
+	cfg := config.Default()
+	cfg.ExperimentalActivityTasksEnabled = true
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
+
+	rec, err := sched.TriggerNow(context.Background(), TaskExperimental)
+	if err != nil {
+		t.Fatalf("TriggerNow(experimental) error: %v", err)
+	}
+	res := indexResultsByKey(rec.Results)["workbuddy-cn:uid-cn-exp2"]
+	if res.Status != "completed" {
+		t.Fatalf("status=%q, want completed", res.Status)
+	}
+	if len(claimed) != 4 {
+		t.Fatalf("expected 4 claims (3 growth + 1 school), got %v", claimed)
+	}
+	for _, u := range claimed {
+		if strings.Contains(u, "/v2/activity/growth/tasks/") {
+			t.Fatalf("claim must NOT use /v2 path: %s", u)
+		}
+	}
+	if !strings.HasSuffix(claimed[0], "/activity/growth/tasks/t_completed_unclaimed/claim") ||
+		!strings.HasSuffix(claimed[1], "/activity/growth/tasks/t_progress_done/claim") ||
+		!strings.HasSuffix(claimed[2], "/activity/growth/tasks/t_legacy/claim") ||
+		!strings.HasSuffix(claimed[3], "/portal/activity/school/tasks/school_done/claim") {
+		t.Fatalf("unexpected claim order: %v", claimed)
+	}
+	if got, _ := res.Details["growth_claimed"].(int); got != 3 {
+		t.Fatalf("growth_claimed=%v want 3", res.Details["growth_claimed"])
+	}
+	if got, _ := res.Details["school_claimed"].(int); got != 1 {
+		t.Fatalf("school_claimed=%v want 1", res.Details["school_claimed"])
+	}
+}
+
+func TestExperimentalClaim400FallsBackToWebDomain(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn", "", cnCred("uid-cn-exp-web", farExpiry), nil)
+
+	var webReq *pluginapi.HTTPRequest
+	var mu sync.Mutex
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			switch {
+			case strings.HasSuffix(req.URL, "/v2/activity/growth/tasks"):
+				return pluginapi.HTTPResponse{
+					StatusCode: 200,
+					Body:       []byte(`{"code":0,"data":{"tasks":[{"task_code":"web_task","accept_status":"completed"}]}}`),
+				}, nil
+			case strings.Contains(req.URL, "www.workbuddy.cn") && strings.HasSuffix(req.URL, "/activity/growth/tasks/web_task/claim"):
+				cp := req
+				mu.Lock()
+				webReq = &cp
+				mu.Unlock()
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"credit":5}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/tasks/web_task/claim"):
+				return pluginapi.HTTPResponse{StatusCode: 400, Body: []byte(`{"code":400,"msg":"web domain required"}`)}, nil
+			}
+			return pluginapi.HTTPResponse{StatusCode: 404}, nil
+		},
+	}
+
+	cfg := config.Default()
+	cfg.ExperimentalActivityTasksEnabled = true
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
+
+	rec, err := sched.TriggerNow(context.Background(), TaskExperimental)
+	if err != nil {
+		t.Fatalf("TriggerNow(experimental) error: %v", err)
+	}
+	res := indexResultsByKey(rec.Results)["workbuddy-cn:uid-cn-exp-web"]
+	if got, _ := res.Details["growth_claimed"].(int); got != 1 {
+		t.Fatalf("growth_claimed=%v want 1 via web fallback", res.Details["growth_claimed"])
+	}
+	if webReq == nil {
+		t.Fatal("expected web fallback claim request")
+	}
+	h := webReq.Headers
+	if h.Get("Origin") != "https://www.workbuddy.cn" ||
+		h.Get("Referer") != "https://www.workbuddy.cn/profile/growth-center" ||
+		h.Get("x-client-platform") != "web" ||
+		h.Get("X-Domain") != "https://www.workbuddy.cn" ||
+		h.Get("X-User-Id") != "uid-cn-exp-web" ||
+		h.Get("Authorization") != "Bearer cn-secret-access-uid-cn-exp-web" ||
+		h.Get("Content-Type") != "application/json" {
+		t.Fatalf("unexpected web claim headers: %v", h)
+	}
+}
+
+func TestExperimentalNonZeroBusinessAndAuthFailure(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn-biz", "", cnCred("uid-cn-exp-biz", farExpiry), nil)
+	authHost.addCredential("idx-cn-auth", "", cnCred("uid-cn-exp-auth", farExpiry), nil)
+
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			uid := req.Headers.Get("X-User-Id")
+			if uid == "uid-cn-exp-auth" {
+				return pluginapi.HTTPResponse{StatusCode: 401, Body: []byte(`{"code":401,"msg":"unauthorized"}`)}, nil
+			}
+			switch {
+			case strings.HasSuffix(req.URL, "/v2/activity/growth/tasks"):
+				return pluginapi.HTTPResponse{
+					StatusCode: 200,
+					Body:       []byte(`{"code":0,"data":{"tasks":[{"task_code":"biz_task","accept_status":"completed"}]}}`),
+				}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/tasks/biz_task/claim"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":5001,"msg":"already claimed"}`)}, nil
+			}
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+		},
+	}
+
+	cfg := config.Default()
+	cfg.ExperimentalActivityTasksEnabled = true
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
+
+	rec, err := sched.TriggerNow(context.Background(), TaskExperimental)
+	if err != nil {
+		t.Fatalf("TriggerNow(experimental) error: %v", err)
+	}
+	res := indexResultsByKey(rec.Results)
+	if got, _ := res["workbuddy-cn:uid-cn-exp-biz"].Details["growth_claimed"].(int); got != 0 {
+		t.Fatalf("non-zero business code must not count as claimed, got %d", got)
+	}
+	authRes := res["workbuddy-cn:uid-cn-exp-auth"]
+	if authRes.Status != "auth_failed" && authRes.Status != "auto_disabled" {
+		t.Fatalf("expected auth failure status, got %q", authRes.Status)
+	}
+}
+
+func TestActivityFullEventPayloadAndSpacing(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn", "", cnCred("uid-cn-act-payload", farExpiry), nil)
+
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+		},
+	}
+
+	cfg := config.Default()
+	cfg.ActivityReportCount = 3
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+	var sleeps []time.Duration
+	sched.SetSleepFunc(func(_ context.Context, d time.Duration) error {
+		sleeps = append(sleeps, d)
+		return nil
+	})
+
+	if _, err := sched.TriggerNow(context.Background(), TaskActivity); err != nil {
+		t.Fatalf("TriggerNow(activity) error: %v", err)
+	}
+
+	var reportBodies [][]map[string]any
+	for _, req := range httpClient.recordedRequests() {
+		if strings.HasSuffix(req.URL, "/v2/report") {
+			var events []map[string]any
+			if err := json.Unmarshal(req.Body, &events); err != nil || len(events) != 1 {
+				t.Fatalf("invalid report body: %v", err)
+			}
+			reportBodies = append(reportBodies, events)
+		}
+	}
+	if len(reportBodies) != 3 {
+		t.Fatalf("expected 3 reports, got %d", len(reportBodies))
+	}
+	if len(sleeps) < 2 {
+		t.Fatalf("expected >=2 spacing sleeps, got %v", sleeps)
+	}
+	for i, d := range sleeps {
+		if d != 1500*time.Millisecond {
+			t.Fatalf("sleep[%d]=%v, want 1.5s", i, d)
+		}
+	}
+	convID := reportBodies[0][0]["conversationId"].(string)
+	seenReq := make(map[string]bool)
+	for _, evs := range reportBodies {
+		ev := evs[0]
+		for _, key := range []string{
+			"eventCode", "timestamp", "reportDelay", "mode", "conversationId", "requestId",
+			"inputLength", "requestModelId", "requestModelName", "isPlan", "isAutoExecuteTerminal",
+			"isAutoModify", "codebaseEnable", "maxToken", "maxSteps", "temperature", "maxRetries",
+			"mentionContexts", "knowledgeId", "knowledgeName", "codebaseId", "mentionContextCount",
+			"command", "expertId", "recommendId", "skillId", "skillCount", "totalCount", "fileUri",
+			"presentAt", "traceId", "rootRequestId", "parentConversationId", "agentName", "agentType",
+			"userId",
+		} {
+			if _, ok := ev[key]; !ok {
+				t.Fatalf("event missing field %q: %+v", key, ev)
+			}
+		}
+		if ev["conversationId"] != convID || ev["rootRequestId"] != convID || ev["parentConversationId"] != convID {
+			t.Fatalf("conversation ids must be shared: %+v", ev)
+		}
+		rid, _ := ev["requestId"].(string)
+		if rid == "" || seenReq[rid] {
+			t.Fatalf("requestId must be unique per event, got %q", rid)
+		}
+		seenReq[rid] = true
+		if ev["inputLength"] != float64(12) || ev["agentName"] != "default" ||
+			ev["agentType"] != "conversation" || ev["requestModelName"] != "DeepSeek V4 Flash" ||
+			ev["userId"] != "uid-cn-act-payload" {
+			t.Fatalf("unexpected event values: %+v", ev)
+		}
+		if arr, ok := ev["mentionContexts"].([]any); !ok || len(arr) != 0 {
+			t.Fatalf("mentionContexts must be empty array: %+v", ev["mentionContexts"])
+		}
+	}
+}
+
+func TestActivityReportCodeMinusOneOrNonJSONFailsAndSkipsChain(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"empty_body", 200, ""},
+		{"non_json", 200, "<html>not json</html>"},
+		{"missing_code", 200, `{"msg":"ok"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authHost := newFakeAuthHost()
+			authHost.addCredential("idx-cn", "", cnCred("uid-cn-act-fail", farExpiry), nil)
+			httpClient := &fakeHTTPClient{
+				handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+					if strings.HasSuffix(req.URL, "/v2/report") {
+						return pluginapi.HTTPResponse{StatusCode: tc.status, Body: []byte(tc.body)}, nil
+					}
+					return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+				},
+			}
+			cfg := config.Default()
+			cfg.ActivityReportCount = 2
+			sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+			sched.SetClock(func() time.Time { return now })
+			sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
+
+			rec, err := sched.TriggerNow(context.Background(), TaskActivity)
+			if err != nil {
+				t.Fatalf("TriggerNow(activity) error: %v", err)
+			}
+			if rec.Failed != 1 || rec.Succeeded != 0 {
+				t.Fatalf("counts ok=%d fail=%d results=%+v", rec.Succeeded, rec.Failed, rec.Results)
+			}
+			res := indexResultsByKey(rec.Results)["workbuddy-cn:uid-cn-act-fail"]
+			if res.Status != "failed" {
+				t.Fatalf("status=%q, want failed", res.Status)
+			}
+			if got, _ := res.Details["reports_sent"].(int); got != 0 {
+				t.Fatalf("reports_sent=%v, want 0", res.Details["reports_sent"])
+			}
+			// Chain must be skipped: no streak/reward/buddy requests.
+			for _, req := range httpClient.recordedRequests() {
+				if strings.Contains(req.URL, "/activity/growth") || strings.Contains(req.URL, "/billing/meter") {
+					t.Fatalf("chain must be skipped on report failure, got %s", req.URL)
+				}
+			}
+		})
+	}
+}
+
+func TestActivityCNStreakRewardChainAndGlobalZeroCalls(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn", "", cnCred("uid-cn-chain", farExpiry), nil)
+	authHost.addCredential("idx-gl", "", globalCred("uid-gl-chain", farExpiry), nil)
+
+	var mu sync.Mutex
+	var called []string
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			uid := req.Headers.Get("X-User-Id")
+			mu.Lock()
+			called = append(called, uid+" "+req.Method+" "+req.URL)
+			mu.Unlock()
+			switch {
+			case strings.HasSuffix(req.URL, "/v2/report"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/streak"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"streak":{"days":8},"makeup_cards":{"balance":2,"max":3},"redemption_status":{"tier_7d_status":"available","tier_14d_status":"available","tier_28d_status":"locked","tiers":[{"tier":"7d","days":7,"credit":10,"energy":2,"cards":1,"chances":1},{"tier":"14d","days":14,"credit":50,"energy":3,"cards":1,"chances":1}]}}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/reward-state"):
+				return pluginapi.HTTPResponse{StatusCode: 404, Body: []byte(`{"code":404,"msg":"not found"}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/heatmap"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"cells":[{"date":"2026-12-15","score":0}]}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/makeup-cards/use"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/redeem"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"credit_granted":10,"energy_granted":2,"chances_granted":1}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/lottery/chances"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"balance":1}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/lottery/draw"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"prize_name":"10 积分","prize_type":"credit","credit_amount":10}}`)}, nil
+			case strings.HasSuffix(req.URL, "/billing/meter/claim-gift"),
+				strings.HasSuffix(req.URL, "/billing/meter/claim-compensation"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"credit":5}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/info"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"buddy":{"id":1,"name":"喵"}}}`)}, nil
+			}
+			return pluginapi.HTTPResponse{StatusCode: 404}, nil
+		},
+	}
+
+	cfg := config.Default()
+	cfg.ActivityReportCount = 1
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
+
+	rec, err := sched.TriggerNow(context.Background(), TaskActivity)
+	if err != nil {
+		t.Fatalf("TriggerNow(activity) error: %v", err)
+	}
+	if rec.Succeeded != 2 {
+		t.Fatalf("activity counts: ok=%d fail=%d results=%+v", rec.Succeeded, rec.Failed, rec.Results)
+	}
+
+	cnPaths := make(map[string]int)
+	for _, c := range called {
+		if strings.HasPrefix(c, "uid-cn-chain ") {
+			cnPaths[strings.SplitN(c, " ", 3)[2]]++
+		}
+		if strings.HasPrefix(c, "uid-gl-chain ") {
+			if !strings.HasSuffix(c, "/v2/report") {
+				t.Fatalf("Global must only report, got %s", c)
+			}
+		}
+	}
+	for _, path := range []string{
+		"/activity/growth/streak",
+		"/activity/growth/reward-state",
+		"/activity/growth/heatmap",
+		"/activity/growth/makeup-cards/use",
+		"/activity/growth/redeem",
+		"/activity/growth/lottery/chances",
+		"/activity/growth/lottery/draw",
+		"/billing/meter/claim-gift",
+		"/billing/meter/claim-compensation",
+	} {
+		found := false
+		for p := range cnPaths {
+			if strings.HasSuffix(p, path) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing CN chain call %s; called=%v", path, cnPaths)
+		}
+	}
+	res := indexResultsByKey(rec.Results)["workbuddy-cn:uid-cn-chain"]
+	if got, _ := res.Details["streak_days"].(int); got != 8 {
+		t.Fatalf("streak_days=%v want 8", res.Details["streak_days"])
+	}
+	if got, _ := res.Details["makeup_used"].(string); got != "2026-12-15" {
+		t.Fatalf("makeup_used=%v want 2026-12-15 (CST yesterday of 2026-12-16 10:00 UTC is 2026-12-15)", res.Details["makeup_used"])
+	}
+	if got, _ := res.Details["redeem_tier"].(string); got != "7d" {
+		t.Fatalf("redeem_tier=%v want 7d", res.Details["redeem_tier"])
+	}
+	if res.Details["lottery_drawn"] != true {
+		t.Fatalf("lottery_drawn=%v want true", res.Details["lottery_drawn"])
+	}
+	if res.Details["gift_claimed"] != true || res.Details["compensation_claimed"] != true {
+		t.Fatalf("gift/comp not claimed: %+v", res.Details)
+	}
+}
+
+func TestActivityCNRewardChainDailyIdempotency(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn", "", cnCred("uid-cn-idem", farExpiry), nil)
+
+	var giftCalls, redeemCalls, streakCalls atomic.Int32
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			switch {
+			case strings.HasSuffix(req.URL, "/activity/growth/streak"):
+				streakCalls.Add(1)
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"streak":{"days":8},"makeup_cards":{"balance":0},"redemption_status":{"tier_7d_status":"available","tiers":[{"tier":"7d","days":7}]}}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/reward-state"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"streak":{"days":8},"redemption_status":{"tier_7d_status":"available","tiers":[{"tier":"7d","days":7}]}}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/heatmap"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"cells":[{"date":"2026-12-15","score":5}]}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/redeem"):
+				redeemCalls.Add(1)
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+			case strings.HasSuffix(req.URL, "/billing/meter/claim-gift"):
+				giftCalls.Add(1)
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+			case strings.HasSuffix(req.URL, "/billing/meter/claim-compensation"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/lottery/chances"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"balance":0}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/info"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"buddy":{"id":1}}}`)}, nil
+			}
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+		},
+	}
+
+	cfg := config.Default()
+	cfg.ActivityReportCount = 1
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
+
+	if _, err := sched.TriggerNow(context.Background(), TaskActivity); err != nil {
+		t.Fatalf("first activity run: %v", err)
+	}
+	if giftCalls.Load() != 1 || redeemCalls.Load() != 1 || streakCalls.Load() != 1 {
+		t.Fatalf("first run calls: gift=%d redeem=%d streak=%d", giftCalls.Load(), redeemCalls.Load(), streakCalls.Load())
+	}
+	if _, err := sched.TriggerNow(context.Background(), TaskActivity); err != nil {
+		t.Fatalf("second activity run: %v", err)
+	}
+	if giftCalls.Load() != 1 || redeemCalls.Load() != 1 {
+		t.Fatalf("second same-day run must skip reward chain: gift=%d redeem=%d", giftCalls.Load(), redeemCalls.Load())
+	}
+	if streakCalls.Load() != 2 {
+		t.Fatalf("streak check still runs on second report: got %d", streakCalls.Load())
+	}
+}
+
+func TestTravelBuddyAgreementBeforeFirstAndPreconditionSkip(t *testing.T) {
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn", "", cnCred("uid-cn-precond", farExpiry), nil)
+
+	var order []string
+	var mu sync.Mutex
+	var firstCalls atomic.Int32
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			switch {
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/travel/status"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"has_buddy":false}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/info"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"buddy":null}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/agreement"):
+				mu.Lock()
+				order = append(order, "agreement")
+				mu.Unlock()
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/first"):
+				mu.Lock()
+				order = append(order, "first")
+				mu.Unlock()
+				firstCalls.Add(1)
+				return pluginapi.HTTPResponse{StatusCode: 400, Body: []byte(`{"code":400,"msg":"first_buddy task not completed yet"}`)}, nil
+			}
+			return pluginapi.HTTPResponse{StatusCode: 404}, nil
+		},
+	}
+
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	sched.SetClock(func() time.Time { return now })
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
+
+	rec, err := sched.TriggerNow(context.Background(), TaskTravel)
+	if err != nil {
+		t.Fatalf("TriggerNow(travel) error: %v", err)
+	}
+	res := indexResultsByKey(rec.Results)["workbuddy-cn:uid-cn-precond"]
+	if res.Status != "skipped_first_buddy_precondition" {
+		t.Fatalf("status=%q, want skipped_first_buddy_precondition", res.Status)
+	}
+	if rec.Failed != 0 || rec.Skipped != 1 {
+		t.Fatalf("precondition skip must not be failed: failed=%d skipped=%d", rec.Failed, rec.Skipped)
+	}
+	if len(order) != 2 || order[0] != "agreement" || order[1] != "first" {
+		t.Fatalf("expected agreement before first, got %v", order)
+	}
+	if firstCalls.Load() != 1 {
+		t.Fatalf("first calls=%d want 1", firstCalls.Load())
+	}
+
+	// Same-day second run: adoptTriedToday debounce skips /buddy/first entirely.
+	if _, err := sched.TriggerNow(context.Background(), TaskTravel); err != nil {
+		t.Fatalf("second TriggerNow(travel): %v", err)
+	}
+	if firstCalls.Load() != 1 {
+		t.Fatalf("same-day debounce must skip buddy/first; calls=%d", firstCalls.Load())
+	}
+}
+
+func TestTravelDepart403NoActiveBuddyAndRewardCreditAndTraveling(t *testing.T) {
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn-403", "", cnCred("uid-cn-403", farExpiry), nil)
+	authHost.addCredential("idx-cn-reward", "", cnCred("uid-cn-reward", farExpiry), nil)
+	authHost.addCredential("idx-cn-traveling", "", cnCred("uid-cn-traveling", farExpiry), nil)
+
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			uid := req.Headers.Get("X-User-Id")
+			switch {
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/travel/status"):
+				switch uid {
+				case "uid-cn-403":
+					return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"status":"idle","daily_limit_reached":false}}`)}, nil
+				case "uid-cn-reward":
+					return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"status":"arrived","record_id":55,"reward_credit":120}}`)}, nil
+				case "uid-cn-traveling":
+					return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"state":"traveling","record_id":9}}`)}, nil
+				}
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/travel/depart"):
+				return pluginapi.HTTPResponse{StatusCode: 403, Body: []byte(`{"code":403,"msg":"no active buddy"}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/travel/claim"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"reward_credit":120}}`)}, nil
+			}
+			return pluginapi.HTTPResponse{StatusCode: 404}, nil
+		},
+	}
+
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	sched.SetClock(func() time.Time { return now })
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
+
+	rec, err := sched.TriggerNow(context.Background(), TaskTravel)
+	if err != nil {
+		t.Fatalf("TriggerNow(travel) error: %v", err)
+	}
+	res := indexResultsByKey(rec.Results)
+	if res["workbuddy-cn:uid-cn-403"].Status != "skipped_no_active_buddy" {
+		t.Fatalf("403 no active buddy status=%q, want skipped_no_active_buddy", res["workbuddy-cn:uid-cn-403"].Status)
+	}
+	if rec.Failed != 0 || rec.Skipped != 2 || rec.Succeeded != 1 {
+		t.Fatalf("counts ok=%d fail=%d skip=%d results=%+v", rec.Succeeded, rec.Failed, rec.Skipped, rec.Results)
+	}
+	if got, _ := res["workbuddy-cn:uid-cn-reward"].Details["reward_credit"].(int64); got != 120 {
+		t.Fatalf("reward_credit=%v want 120 (details=%+v)", res["workbuddy-cn:uid-cn-reward"].Details, res["workbuddy-cn:uid-cn-reward"].Details)
+	}
+	if res["workbuddy-cn:uid-cn-traveling"].Status != "skipped_traveling" {
+		t.Fatalf("traveling status=%q, want skipped_traveling", res["workbuddy-cn:uid-cn-traveling"].Status)
+	}
+}
+
+func TestActivityForcesBuddyAdoptionForBuddyLessCNAccount(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn", "", cnCred("uid-cn-force", farExpiry), nil)
+
+	var firstCalls, agreementCalls atomic.Int32
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			switch {
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/info"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"buddy":null}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/agreement"):
+				agreementCalls.Add(1)
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/first"):
+				firstCalls.Add(1)
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/streak"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"streak":{"days":8},"redemption_status":{"tier_7d_status":"claimed"}}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/reward-state"):
+				return pluginapi.HTTPResponse{StatusCode: 404, Body: []byte(`{}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/heatmap"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"cells":[{"date":"2026-12-15","score":1}]}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/lottery/chances"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"balance":0}}`)}, nil
+			}
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+		},
+	}
+
+	cfg := config.Default()
+	cfg.ActivityReportCount = 1
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
+
+	// Simulate same-day debounce already set (travel ran earlier and hit precondition).
+	sched.markAdoptTriedToday("uid-cn-force")
+
+	if _, err := sched.TriggerNow(context.Background(), TaskActivity); err != nil {
+		t.Fatalf("TriggerNow(activity): %v", err)
+	}
+	if firstCalls.Load() != 1 {
+		t.Fatalf("forced adoption must bypass same-day debounce and call buddy/first once, got %d", firstCalls.Load())
+	}
+	if agreementCalls.Load() != 1 {
+		t.Fatalf("expected agreement call before first, got %d", agreementCalls.Load())
+	}
+}
+
+func TestCheckin429NotRetriedAndBalanceRefreshedAfterBusinessFailure(t *testing.T) {
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn-429", "", cnCred("uid-cn-429", farExpiry), nil)
+	authHost.addCredential("idx-cn-bizfail", "", cnCred("uid-cn-bizfail", farExpiry), nil)
+
+	var attempt429 atomic.Int32
+	var attemptBizFail atomic.Int32
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			uid := req.Headers.Get("X-User-Id")
+			switch uid {
+			case "uid-cn-429":
+				attempt429.Add(1)
+				return pluginapi.HTTPResponse{StatusCode: 429, Body: []byte(`{"code":429,"msg":"rate limit"}`)}, nil
+			case "uid-cn-bizfail":
+				attemptBizFail.Add(1)
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":5001,"msg":"business error"}`)}, nil
+			}
+			return pluginapi.HTTPResponse{StatusCode: 404}, nil
+		},
+	}
+
+	balances := &fakeBalanceFetcher{}
+	sched := New(authHost, httpClient, &fakeRefresher{}, balances, &fakeLogger{}, config.Default())
+	sched.SetClock(func() time.Time { return now })
+	sched.SetCheckinRetryDelays([]time.Duration{time.Millisecond, time.Millisecond})
+	var sleeps int
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { sleeps++; return nil })
+
+	rec, err := sched.TriggerNow(context.Background(), TaskCheckin)
+	if err != nil {
+		t.Fatalf("TriggerNow(checkin): %v", err)
+	}
+	if attempt429.Load() != 1 {
+		t.Fatalf("HTTP 429 must not be retried, got %d attempts", attempt429.Load())
+	}
+	if attemptBizFail.Load() != 1 {
+		t.Fatalf("business failure must not be retried, got %d attempts", attemptBizFail.Load())
+	}
+	if sleeps != 0 {
+		t.Fatalf("no backoff sleeps expected for 429/business failure, got %d", sleeps)
+	}
+	res := indexResultsByKey(rec.Results)
+	if res["workbuddy-cn:uid-cn-429"].Status != "failed" {
+		t.Fatalf("429 status=%q, want failed", res["workbuddy-cn:uid-cn-429"].Status)
+	}
+	if res["workbuddy-cn:uid-cn-bizfail"].Status != "failed" {
+		t.Fatalf("bizfail status=%q, want failed", res["workbuddy-cn:uid-cn-bizfail"].Status)
+	}
+	if balances.callCountFor("uid-cn-429") != 1 || balances.callCountFor("uid-cn-bizfail") != 1 {
+		t.Fatalf("balance refresh must run even after failure: 429=%d bizfail=%d",
+			balances.callCountFor("uid-cn-429"), balances.callCountFor("uid-cn-bizfail"))
+	}
+	if res["workbuddy-cn:uid-cn-bizfail"].Balance == nil {
+		t.Fatal("balance must be populated after business failure")
+	}
 }
