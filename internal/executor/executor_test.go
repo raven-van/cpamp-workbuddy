@@ -1606,6 +1606,22 @@ func TestClassify6004EnglishFrequencyLimit(t *testing.T) {
 		}
 	})
 
+	t.Run("truncated leading-brace JSON code without keyword on 500", func(t *testing.T) {
+		// Starts directly with "{", so the whole-payload unmarshal fails and the
+		// reJSONCode fallback must still recover code 6004.
+		body := []byte(`{"code":6004,"msg":"limit hit, reset at 2026-12-19 00:01:19 UTC+8","request`)
+		e, ch := ClassifyHTTPError(500, nil, body)
+		if ch {
+			t.Fatalf("channelCheck = true, want false")
+		}
+		if e.Code != pluginabi.ErrorCodeTransientRateLimit || e.HTTPStatus != 429 || e.CredentialScoped || !e.Retryable {
+			t.Fatalf("got %+v, want 429 model-scoped retryable", e)
+		}
+		if e.RetryAfterSeconds != wantRetryAfter {
+			t.Fatalf("RetryAfterSeconds = %d, want %d", e.RetryAfterSeconds, wantRetryAfter)
+		}
+	})
+
 	t.Run("keyword only without code on 500", func(t *testing.T) {
 		e, _ := ClassifyHTTPError(500, nil, []byte(`upstream error: usage exceeds frequency limit, try later`))
 		if e.Code != pluginabi.ErrorCodeTransientRateLimit || e.HTTPStatus != 429 || e.CredentialScoped || !e.Retryable {
@@ -1687,12 +1703,54 @@ func TestParseResetExplicitTimezone(t *testing.T) {
 			want: 3*3600 + 79,
 		},
 		{
+			name: "ISO-8601 +09:00 without whitespace",
+			text: `reset at 2026-12-19T00:01:19+09:00`,
+			// 00:01:19 UTC+9 = 15:01:19 UTC; delta = 3h1m19s (not the UTC+8 default).
+			want: 3*3600 + 79,
+		},
+		{
+			name: "ISO-8601 +0800 without whitespace",
+			text: `reset at 2026-12-19T00:01:19+0800`,
+			want: 4*3600 + 79,
+		},
+		{
 			name: "omitted suffix defaults to UTC+8",
 			text: `reset at 2026-12-19 00:01:19`,
 			want: 4*3600 + 79,
 		},
 	}
 	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseResetFromText(tc.text, nowUTC); got != tc.want {
+				t.Fatalf("parseResetFromText(%q) = %d, want %d", tc.text, got, tc.want)
+			}
+		})
+	}
+
+	// Lowercase timezone tokens must resolve the same way as uppercase ones even
+	// outside the "reset at" form (reResetZHDate has no (?i) flag of its own).
+	lowerCases := []struct {
+		name string
+		text string
+		want int
+	}{
+		{
+			name: "lowercase utc in ZH date",
+			text: `额度将于 2026-12-19 00:01:19 utc 重置`,
+			want: 12*3600 + 79,
+		},
+		{
+			name: "lowercase gmt in ZH date",
+			text: `额度将于 2026-12-19 00:01:19 gmt 重置`,
+			want: 12*3600 + 79,
+		},
+		{
+			name: "lowercase z in ZH date",
+			text: `额度将于 2026-12-19T00:01:19z 重置`,
+			want: 12*3600 + 79,
+		},
+	}
+	for _, tc := range lowerCases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := parseResetFromText(tc.text, nowUTC); got != tc.want {
 				t.Fatalf("parseResetFromText(%q) = %d, want %d", tc.text, got, tc.want)

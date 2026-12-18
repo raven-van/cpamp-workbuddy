@@ -18,10 +18,15 @@ var shanghai = time.FixedZone("Asia/Shanghai", 8*3600)
 
 var (
 	// resetTZPattern captures the optional explicit timezone that may follow a
-	// reset timestamp: UTC/GMT with an optional offset, a standalone Z (the
-	// trailing ASCII-letter capture lets the parser reject Z followed by a
-	// word, since RE2 has no lookahead), or a bare numeric offset.
-	resetTZPattern = `(?:\s*(?:(?:UTC|GMT)(?:[+-]\d{1,2}(?::?\d{2})?)?|Z([A-Za-z]?))|\s+([+-]\d{2}:?\d{2}))?`
+	// reset timestamp: UTC/GMT with an optional offset (the standalone 1-2 digit
+	// hour form or the 4-digit HHMM form, never 3 digits, so a trailing word
+	// cannot be swallowed), a standalone Z (the trailing ASCII-letter capture
+	// lets the parser reject Z followed by a word, since RE2 has no lookahead),
+	// or a bare numeric offset. The whole group is case-insensitive so the
+	// ZH regex accepts lowercase utc/gmt/z just like reResetAt. The numeric
+	// offset needs no leading whitespace: ISO-8601 timestamps such as
+	// 2026-12-19T00:01:19+09:00 carry the offset directly after the seconds.
+	resetTZPattern = `(?:\s*(?:(?i:UTC|GMT)(?:[+-](?:\d{2}:?\d{2}|\d{1,2}))?|(?i:Z)([A-Za-z]?))|\s*([+-]\d{2}:?\d{2}))?`
 	reResetAt      = regexp.MustCompile(`(?i)reset at\s+(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})` + resetTZPattern)
 	reResetZHDate  = regexp.MustCompile(`(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})` + resetTZPattern)
 	reResetSecZh   = regexp.MustCompile(`(\d+)\s*(?:秒|s|seconds?)\s*后?\s*(?:重置|恢复)`)
@@ -62,13 +67,17 @@ func parseErrorBody(raw []byte) parsedBody {
 			out.obj = obj
 			out.codeText = businessCode(fieldCode(obj))
 			out.messageText = collectMessages(obj)
+			return out
 		}
-		return out
+		// A truncated leading-brace payload falls through to the embedded-brace
+		// and regex code extraction below so the business code is still found;
+		// isJSON stays false so the 403 WAF detection keeps treating it as non-JSON.
 	}
 	// Non-JSON-prefixed payloads (e.g. "upstream 429: {...}" or a truncated JSON
-	// envelope) still carry a business code/message. isJSON stays false so the
-	// 403 WAF detection keeps treating them as non-JSON.
-	if first, last := strings.IndexByte(trimmed, '{'), strings.LastIndexByte(trimmed, '}'); first >= 0 && last > first {
+	// envelope) still carry a business code/message. isJSON stays false. Skip
+	// when the braces span the whole trimmed payload: that is the leading-brace
+	// case that just failed to unmarshal.
+	if first, last := strings.IndexByte(trimmed, '{'), strings.LastIndexByte(trimmed, '}'); first >= 0 && last > first && !(first == 0 && last == len(trimmed)-1) {
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(trimmed[first:last+1]), &obj); err == nil {
 			out.codeText = businessCode(fieldCode(obj))
@@ -77,7 +86,7 @@ func parseErrorBody(raw []byte) parsedBody {
 			}
 		}
 	}
-	if out.codeText == "" {
+	if out.codeText == "" && strings.Contains(trimmed, "{") {
 		for _, m := range reJSONCode.FindAllStringSubmatch(trimmed, -1) {
 			if c := businessCode(m[1]); c != "" {
 				out.codeText = c
