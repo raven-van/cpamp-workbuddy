@@ -17,9 +17,16 @@ import (
 var shanghai = time.FixedZone("Asia/Shanghai", 8*3600)
 
 var (
-	reResetAt     = regexp.MustCompile(`reset at\s+(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})`)
-	reResetZHDate = regexp.MustCompile(`(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})`)
-	reResetSecZh  = regexp.MustCompile(`(\d+)\s*(?:秒|s|seconds?)\s*后?\s*(?:重置|恢复)`)
+	// resetTZPattern captures the optional explicit timezone that may follow a
+	// reset timestamp: UTC/GMT with an optional offset, a standalone Z (the
+	// trailing ASCII-letter capture lets the parser reject Z followed by a
+	// word, since RE2 has no lookahead), or a bare numeric offset.
+	resetTZPattern = `(?:\s*(?:(?:UTC|GMT)(?:[+-]\d{1,2}(?::?\d{2})?)?|Z([A-Za-z]?))|\s+([+-]\d{2}:?\d{2}))?`
+	reResetAt      = regexp.MustCompile(`(?i)reset at\s+(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})` + resetTZPattern)
+	reResetZHDate  = regexp.MustCompile(`(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})` + resetTZPattern)
+	reResetSecZh   = regexp.MustCompile(`(\d+)\s*(?:秒|s|seconds?)\s*后?\s*(?:重置|恢复)`)
+	reJSONCode     = regexp.MustCompile(`"(?:code|error_code|errorCode)"\s*:\s*"?(\d+)"?`)
+	reTZOffset     = regexp.MustCompile(`^([+-])(\d{1,2})(?::?(\d{2}))?$`)
 )
 
 // nowFn is injectable for deterministic retry/reset-time tests.
@@ -45,17 +52,39 @@ type parsedBody struct {
 func parseErrorBody(raw []byte) parsedBody {
 	trimmed := strings.TrimSpace(string(raw))
 	out := parsedBody{messageText: trimmed}
-	if trimmed == "" || trimmed[0] != '{' {
+	if trimmed == "" {
 		return out
 	}
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+	if trimmed[0] == '{' {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
+			out.isJSON = true
+			out.obj = obj
+			out.codeText = businessCode(fieldCode(obj))
+			out.messageText = collectMessages(obj)
+		}
 		return out
 	}
-	out.isJSON = true
-	out.obj = obj
-	out.codeText = businessCode(fieldCode(obj))
-	out.messageText = collectMessages(obj)
+	// Non-JSON-prefixed payloads (e.g. "upstream 429: {...}" or a truncated JSON
+	// envelope) still carry a business code/message. isJSON stays false so the
+	// 403 WAF detection keeps treating them as non-JSON.
+	if first, last := strings.IndexByte(trimmed, '{'), strings.LastIndexByte(trimmed, '}'); first >= 0 && last > first {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(trimmed[first:last+1]), &obj); err == nil {
+			out.codeText = businessCode(fieldCode(obj))
+			if m := collectMessages(obj); m != "" {
+				out.messageText = m
+			}
+		}
+	}
+	if out.codeText == "" {
+		for _, m := range reJSONCode.FindAllStringSubmatch(trimmed, -1) {
+			if c := businessCode(m[1]); c != "" {
+				out.codeText = c
+				break
+			}
+		}
+	}
 	return out
 }
 
@@ -285,10 +314,10 @@ func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 		}, false
 	}
 
-	// 6004 / 频率限制 -> model-scoped transient rate limit (CredentialScoped=false).
+	// 6004 / 频率限制 / frequency limit -> model-scoped transient rate limit (CredentialScoped=false).
 	// Must precede the 400 request_scoped branch: a rate-limit message on HTTP 400
 	// is not a request-scoped rejection.
-	if code == "6004" || containsAny(lowerMsg, "频率限制") || containsAny(lowerRaw, "频率限制") {
+	if code == "6004" || containsAny(lowerMsg, "频率限制", "frequency limit") || containsAny(lowerRaw, "频率限制", "frequency limit") {
 		return &pluginabi.Error{
 			Code:              pluginabi.ErrorCodeTransientRateLimit,
 			Message:           msg,
@@ -331,8 +360,8 @@ func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 	// Rate-limit (429 + 6020/queue.waiting, or 429 / rate keywords) -> transient.
 	if status == http.StatusTooManyRequests ||
 		code == "6020" ||
-		containsAny(lowerMsg, "rate limit", "too many", "限流", "频率限制") ||
-		containsAny(lowerRaw, "rate limit", "too many", "限流", "频率限制") {
+		containsAny(lowerMsg, "rate limit", "too many", "限流", "频率限制", "frequency limit") ||
+		containsAny(lowerRaw, "rate limit", "too many", "限流", "频率限制", "frequency limit") {
 		return &pluginabi.Error{
 			Code:              pluginabi.ErrorCodeTransientRateLimit,
 			Message:           msg,
@@ -513,17 +542,23 @@ func ceilSecondsUntil(t, now time.Time) int {
 }
 
 func parseResetFromText(text string, now time.Time) int {
-	if m := reResetAt.FindStringSubmatch(text); len(m) == 2 {
-		if t, ok := parseSh(m[1]); ok {
-			if secs := ceilSecondsUntil(t, now); secs > 0 {
-				return secs
+	if m := reResetAt.FindStringSubmatch(text); len(m) >= 2 {
+		tz, ok := matchTZ(m)
+		if ok {
+			if t, ok := parseTimestampWithTZ(m[1], tz); ok {
+				if secs := ceilSecondsUntil(t, now); secs > 0 {
+					return secs
+				}
 			}
 		}
 	}
-	if m := reResetZHDate.FindStringSubmatch(text); len(m) == 2 {
-		if t, ok := parseSh(m[1]); ok {
-			if secs := ceilSecondsUntil(t, now); secs > 0 {
-				return secs
+	if m := reResetZHDate.FindStringSubmatch(text); len(m) >= 2 {
+		tz, ok := matchTZ(m)
+		if ok {
+			if t, ok := parseTimestampWithTZ(m[1], tz); ok {
+				if secs := ceilSecondsUntil(t, now); secs > 0 {
+					return secs
+				}
 			}
 		}
 	}
@@ -535,14 +570,86 @@ func parseResetFromText(text string, now time.Time) int {
 	return 0
 }
 
-func parseSh(raw string) (time.Time, bool) {
-	raw = strings.ReplaceAll(strings.TrimSpace(raw), "T", " ")
+// matchTZ returns the timezone token captured by a reset regex match. Capture 1
+// is the timestamp; after it, index 2 is the optional ASCII letter following a
+// "Z" and index 3 is a bare numeric offset. A non-empty index 2 means a "Z" ran
+// into a word (e.g. "Zulu") rather than being a zone designator, so ok=false.
+// When neither suffix is present the full match reports whether a UTC/GMT token
+// was consumed, which parseTimezoneLocation resolves on its own.
+func matchTZ(m []string) (string, bool) {
+	if len(m) < 4 {
+		return "", true
+	}
+	if m[2] != "" {
+		return "", false
+	}
+	if m[3] != "" {
+		return strings.TrimSpace(m[3]), true
+	}
+	if len(m[0]) > len(m[1]) {
+		// A UTC/GMT token (with or without offset) was matched; pass the tail.
+		idx := strings.LastIndex(m[0], m[1])
+		if idx >= 0 {
+			return strings.TrimSpace(m[0][idx+len(m[1]):]), true
+		}
+	}
+	return "", true
+}
+
+// parseTimestampWithTZ parses a reset timestamp in the given timezone token.
+// An empty token defaults to UTC+8 (Asia/Shanghai) to preserve CN behavior.
+func parseTimestampWithTZ(rawDate, rawTZ string) (time.Time, bool) {
+	loc, ok := parseTimezoneLocation(rawTZ)
+	if !ok {
+		return time.Time{}, false
+	}
+	rawDate = strings.ReplaceAll(strings.TrimSpace(rawDate), "T", " ")
 	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02 15:04"} {
-		if t, err := time.ParseInLocation(layout, raw, shanghai); err == nil {
+		if t, err := time.ParseInLocation(layout, rawDate, loc); err == nil {
 			return t, true
 		}
 	}
 	return time.Time{}, false
+}
+
+// parseTimezoneLocation resolves a timezone token to a *time.Location.
+// Empty defaults to UTC+8; Z/UTC/GMT map to UTC; offsets are bounded to ±14:00.
+func parseTimezoneLocation(rawTZ string) (*time.Location, bool) {
+	tz := strings.ToUpper(strings.TrimSpace(rawTZ))
+	if tz == "" {
+		return shanghai, true
+	}
+	if tz == "Z" || tz == "UTC" || tz == "GMT" {
+		return time.UTC, true
+	}
+	if strings.HasPrefix(tz, "UTC") {
+		tz = tz[len("UTC"):]
+	} else if strings.HasPrefix(tz, "GMT") {
+		tz = tz[len("GMT"):]
+	}
+	m := reTZOffset.FindStringSubmatch(tz)
+	if m == nil {
+		return nil, false
+	}
+	hours, err := strconv.Atoi(m[2])
+	if err != nil {
+		return nil, false
+	}
+	mins := 0
+	if m[3] != "" {
+		mins, err = strconv.Atoi(m[3])
+		if err != nil {
+			return nil, false
+		}
+	}
+	if hours > 14 || mins >= 60 || (hours == 14 && mins != 0) {
+		return nil, false
+	}
+	offset := (hours*60 + mins) * 60
+	if m[1] == "-" {
+		offset = -offset
+	}
+	return time.FixedZone(tz, offset), true
 }
 
 // TransportError builds a pre-HTTP transport failure error.

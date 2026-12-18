@@ -1557,6 +1557,187 @@ func TestClassify6004RateLimitKeywordAndCeil(t *testing.T) {
 	}
 }
 
+func withFixedNow(t *testing.T, now time.Time) {
+	t.Helper()
+	oldNow := nowFn
+	nowFn = func() time.Time { return now }
+	t.Cleanup(func() { nowFn = oldNow })
+}
+
+func TestClassify6004EnglishFrequencyLimit(t *testing.T) {
+	withFixedNow(t, time.Date(2026, 12, 18, 12, 0, 0, 0, shanghai))
+
+	// 12:00:00 UTC+8 -> 2026-12-19 00:01:19 UTC+8 is 12h + 1m19s away.
+	const wantRetryAfter = 12*3600 + 79
+
+	t.Run("complete JSON on 429", func(t *testing.T) {
+		body := []byte(`{"code":6004,"msg":"usage exceeds frequency limit, but don't worry, your usage will reset at 2026-12-19 00:01:19 UTC+8, alternatively, you can switch to the other models to continue using it.","requestId":"req-1"}`)
+		e, ch := ClassifyHTTPError(429, nil, body)
+		if ch {
+			t.Fatalf("channelCheck = true, want false")
+		}
+		if e.Code != pluginabi.ErrorCodeTransientRateLimit || e.HTTPStatus != 429 || e.CredentialScoped || !e.Retryable {
+			t.Fatalf("got %+v, want 429 model-scoped retryable", e)
+		}
+		if e.RetryAfterSeconds != wantRetryAfter {
+			t.Fatalf("RetryAfterSeconds = %d, want %d", e.RetryAfterSeconds, wantRetryAfter)
+		}
+	})
+
+	t.Run("wrapped and truncated JSON on 500", func(t *testing.T) {
+		body := []byte(`upstream 429: {"code":6004,"msg":"usage exceeds frequency limit, but don't worry, your usage will reset at 2026-12-19 00:01:19 UTC+8, alternatively, you can switch to the other models to continue using it.","request`)
+		e, _ := ClassifyHTTPError(500, nil, body)
+		if e.Code != pluginabi.ErrorCodeTransientRateLimit || e.HTTPStatus != 429 || e.CredentialScoped || !e.Retryable {
+			t.Fatalf("got %+v, want 429 model-scoped retryable", e)
+		}
+		if e.RetryAfterSeconds != wantRetryAfter {
+			t.Fatalf("RetryAfterSeconds = %d, want %d", e.RetryAfterSeconds, wantRetryAfter)
+		}
+	})
+
+	t.Run("truncated JSON code without keyword on 500", func(t *testing.T) {
+		body := []byte(`upstream 429: {"code":6004,"msg":"usage exceeds limit, your usage will reset at 2026-12-19 00:01:19 UTC+8","request`)
+		e, _ := ClassifyHTTPError(500, nil, body)
+		if e.Code != pluginabi.ErrorCodeTransientRateLimit || e.HTTPStatus != 429 || e.CredentialScoped || !e.Retryable {
+			t.Fatalf("got %+v, want 429 model-scoped retryable", e)
+		}
+		if e.RetryAfterSeconds != wantRetryAfter {
+			t.Fatalf("RetryAfterSeconds = %d, want %d", e.RetryAfterSeconds, wantRetryAfter)
+		}
+	})
+
+	t.Run("keyword only without code on 500", func(t *testing.T) {
+		e, _ := ClassifyHTTPError(500, nil, []byte(`upstream error: usage exceeds frequency limit, try later`))
+		if e.Code != pluginabi.ErrorCodeTransientRateLimit || e.HTTPStatus != 429 || e.CredentialScoped || !e.Retryable {
+			t.Fatalf("got %+v, want 429 model-scoped retryable", e)
+		}
+	})
+}
+
+func TestParseErrorBodyWrappedJSON(t *testing.T) {
+	raw := []byte(`upstream 429: {"code":6004,"msg":"usage exceeds frequency limit","requestId":"r1"}`)
+	body := parseErrorBody(raw)
+	if body.isJSON {
+		t.Fatalf("isJSON = true, want false for non-JSON-prefixed payload")
+	}
+	if body.codeText != "6004" {
+		t.Fatalf("codeText = %q, want 6004", body.codeText)
+	}
+	if body.messageText != "usage exceeds frequency limit" {
+		t.Fatalf("messageText = %q, want clean msg", body.messageText)
+	}
+}
+
+func TestParseErrorBodyCodeFallbackSkipsZero(t *testing.T) {
+	// Truncated payload where a leading zero code must not mask the real code.
+	raw := []byte(`prefix {"code":0,"data":{"code":6004,"msg":"usage exceeds limit"},"request`)
+	body := parseErrorBody(raw)
+	if body.codeText != "6004" {
+		t.Fatalf("codeText = %q, want 6004", body.codeText)
+	}
+}
+
+func TestParseResetExplicitTimezone(t *testing.T) {
+	// All cases anchor "now" at 2026-12-18 12:00:00 UTC; the reset timestamp is
+	// 2026-12-19 00:01:19 in each case's timezone, so the delta differs by offset.
+	nowUTC := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		text string
+		want int
+	}{
+		{
+			name: "explicit UTC+8",
+			text: `reset at 2026-12-19 00:01:19 UTC+8`,
+			// 00:01:19 UTC+8 = 16:01:19 UTC; delta from 12:00:00 UTC = 4h1m19s.
+			want: 4*3600 + 79,
+		},
+		{
+			name: "explicit UTC",
+			text: `reset at 2026-12-19 00:01:19 UTC`,
+			// 00:01:19 UTC next day; delta = 12h1m19s (not treated as UTC+8).
+			want: 12*3600 + 79,
+		},
+		{
+			name: "explicit UTC+0",
+			text: `reset at 2026-12-19 00:01:19 UTC+0`,
+			want: 12*3600 + 79,
+		},
+		{
+			name: "explicit Z",
+			text: `reset at 2026-12-19T00:01:19Z`,
+			want: 12*3600 + 79,
+		},
+		{
+			name: "explicit UTC-5",
+			text: `reset at 2026-12-19 00:01:19 UTC-5`,
+			// 00:01:19 UTC-5 = 05:01:19 UTC; delta = 17h1m19s.
+			want: 17*3600 + 79,
+		},
+		{
+			name: "explicit UTC+05:30",
+			text: `reset at 2026-12-19 00:01:19 UTC+05:30`,
+			// 00:01:19 UTC+5:30 = 18:31:19 UTC (prev day); delta = 6h31m19s.
+			want: 6*3600 + 31*60 + 19,
+		},
+		{
+			name: "explicit +09:00",
+			text: `reset at 2026-12-19 00:01:19 +09:00`,
+			// 00:01:19 UTC+9 = 15:01:19 UTC; delta = 3h1m19s.
+			want: 3*3600 + 79,
+		},
+		{
+			name: "omitted suffix defaults to UTC+8",
+			text: `reset at 2026-12-19 00:01:19`,
+			want: 4*3600 + 79,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseResetFromText(tc.text, nowUTC); got != tc.want {
+				t.Fatalf("parseResetFromText(%q) = %d, want %d", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseTimezoneLocationOutOfRange(t *testing.T) {
+	for _, tz := range []string{"UTC+14:01", "UTC+15", "UTC+8:60", "UTC+99", "GMT+15"} {
+		if _, ok := parseTimezoneLocation(tz); ok {
+			t.Errorf("parseTimezoneLocation(%q) ok = true, want false", tz)
+		}
+	}
+	for _, tz := range []string{"", "Z", "UTC", "GMT", "UTC+14:00", "UTC-14:00", "+09:00", "+0800", "GMT+8"} {
+		if _, ok := parseTimezoneLocation(tz); !ok {
+			t.Errorf("parseTimezoneLocation(%q) ok = false, want true", tz)
+		}
+	}
+	if loc, ok := parseTimezoneLocation(""); !ok || loc != shanghai {
+		t.Errorf("parseTimezoneLocation(\"\") = %v, %v; want shanghai", loc, ok)
+	}
+	// A reset timestamp where the timezone token is malformed must be rejected.
+	if _, ok := parseTimezoneLocation("UTC+8Z"); ok {
+		t.Errorf("parseTimezoneLocation(\"UTC+8Z\") ok = true, want false")
+	}
+	if secs := parseResetFromText("reset at 2026-12-19 00:01:19Zulu", time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)); secs != 0 {
+		t.Errorf("parseResetFromText(Zulu) = %d, want 0", secs)
+	}
+	if loc, ok := parseTimezoneLocation("Z"); !ok || loc != time.UTC {
+		t.Errorf("parseTimezoneLocation(\"Z\") = %v, %v; want UTC", loc, ok)
+	}
+}
+
+func TestClassify403WAFWithBracesStillWAF(t *testing.T) {
+	body := []byte(`<html><head><style>body{color:red}</style><script>var x={a:1};</script></head><body>blocked</body></html>`)
+	e, ch := ClassifyHTTPError(403, nil, body)
+	if ch {
+		t.Fatalf("channelCheck = true, want false")
+	}
+	if e.Code != "waf_ip_blocked" || e.HTTPStatus != 403 || !e.Retryable {
+		t.Fatalf("got %+v, want waf_ip_blocked 403 retryable", e)
+	}
+}
+
 func TestClassify11158FreeTierModelRestriction(t *testing.T) {
 	for _, tc := range []struct {
 		status int
