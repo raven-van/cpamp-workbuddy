@@ -283,6 +283,8 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
   @media (prefers-color-scheme: dark) {
     :root:not([data-cpamp-plugin-host]) {
       color-scheme: dark;
+    }
+    html:not([data-cpamp-plugin-host]):not([data-theme="light"]):not([data-theme="white"]):not([data-theme-attr="white"]) {
       --app-surface-strong: rgba(24, 24, 27, 0.98);
       --app-surface-muted: rgba(30, 30, 34, 0.88);
       --app-text-primary: #f1f5f9;
@@ -306,8 +308,12 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
       --muted-bg: rgba(148, 163, 184, 0.16);
       --muted-fg: #94a3b8;
     }
+    html:not([data-theme="dark"]):not([data-theme-attr="dark"]) {
+      color-scheme: light;
+    }
   }
-  html[data-theme="dark"] {
+  html[data-theme="dark"],
+  html[data-theme-attr="dark"] {
     color-scheme: dark;
     --app-surface-strong: rgba(24, 24, 27, 0.98);
     --app-surface-muted: rgba(30, 30, 34, 0.88);
@@ -332,8 +338,32 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     --muted-bg: rgba(148, 163, 184, 0.16);
     --muted-fg: #94a3b8;
   }
-  html[data-theme="light"] {
+  html[data-theme="light"],
+  html[data-theme="white"],
+  html[data-theme-attr="white"] {
     color-scheme: light;
+    --app-surface-strong: rgba(255, 255, 255, 0.98);
+    --app-surface-muted: rgba(248, 250, 252, 0.9);
+    --app-text-primary: #1e293b;
+    --app-text-regular: #475569;
+    --app-text-muted: #64748b;
+    --text-primary: var(--app-text-primary);
+    --text-secondary: var(--app-text-regular);
+    --app-border: rgba(15, 23, 42, 0.08);
+    --app-border-strong: rgba(15, 23, 42, 0.14);
+    --border-color: var(--app-border);
+    --accent-color: #2563eb;
+    --accent-hover: #1d4ed8;
+    --ok-bg: rgba(16, 185, 129, 0.12);
+    --ok-fg: #059669;
+    --warn-bg: rgba(245, 158, 11, 0.14);
+    --warn-fg: #b45309;
+    --err-bg: rgba(239, 68, 68, 0.12);
+    --err-fg: #dc2626;
+    --info-bg: rgba(59, 130, 246, 0.12);
+    --info-fg: #2563eb;
+    --muted-bg: rgba(100, 116, 139, 0.12);
+    --muted-fg: #64748b;
   }
   html[data-visual-effects="reduced"] {
     --glass-backdrop-filter: none;
@@ -362,13 +392,8 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     background-color: transparent;
     background-image: none;
   }
-  html[data-cpamp-plugin-host][data-theme="light"],
-  html.wb-embedded[data-theme="light"] {
+  html:not([data-theme="dark"]):not([data-theme-attr="dark"]) {
     color-scheme: light;
-  }
-  html[data-cpamp-plugin-host][data-theme="dark"],
-  html.wb-embedded[data-theme="dark"] {
-    color-scheme: dark;
   }
   html.wb-await-theme body {
     opacity: 0;
@@ -961,6 +986,10 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     return "";
   }
 
+  function pickLocale(raw) {
+    return normLocale(raw) || "en";
+  }
+
   function t(key) {
     var dict = I18N[currentLang] || I18N.en;
     if (Object.prototype.hasOwnProperty.call(dict, key)) return dict[key];
@@ -983,6 +1012,30 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     if (theme !== "dark" && theme !== "light") return;
     root.setAttribute("data-theme", theme);
     root.style.colorScheme = theme;
+  }
+
+  function applyThemeAttribute(attr) {
+    if (attr === "dark" || attr === "white") {
+      root.setAttribute("data-theme-attr", attr);
+    }
+  }
+
+  function applyThemeMessage(data) {
+    applyTheme(data.theme);
+    applyThemeAttribute(data.themeAttribute);
+    if (data.hostAttribute === "data-cpamp-plugin-host") {
+      root.setAttribute("data-cpamp-plugin-host", "true");
+    }
+  }
+
+  function applyLocaleHint(locale, language) {
+    var hasLocale = typeof locale === "string";
+    var hasLanguage = typeof language === "string";
+    if (!hasLocale && !hasLanguage) return false;
+    var next = pickLocale(hasLocale ? locale : language);
+    if (!next || next === currentLang) return false;
+    currentLang = next;
+    return true;
   }
 
   function applyDir(dir) {
@@ -1232,8 +1285,21 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     return translated === key ? t("outcome.other") : translated;
   }
 
+  function normTask(raw) {
+    return typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  }
+
+  function taskHiddenForGlobal(task) {
+    return task === "travel" || task === "experimental";
+  }
+
+  function isSkippedOutcome(status) {
+    var s = typeof status === "string" ? status.trim().toLowerCase() : "";
+    return s === "skipped" || s.indexOf("skipped_") === 0;
+  }
+
   function taskLabel(task, isGlobal) {
-    var s = typeof task === "string" ? task.trim().toLowerCase() : "";
+    var s = normTask(task);
     if (s === "checkin") return isGlobal ? t("task.balanceSync") : t("task.checkin");
     if (s === "keepalive") return t("task.keepalive");
     if (s === "activity") return t("task.activity");
@@ -1252,8 +1318,20 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
   function postResize(force) {
     if (!IS_EMBEDDED || !HOST_ORIGIN) return;
     if (!hostContext || typeof hostContext.channelToken !== "string" || !hostContext.channelToken) return;
-    var bodyH = document.body ? Math.max(document.body.scrollHeight, Math.ceil(document.body.getBoundingClientRect().height)) : 0;
-    var measured = bodyH > 0 ? Math.ceil(bodyH) : (root ? Math.ceil(root.scrollHeight) : 120);
+    var drawerH = 0;
+    try {
+      if (root && typeof root.getBoundingClientRect === "function") {
+        drawerH = Math.ceil(root.getBoundingClientRect().height);
+      }
+    } catch (e) {}
+    var bodyH = 0;
+    try {
+      if (document.body) {
+        var bodyRect = typeof document.body.getBoundingClientRect === "function" ? document.body.getBoundingClientRect() : null;
+        bodyH = Math.max(document.body.scrollHeight || 0, bodyRect ? Math.ceil(bodyRect.height) : 0);
+      }
+    } catch (e) {}
+    var measured = drawerH > 0 ? drawerH : (bodyH > 0 ? Math.ceil(bodyH) : (root ? Math.ceil(root.scrollHeight) : 120));
     var height = Math.max(120, Math.min(4000, measured));
     if (!force && height === lastPostedHeight) return;
     lastPostedHeight = height;
@@ -1266,13 +1344,16 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     } catch (e) {}
   }
 
+  var resizeFrame = null;
   function scheduleResize(force) {
+    if (resizeFrame !== null) return;
     if (resizeTimer !== null) {
       clearTimeout(resizeTimer);
       resizeTimer = null;
     }
     if (typeof window.requestAnimationFrame === "function") {
-      window.requestAnimationFrame(function () {
+      resizeFrame = window.requestAnimationFrame(function () {
+        resizeFrame = null;
         postResize(force);
       });
     } else {
@@ -1281,6 +1362,18 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
         postResize(force);
       }, 16);
     }
+  }
+
+  var drawerObserved = null;
+  if (IS_EMBEDDED && typeof window.ResizeObserver === "function" && root) {
+    try {
+      drawerObserved = root.querySelector ? root.querySelector(".wb-drawer") : null;
+      if (!drawerObserved) drawerObserved = root;
+      var resizeObserver = new window.ResizeObserver(function () {
+        scheduleResize(false);
+      });
+      resizeObserver.observe(drawerObserved);
+    } catch (e) {}
   }
 
   function postDrawerAction(payload) {
@@ -1420,18 +1513,25 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     var scheduleBody = document.getElementById("wb-schedule-body");
     clearChildren(scheduleBody);
     var nextRuns = (WB_SNAPSHOT && WB_SNAPSHOT.next_runs && typeof WB_SNAPSHOT.next_runs === "object") ? WB_SNAPSHOT.next_runs : {};
-    var taskOrder = ["checkin", "keepalive", "activity", "travel"];
-    var extraKeys = Object.keys(nextRuns);
-    for (var ek = 0; ek < extraKeys.length; ek++) {
-      if (taskOrder.indexOf(extraKeys[ek]) === -1) {
-        taskOrder.push(extraKeys[ek]);
+    var canonicalNextRuns = {};
+    var taskOrder = ["checkin", "keepalive", "activity", "travel", "experimental"];
+    var nextRunKeys = Object.keys(nextRuns);
+    for (var nk = 0; nk < nextRunKeys.length; nk++) {
+      var rawKey = nextRunKeys[nk];
+      var normalizedKey = normTask(rawKey);
+      if (!normalizedKey) continue;
+      if (!Object.prototype.hasOwnProperty.call(canonicalNextRuns, normalizedKey)) {
+        canonicalNextRuns[normalizedKey] = nextRuns[rawKey];
+      }
+      if (taskOrder.indexOf(normalizedKey) === -1) {
+        taskOrder.push(normalizedKey);
       }
     }
 
     for (var ti = 0; ti < taskOrder.length; ti++) {
       var taskName = taskOrder[ti];
-      if (isGlobal && taskName === "travel") continue;
-      var nextIso = nextRuns[taskName];
+      if (isGlobal && taskHiddenForGlobal(taskName)) continue;
+      var nextIso = canonicalNextRuns[taskName];
 
       var tr = document.createElement("tr");
       var tdName = document.createElement("td");
@@ -1485,8 +1585,8 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       for (var hi = 0; hi < historyRuns.length && matchedCount < 12; hi++) {
         var run = historyRuns[hi];
         if (!run) continue;
-        var runTask = typeof run.task === "string" ? run.task.trim().toLowerCase() : "";
-        if (isGlobal && runTask === "travel") continue;
+        var runTask = normTask(run.task);
+        if (isGlobal && taskHiddenForGlobal(runTask)) continue;
         if (!Array.isArray(run.results)) continue;
         for (var ri = 0; ri < run.results.length && matchedCount < 12; ri++) {
           var res = run.results[ri];
@@ -1522,7 +1622,12 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
 
           var hTime = document.createElement("td");
           hTime.className = "mono";
-          setRFC3339Time(hTime, run.finished_at || run.started_at, false);
+          if (isSkippedOutcome(res.status)) {
+            hTime.textContent = "—";
+            hTime.removeAttribute("title");
+          } else {
+            setRFC3339Time(hTime, run.finished_at || run.started_at, false);
+          }
 
           hRow.appendChild(hTask);
           hRow.appendChild(hTrigger);
@@ -1551,6 +1656,10 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       var m = normLocale(navLangs[n]);
       if (m) {
         initialLang = m;
+        break;
+      }
+      if (typeof navLangs[n] === "string" && navLangs[n].trim()) {
+        initialLang = pickLocale(navLangs[n]);
         break;
       }
     }
@@ -1598,11 +1707,8 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
         applyVisualEffects("normal");
       }
       applyVariables(data.variables);
-      if (typeof data.locale === "string" || typeof data.language === "string") {
-        var nextLang = normLocale(data.locale || data.language);
-        if (nextLang) currentLang = nextLang;
-      }
       root.setAttribute("data-cpamp-plugin-host", "true");
+      applyLocaleHint(data.locale, data.language);
       render();
       revealPage();
       scheduleResize(true);
@@ -1610,25 +1716,15 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     }
 
     if (data.type === "cpamp:plugin-theme" && data.version === 1) {
-      applyTheme(data.theme);
-      if (data.themeAttribute === "dark" || data.themeAttribute === "white") {
-        root.setAttribute("data-theme-attr", data.themeAttribute);
-      }
-      if (data.hostAttribute === "data-cpamp-plugin-host") {
-        root.setAttribute("data-cpamp-plugin-host", "true");
-      }
+      applyThemeMessage(data);
       if (data.visualEffects === "reduced" || data.reducedVisualEffects === true) {
         applyVisualEffects("reduced");
       } else if (data.visualEffects === "normal" || data.reducedVisualEffects === false) {
         applyVisualEffects("normal");
       }
       applyVariables(data.variables);
-      if (typeof data.locale === "string" || typeof data.language === "string") {
-        var themeLang = normLocale(data.locale || data.language);
-        if (themeLang) {
-          currentLang = themeLang;
-          render();
-        }
+      if (applyLocaleHint(data.locale, data.language)) {
+        render();
       }
       revealPage();
       scheduleResize(false);
@@ -1637,8 +1733,8 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
 
     if (data.type === "cpamp:plugin-locale" && data.version === 1) {
       applyDir(data.dir === "rtl" ? "rtl" : "ltr");
-      if (typeof data.locale === "string" || typeof data.language === "string") {
-        var updatedLang = normLocale(data.locale || data.language);
+      if (data.locale !== undefined || data.language !== undefined) {
+        var updatedLang = pickLocale(data.locale !== undefined ? data.locale : data.language);
         if (updatedLang) {
           currentLang = updatedLang;
         }
