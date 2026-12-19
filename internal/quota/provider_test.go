@@ -325,10 +325,11 @@ func TestCNPersonalCreditPackages(t *testing.T) {
 	if len(resp.Summary) != 2 {
 		t.Fatalf("Summary len = %d, want 2 (%+v)", len(resp.Summary), resp.Summary)
 	}
-	if resp.Summary[0].Key != "expiring_7d" || resp.Summary[0].Value != 1050 {
+	if resp.Summary[0].Key != "expiring_7d" || resp.Summary[0].Value != 1050 ||
+		resp.Summary[0].Label != "即将过期(7天)" || resp.Summary[0].Unit != "积分" {
 		t.Errorf("expiring_7d = %+v", resp.Summary[0])
 	}
-	if resp.Summary[1].Key != "active_packages" || resp.Summary[1].Value != 4 {
+	if resp.Summary[1].Key != "active_packages" || resp.Summary[1].Value != 4 || resp.Summary[1].Label != "有效套餐包" {
 		t.Errorf("active_packages = %+v", resp.Summary[1])
 	}
 	if len(resp.Groups) != 1 {
@@ -342,7 +343,7 @@ func TestCNPersonalCreditPackages(t *testing.T) {
 		t.Fatalf("Group 0 buckets = %d, want 5 (%+v)", len(resp.Groups[0].Buckets), resp.Groups[0].Buckets)
 	}
 	overview := resp.Groups[0].Buckets[0]
-	if overview.Window != "Total Credits" {
+	if overview.Window != "总积分" {
 		t.Errorf("overview window = %q", overview.Window)
 	}
 	if overview.RemainingFraction != 1300.0/1600.0 {
@@ -353,7 +354,7 @@ func TestCNPersonalCreditPackages(t *testing.T) {
 	if overview.ResetTime != wantEarliest {
 		t.Errorf("overview ResetTime = %q, want %q", overview.ResetTime, wantEarliest)
 	}
-	if overview.Description != "1300 / 1600 credits" {
+	if overview.Description != "1300 / 1600 积分" {
 		t.Errorf("overview Description = %q", overview.Description)
 	}
 	if _, err := time.Parse(time.RFC3339, overview.ResetTime); err != nil {
@@ -426,28 +427,28 @@ func TestQuotaOptionAMergesDuplicatesAndExcludesDepleted(t *testing.T) {
 	if observedCount != 1 || observed.ActivePackages != 3 || observed.Remaining != 610 {
 		t.Fatalf("observer mismatch: count=%d active=%d remain=%v", observedCount, observed.ActivePackages, observed.Remaining)
 	}
-	if resp.Subscription == nil || resp.Subscription.TierName != "个人体验版" {
-		t.Fatalf("TierName = %+v, want 个人体验版", resp.Subscription)
+	if resp.Subscription == nil || resp.Subscription.TierName != "体验版" {
+		t.Fatalf("TierName = %+v, want 体验版", resp.Subscription)
 	}
 	if len(resp.Groups) != 1 {
 		t.Fatalf("Groups len = %d, want 1", len(resp.Groups))
 	}
-	// Expect Total Credits + 个人体验版 + 个人国内运营裂变包 (2). Depleted 已耗尽独立包 must be excluded.
+	// Expect 总积分 + 体验版 + 个人国内运营裂变包 (2). Depleted 已耗尽独立包 must be excluded.
 	buckets := resp.Groups[0].Buckets
 	if len(buckets) != 3 {
 		t.Fatalf("Buckets len = %d, want 3 (%+v)", len(buckets), buckets)
 	}
-	if buckets[0].Window != "Total Credits" || buckets[0].Description != "610 / 760 credits" {
+	if buckets[0].Window != "总积分" || buckets[0].Description != "610 / 760 积分" {
 		t.Errorf("bucket[0] = %+v", buckets[0])
 	}
 	// Earliest active reset must skip depleted 2026-12-16 23:00 UTC+8 and pick 2026-12-20 00:02 UTC+8 (2026-12-19T16:02:00Z).
 	if buckets[0].ResetTime != "2026-12-19T16:02:00Z" {
 		t.Errorf("overview ResetTime = %q, want 2026-12-19T16:02:00Z", buckets[0].ResetTime)
 	}
-	if buckets[1].Window != "个人体验版" || buckets[1].Description != "500 / 500 credits" || buckets[1].RemainingFraction != 1 {
+	if buckets[1].Window != "体验版" || buckets[1].Description != "500 / 500 积分" || buckets[1].RemainingFraction != 1 {
 		t.Errorf("bucket[1] = %+v", buckets[1])
 	}
-	if buckets[2].Window != "个人国内运营裂变包 (2)" || buckets[2].Description != "110 / 210 credits" {
+	if buckets[2].Window != "个人国内运营裂变包 (2)" || buckets[2].Description != "110 / 210 积分" {
 		t.Errorf("bucket[2] = %+v", buckets[2])
 	}
 	for _, b := range buckets {
@@ -566,6 +567,13 @@ func TestEnterpriseFallbackFinite(t *testing.T) {
 	if !summary.Packages[0].CycleEndTime.Equal(wantEnd) {
 		t.Errorf("CycleEndTime = %v, want %v", summary.Packages[0].CycleEndTime, wantEnd)
 	}
+	if summary.Plan != "企业版" || summary.Packages[0].Name != "企业版" {
+		t.Errorf("Plan/Package = %q / %q, want 企业版", summary.Plan, summary.Packages[0].Name)
+	}
+	resp := buildFetchResponse(summary)
+	if resp.Subscription == nil || resp.Subscription.TierName != "企业版" {
+		t.Errorf("Subscription = %+v, want TierName 企业版", resp.Subscription)
+	}
 }
 
 func TestEnterpriseFallbackUnlimited(t *testing.T) {
@@ -588,8 +596,8 @@ func TestEnterpriseFallbackUnlimited(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchBalance: %v", err)
 	}
-	if summary.Plan != "Enterprise Unlimited" {
-		t.Errorf("Plan = %q, want Enterprise Unlimited", summary.Plan)
+	if summary.Plan != "企业无限版" {
+		t.Errorf("Plan = %q, want 企业无限版", summary.Plan)
 	}
 	if summary.ActivePackages != 1 {
 		t.Errorf("ActivePackages = %d, want 1", summary.ActivePackages)
@@ -604,10 +612,11 @@ func TestEnterpriseFallbackUnlimited(t *testing.T) {
 		t.Errorf("Packages = %+v", summary.Packages)
 	}
 	resp := buildFetchResponse(summary)
-	if resp.Subscription == nil || resp.Subscription.TierName != "Enterprise Unlimited" {
+	if resp.Subscription == nil || resp.Subscription.TierName != "企业无限版" {
 		t.Errorf("Subscription = %+v", resp.Subscription)
 	}
-	if len(resp.Summary) != 1 || resp.Summary[0].Key != "credits_used" || resp.Summary[0].Value != 42.5 {
+	if len(resp.Summary) != 1 || resp.Summary[0].Key != "credits_used" || resp.Summary[0].Value != 42.5 ||
+		resp.Summary[0].Label != "已用积分" || resp.Summary[0].Unit != "积分" {
 		t.Errorf("Summary = %+v", resp.Summary)
 	}
 	if len(resp.Groups) != 1 || len(resp.Groups[0].Buckets) != 1 {
@@ -617,8 +626,11 @@ func TestEnterpriseFallbackUnlimited(t *testing.T) {
 	if overview.RemainingFraction != 1 {
 		t.Errorf("overview RemainingFraction = %v, want 1", overview.RemainingFraction)
 	}
-	if overview.Description != "Unlimited (42.5 credits used)" {
+	if overview.Description != "无限（已用 42.5 积分）" {
 		t.Errorf("overview Description = %q", overview.Description)
+	}
+	if overview.Window != "总积分" {
+		t.Errorf("overview Window = %q, want 总积分", overview.Window)
 	}
 }
 
@@ -720,8 +732,12 @@ func TestEmptyPackagesStillValidResponse(t *testing.T) {
 	if resp.Subscription == nil || resp.Subscription.Plan != "WorkBuddy CN" {
 		t.Errorf("Subscription = %+v", resp.Subscription)
 	}
-	if len(resp.Summary) != 1 || resp.Summary[0].Key != "credits_remaining" {
+	if len(resp.Summary) != 1 || resp.Summary[0].Key != "credits_remaining" ||
+		resp.Summary[0].Label != "剩余积分" || resp.Summary[0].Unit != "积分" {
 		t.Errorf("Summary = %+v, want 1 credits_remaining metric", resp.Summary)
+	}
+	if resp.Subscription.TierName != "无可用积分" {
+		t.Errorf("TierName = %q, want 无可用积分", resp.Subscription.TierName)
 	}
 	if len(resp.Groups) != 1 {
 		t.Fatalf("Groups len = %d, want 1", len(resp.Groups))
@@ -739,7 +755,7 @@ func TestEmptyPackagesStillValidResponse(t *testing.T) {
 	if b.ResetTime != "" {
 		t.Errorf("ResetTime = %q, want empty", b.ResetTime)
 	}
-	if b.Description != "0 / 0 credits" {
+	if b.Window != "总积分" || b.Description != "0 / 0 积分" {
 		t.Errorf("Description = %q", b.Description)
 	}
 }
@@ -883,5 +899,195 @@ func TestAggregatePersonalPackagesSingularCreditGlobalBonus(t *testing.T) {
 	}
 	if summary.ExpiringSoon != 50 {
 		t.Errorf("ExpiringSoon = %v, want 50", summary.ExpiringSoon)
+	}
+}
+
+func TestLocalizedQuotaLabelsBothRegions(t *testing.T) {
+	pkgs := []PackageInfo{
+		{Name: "Buddy AI Free Plan Subscription", Remaining: 50, Total: 100, Used: 50},
+		{Name: "个人免费版", Remaining: 40, Total: 40},
+		{Name: "  bonus pack  ", Remaining: 30, Total: 30},
+		{Name: "Check-in Bonus Credits", Remaining: 20, Total: 20},
+		{Name: "Mystery Pack", Remaining: 10, Total: 10},
+	}
+	wantWindows := []string{"总积分", "免费额度", "免费版", "Mystery Pack", "奖励积分", "签到积分"}
+
+	for _, reg := range []region.Region{region.RegionCN, region.RegionGlobal} {
+		summary := BalanceSummary{
+			Region:         reg,
+			Plan:           planForPackages(reg, pkgs),
+			Packages:       pkgs,
+			Remaining:      150,
+			Used:           50,
+			Total:          200,
+			ActivePackages: len(pkgs),
+			ExpiringSoon:   20,
+		}
+		if summary.Plan != "免费版" {
+			t.Errorf("%s Plan = %q, want 免费版", reg, summary.Plan)
+		}
+		resp := buildFetchResponse(summary)
+		if resp.Subscription == nil || resp.Subscription.TierName != "免费版" {
+			t.Errorf("%s Subscription = %+v, want TierName 免费版", reg, resp.Subscription)
+		}
+		if len(resp.Summary) != 2 {
+			t.Fatalf("%s Summary = %+v, want 2 metrics", reg, resp.Summary)
+		}
+		if resp.Summary[0].Key != "expiring_7d" || resp.Summary[0].Label != "即将过期(7天)" || resp.Summary[0].Unit != "积分" {
+			t.Errorf("%s expiring metric = %+v", reg, resp.Summary[0])
+		}
+		if resp.Summary[1].Key != "active_packages" || resp.Summary[1].Label != "有效套餐包" {
+			t.Errorf("%s active metric = %+v", reg, resp.Summary[1])
+		}
+		if len(resp.Groups) != 1 {
+			t.Fatalf("%s Groups = %+v, want 1 group", reg, resp.Groups)
+		}
+		buckets := resp.Groups[0].Buckets
+		if len(buckets) != len(wantWindows) {
+			t.Fatalf("%s buckets = %+v, want %d buckets", reg, buckets, len(wantWindows))
+		}
+		for i, want := range wantWindows {
+			if buckets[i].Window != want {
+				t.Errorf("%s bucket[%d].Window = %q, want %q", reg, i, buckets[i].Window, want)
+			}
+		}
+		if buckets[0].Description != "150 / 200 积分" {
+			t.Errorf("%s overview Description = %q", reg, buckets[0].Description)
+		}
+		if buckets[1].Description != "50 / 100 积分" {
+			t.Errorf("%s free plan Description = %q", reg, buckets[1].Description)
+		}
+	}
+}
+
+func TestMergeActivePackagesGroupsByRawName(t *testing.T) {
+	pkgs := []PackageInfo{
+		{Name: "Bonus Pack", Remaining: 10, Total: 10},
+		{Name: "Buddy AI Bonus Pack", Remaining: 5, Total: 5},
+		{Name: "奖励积分", Remaining: 20, Total: 20},
+		{Name: "WorkBuddy Mystery Pack", Remaining: 30, Total: 30},
+		{Name: "Mystery Pack", Remaining: 40, Total: 40},
+		{Remaining: 1, Total: 1},
+	}
+	groups := mergeActivePackages(pkgs)
+	if len(groups) != 4 {
+		t.Fatalf("groups = %+v, want 4 distinct raw groups", groups)
+	}
+	byRaw := make(map[string]mergedPackageGroup, len(groups))
+	var fallback *mergedPackageGroup
+	for i := range groups {
+		g := groups[i]
+		if g.DisplayName == "套餐" {
+			fallback = &groups[i]
+			continue
+		}
+		byRaw[g.RawName] = g
+	}
+	bonus, ok := byRaw["Bonus Pack"]
+	if !ok || bonus.DisplayName != "奖励积分" || bonus.ActiveCount != 2 || bonus.Remaining != 15 || bonus.Total != 15 {
+		t.Errorf("Bonus Pack group = %+v", bonus)
+	}
+	chineseBonus, ok := byRaw["奖励积分"]
+	if !ok || chineseBonus.DisplayName != "奖励积分" || chineseBonus.ActiveCount != 1 || chineseBonus.Remaining != 20 {
+		t.Errorf("奖励积分 group = %+v", chineseBonus)
+	}
+	mystery, ok := byRaw["Mystery Pack"]
+	if !ok || mystery.DisplayName != "Mystery Pack" || mystery.ActiveCount != 2 || mystery.Remaining != 70 {
+		t.Errorf("Mystery Pack group = %+v", mystery)
+	}
+	if fallback == nil || fallback.DisplayName != "套餐" || fallback.ActiveCount != 1 {
+		t.Errorf("empty-name fallback group = %+v", fallback)
+	}
+
+	resp := buildFetchResponse(BalanceSummary{
+		Region:         region.RegionCN,
+		Plan:           planForPackages(region.RegionCN, pkgs),
+		Packages:       pkgs,
+		Remaining:      106,
+		Total:          106,
+		ActivePackages: len(pkgs),
+	})
+	buckets := resp.Groups[0].Buckets
+	wantWindows := []string{"总积分", "Mystery Pack (2)", "套餐", "奖励积分", "奖励积分 (2)"}
+	if len(buckets) != len(wantWindows) {
+		t.Fatalf("buckets = %+v, want %d buckets", buckets, len(wantWindows))
+	}
+	for i, want := range wantWindows {
+		if buckets[i].Window != want {
+			t.Errorf("bucket[%d].Window = %q, want %q", i, buckets[i].Window, want)
+		}
+	}
+}
+
+func TestPlanStatesLocalizedForBothRegions(t *testing.T) {
+	pkgs := []PackageInfo{
+		{Name: "Bonus Pack", Remaining: 10, Total: 10},
+		{Name: "Check-in Bonus Credits", Remaining: 10, Total: 10},
+	}
+	for _, reg := range []region.Region{region.RegionCN, region.RegionGlobal} {
+		if got := planForPackages(reg, nil); got != "无可用积分" {
+			t.Errorf("%s empty plan = %q, want 无可用积分", reg, got)
+		}
+		if got := planForPackages(reg, []PackageInfo{{Name: "个人体验版", Remaining: 0, Total: 10}}); got != "积分已耗尽" {
+			t.Errorf("%s depleted plan = %q, want 积分已耗尽", reg, got)
+		}
+		if got := planForPackages(reg, pkgs); got != "个人版" {
+			t.Errorf("%s multi-promo plan = %q, want 个人版", reg, got)
+		}
+		if got := planForPackages(reg, []PackageInfo{{Name: "Bonus Pack", Remaining: 10, Total: 10}}); got != "奖励积分" {
+			t.Errorf("%s single-promo plan = %q, want 奖励积分", reg, got)
+		}
+		cases := map[string]string{
+			"WorkBuddy Free Plan Subscription": "免费版",
+			"个人免费版":                            "免费版",
+			"个人体验版":                            "体验版",
+			"Enterprise Plan":                  "企业版",
+			"Enterprise Unlimited":             "企业无限版",
+			"Custom Unknown Pack":              "Custom Unknown Pack",
+		}
+		for raw, want := range cases {
+			got := planForPackages(reg, []PackageInfo{{Name: raw, Remaining: 10, Total: 10}})
+			if got != want {
+				t.Errorf("%s plan for %q = %q, want %q", reg, raw, got, want)
+			}
+		}
+	}
+}
+
+func TestPlanSelectionDeterministic(t *testing.T) {
+	for _, reg := range []region.Region{region.RegionCN, region.RegionGlobal} {
+		if got := planForPackages(reg, []PackageInfo{{Remaining: 10, Total: 10}}); got != "套餐" {
+			t.Errorf("%s blank active package plan = %q, want 套餐", reg, got)
+		}
+
+		ordered := []PackageInfo{
+			{Name: "Bonus Pack", Remaining: 10, Total: 10},
+			{Name: "Mystery Pack", Remaining: 10, Total: 10},
+			{Name: "个人免费版", Remaining: 10, Total: 10},
+			{Name: "个人体验版", Remaining: 10, Total: 10},
+			{Name: "Enterprise Plan", Remaining: 10, Total: 10},
+		}
+		reversed := make([]PackageInfo, len(ordered))
+		for i := range ordered {
+			reversed[len(ordered)-1-i] = ordered[i]
+		}
+		cases := []struct {
+			pkgs []PackageInfo
+			want string
+		}{
+			{ordered, "企业版"},
+			{reversed, "企业版"},
+			{ordered[:4], "体验版"},
+			{reversed[1:], "体验版"},
+			{ordered[:3], "免费版"},
+			{reversed[2:], "免费版"},
+			{ordered[:2], "Mystery Pack"},
+			{reversed[3:], "Mystery Pack"},
+		}
+		for _, tc := range cases {
+			if got := planForPackages(reg, tc.pkgs); got != tc.want {
+				t.Errorf("%s plan for shuffled packages = %q, want %q", reg, got, tc.want)
+			}
+		}
 	}
 }

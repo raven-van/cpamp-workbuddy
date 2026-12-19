@@ -578,11 +578,11 @@ func aggregateEnterpriseUsage(reg region.Region, data enterpriseUsageData, now t
 	if data.LimitNum < 0 {
 		// -1 (or any negative) marks an unlimited plan allocation.
 		used := math.Max(0, data.Credit)
-		summary.Plan = "Enterprise Unlimited"
+		summary.Plan = "企业无限版"
 		summary.Used = used
 		summary.Unlimited = true
 		summary.Packages = []PackageInfo{{
-			Name:              "Enterprise Unlimited",
+			Name:              "企业无限版",
 			Remaining:         0,
 			Used:              used,
 			Total:             0,
@@ -600,7 +600,7 @@ func aggregateEnterpriseUsage(reg region.Region, data enterpriseUsageData, now t
 	}
 	remain := math.Max(0, total-used)
 	pkg := PackageInfo{
-		Name:              "Enterprise Plan",
+		Name:              "企业版",
 		Remaining:         remain,
 		Used:              used,
 		Total:             total,
@@ -612,7 +612,7 @@ func aggregateEnterpriseUsage(reg region.Region, data enterpriseUsageData, now t
 	summary.Remaining = remain
 	summary.Used = used
 	summary.Total = total
-	summary.Plan = "Enterprise Plan"
+	summary.Plan = "企业版"
 	if isExpiringSoon(cycleEnd, now) {
 		summary.ExpiringSoon = remain
 	}
@@ -694,42 +694,63 @@ func isExpiringSoon(cycleEnd, now time.Time) bool {
 	return !cycleEnd.After(deadline)
 }
 
-func planForPackages(reg region.Region, pkgs []PackageInfo) string {
+func planForPackages(_ region.Region, pkgs []PackageInfo) string {
 	if len(pkgs) == 0 {
-		return "No active credits"
+		return "无可用积分"
 	}
-	var firstActive string
+	const (
+		planRankPromo = iota
+		planRankBlank
+		planRankUnknown
+		planRankFree
+		planRankTrial
+		planRankPaid
+	)
+	bestRank := -1
+	bestLabel := ""
 	distinct := make(map[string]struct{})
 	for _, pkg := range pkgs {
 		if pkg.Remaining <= 0 && !pkg.Unlimited {
 			continue
 		}
-		name := displayPackageName(pkg.Name)
-		if name == "" {
-			continue
-		}
+		name := rawPackageName(pkg.Name)
 		distinct[name] = struct{}{}
-		if firstActive == "" {
-			firstActive = name
+
+		label := "套餐"
+		rank := planRankBlank
+		if name != "" {
+			label = localizePlanName(name)
+			rank = planRankUnknown
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "enterprise plan", "企业版", "enterprise unlimited", "企业无限版":
+				rank = planRankPaid
+			case "个人体验版":
+				rank = planRankTrial
+			case "free plan subscription", "个人免费版":
+				rank = planRankFree
+			default:
+				if isPromoPackageName(name) {
+					rank = planRankPromo
+				}
+			}
 		}
-		if !isPromoPackageName(name) {
-			return name
+		if rank > bestRank || (rank == bestRank && (bestLabel == "" || label < bestLabel)) {
+			bestRank = rank
+			bestLabel = label
 		}
 	}
 	if len(distinct) == 0 {
-		return "Credits exhausted"
+		return "积分已耗尽"
 	}
-	if len(distinct) == 1 && firstActive != "" {
-		return firstActive
+	if bestRank > planRankPromo || len(distinct) == 1 {
+		return bestLabel
 	}
-	if reg == region.RegionCN {
-		return "个人版"
-	}
-	return "Personal"
+	return "个人版"
 }
 
-// displayPackageName trims redundant vendor prefixes so CPAMP cards stay crisp.
-func displayPackageName(raw string) string {
+// rawPackageName trims redundant vendor prefixes while preserving the raw
+// upstream package identity used for grouping.
+func rawPackageName(raw string) string {
 	name := strings.TrimSpace(raw)
 	for _, prefix := range []string{"Buddy AI ", "Buddy AI", "WorkBuddy ", "CodeBuddy "} {
 		if strings.HasPrefix(name, prefix) {
@@ -739,6 +760,47 @@ func displayPackageName(raw string) string {
 		}
 	}
 	return name
+}
+
+// localizePackageDisplay maps known upstream package names to concise Chinese
+// bucket labels. Unknown names are preserved unchanged.
+func localizePackageDisplay(raw string) string {
+	name := strings.TrimSpace(raw)
+	switch strings.ToLower(name) {
+	case "free plan subscription":
+		return "免费额度"
+	case "bonus pack":
+		return "奖励积分"
+	case "check-in bonus credits":
+		return "签到积分"
+	case "个人免费版":
+		return "免费版"
+	case "个人体验版":
+		return "体验版"
+	case "enterprise plan", "企业版":
+		return "企业版"
+	case "enterprise unlimited", "企业无限版":
+		return "企业无限版"
+	default:
+		return name
+	}
+}
+
+// localizePlanName maps known raw package names to concise Chinese plan names.
+func localizePlanName(raw string) string {
+	name := rawPackageName(raw)
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "free plan subscription", "个人免费版":
+		return "免费版"
+	case "个人体验版":
+		return "体验版"
+	case "enterprise plan", "企业版":
+		return "企业版"
+	case "enterprise unlimited", "企业无限版":
+		return "企业无限版"
+	default:
+		return localizePackageDisplay(name)
+	}
 }
 
 func isPromoPackageName(name string) bool {
@@ -783,6 +845,7 @@ func nonEmpty(values ...string) string {
 const maxMergedPackageBuckets = 6
 
 type mergedPackageGroup struct {
+	RawName           string
 	DisplayName       string
 	Remaining         float64
 	Used              float64
@@ -792,23 +855,27 @@ type mergedPackageGroup struct {
 	Promo             bool
 }
 
-// mergeActivePackages collapses packages sharing the same cleaned display name
-// into one bucket and excludes fully depleted groups (Remaining <= 0) so CPAMP
-// does not flood the UI or flag healthy accounts as rate-limited.
+// mergeActivePackages groups packages by raw upstream package name, localizes
+// only the display label, and excludes fully depleted groups (Remaining <= 0)
+// so CPAMP does not flood the UI or flag healthy accounts as rate-limited.
 func mergeActivePackages(pkgs []PackageInfo) []mergedPackageGroup {
 	byName := make(map[string]*mergedPackageGroup)
 	for _, pkg := range pkgs {
-		name := displayPackageName(pkg.Name)
-		if name == "" {
-			name = "Package"
+		rawName := rawPackageName(pkg.Name)
+		key := rawName
+		displayName := localizePackageDisplay(rawName)
+		if rawName == "" {
+			key = "\x00package"
+			displayName = "套餐"
 		}
-		g, ok := byName[name]
+		g, ok := byName[key]
 		if !ok {
 			g = &mergedPackageGroup{
-				DisplayName: name,
-				Promo:       isPromoPackageName(name),
+				RawName:     key,
+				DisplayName: displayName,
+				Promo:       isPromoPackageName(rawName),
 			}
-			byName[name] = g
+			byName[key] = g
 		}
 		g.Remaining += pkg.Remaining
 		g.Used += pkg.Used
@@ -835,7 +902,10 @@ func mergeActivePackages(pkgs []PackageInfo) []mergedPackageGroup {
 		if out[i].Remaining != out[j].Remaining {
 			return out[i].Remaining > out[j].Remaining
 		}
-		return out[i].DisplayName < out[j].DisplayName
+		if out[i].DisplayName != out[j].DisplayName {
+			return out[i].DisplayName < out[j].DisplayName
+		}
+		return out[i].RawName < out[j].RawName
 	})
 	if len(out) > maxMergedPackageBuckets {
 		out = out[:maxMergedPackageBuckets]
@@ -858,7 +928,7 @@ func formatCreditsNumber(v float64) string {
 }
 
 func formatCreditsPair(remaining, total float64) string {
-	return fmt.Sprintf("%s / %s credits", formatCreditsNumber(remaining), formatCreditsNumber(total))
+	return fmt.Sprintf("%s / %s 积分", formatCreditsNumber(remaining), formatCreditsNumber(total))
 }
 
 // buildFetchResponse maps a BalanceSummary onto CPAMP v2's generic quota payload.
@@ -877,16 +947,16 @@ func buildFetchResponse(summary BalanceSummary) pluginapi.QuotaFetchResponse {
 	if summary.ExpiringSoon > 0 {
 		resp.Summary = append(resp.Summary, pluginapi.QuotaMetric{
 			Key:    "expiring_7d",
-			Label:  "Expiring (7d)",
+			Label:  "即将过期(7天)",
 			Value:  math.Round(summary.ExpiringSoon*100) / 100,
-			Unit:   "credits",
+			Unit:   "积分",
 			Format: "number",
 		})
 	}
 	if summary.ActivePackages > 0 && !summary.Unlimited {
 		resp.Summary = append(resp.Summary, pluginapi.QuotaMetric{
 			Key:    "active_packages",
-			Label:  "Active Packages",
+			Label:  "有效套餐包",
 			Value:  float64(summary.ActivePackages),
 			Format: "number",
 		})
@@ -895,31 +965,31 @@ func buildFetchResponse(summary BalanceSummary) pluginapi.QuotaFetchResponse {
 		if summary.Unlimited {
 			resp.Summary = append(resp.Summary, pluginapi.QuotaMetric{
 				Key:    "credits_used",
-				Label:  "Used Credits",
+				Label:  "已用积分",
 				Value:  math.Round(summary.Used*100) / 100,
-				Unit:   "credits",
+				Unit:   "积分",
 				Format: "number",
 			})
 		} else {
 			resp.Summary = append(resp.Summary, pluginapi.QuotaMetric{
 				Key:    "credits_remaining",
-				Label:  "Remaining Credits",
+				Label:  "剩余积分",
 				Value:  math.Round(summary.Remaining*100) / 100,
-				Unit:   "credits",
+				Unit:   "积分",
 				Format: "number",
 			})
 		}
 	}
 
 	overview := pluginapi.QuotaBucket{
-		Window:            "Total Credits",
+		Window:            "总积分",
 		RemainingFraction: fraction(summary.Remaining, summary.Total),
 		ResetTime:         earliestActiveResetRFC3339(summary.Packages),
 		Description:       formatCreditsPair(summary.Remaining, summary.Total),
 	}
 	if summary.Unlimited {
 		overview.RemainingFraction = 1
-		overview.Description = fmt.Sprintf("Unlimited (%s credits used)", formatCreditsNumber(summary.Used))
+		overview.Description = fmt.Sprintf("无限（已用 %s 积分）", formatCreditsNumber(summary.Used))
 	}
 
 	buckets := []pluginapi.QuotaBucket{overview}

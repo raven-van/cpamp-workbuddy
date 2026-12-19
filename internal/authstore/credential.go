@@ -271,7 +271,7 @@ func (c Credential) Label() string {
 	if name == "" {
 		name = "account"
 	}
-	return fmt.Sprintf("%s (%s)", name, strings.ToUpper(string(c.RegionEnum())))
+	return name
 }
 
 // MaskedUID returns a redacted UID suitable for UI/logs.

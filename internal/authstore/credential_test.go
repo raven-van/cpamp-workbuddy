@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -365,7 +366,7 @@ func TestToAuthData(t *testing.T) {
 	if data.ID != "workbuddy-global-uid-gl.json" || data.FileName != data.ID {
 		t.Errorf("ID/FileName = %q / %q", data.ID, data.FileName)
 	}
-	if data.Label != "Global User (GLOBAL)" {
+	if data.Label != "Global User" {
 		t.Errorf("Label = %q", data.Label)
 	}
 	if !data.Disabled {
@@ -549,11 +550,25 @@ func TestMaskedUIDAndLabel(t *testing.T) {
 	if got := (Credential{UID: "short"}).MaskedUID(); got != "short" {
 		t.Errorf("short MaskedUID = %q", got)
 	}
-	if got := long.Label(); got != "Alice (CN)" {
+	if got := long.Label(); got != "Alice" {
 		t.Errorf("Label = %q", got)
 	}
-	if got := (Credential{Type: region.ProviderGlobal, UID: "uid-gl"}).Label(); got != "uid-gl (GLOBAL)" {
+	if got := (Credential{Type: region.ProviderGlobal, UID: "uid-gl"}).Label(); got != "uid-gl" {
 		t.Errorf("fallback Label = %q", got)
+	}
+	// Custom nicknames are preserved verbatim, including parentheses or
+	// region-like suffixes that a user may deliberately include.
+	for _, nickname := range []string{"Alice (CN)", "Ops (GLOBAL)", "  Bob  "} {
+		cred := Credential{Type: region.ProviderCN, UID: "uid-1", Nickname: nickname}
+		if got, want := cred.Label(), strings.TrimSpace(nickname); got != want {
+			t.Errorf("Label with nickname %q = %q, want %q", nickname, got, want)
+		}
+	}
+	if got := (Credential{Type: region.ProviderCN, UID: "  uid-trim  "}).Label(); got != "uid-trim" {
+		t.Errorf("trimmed fallback Label = %q, want uid-trim", got)
+	}
+	if got := (Credential{Type: region.ProviderCN}).Label(); got != "account" {
+		t.Errorf("empty Label = %q, want account", got)
 	}
 	// Multi-byte UTF-8 UIDs must be masked on rune boundaries, not bytes.
 	multi := Credential{UID: "用户标识码123456"}
