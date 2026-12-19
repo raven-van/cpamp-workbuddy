@@ -305,7 +305,7 @@ func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 		t.Fatalf("quota.fetch across C-ABI failed: %+v %s", qEnv.Error, string(qEnv.Result))
 	}
 
-	// 6. management.register + SSR HTML status page
+	// 6. management.register + removed standalone status resource + manifest/account tab
 	mRegEnv := callLoadedPlugin(t, loaded, pluginabi.MethodManagementRegister, pluginapi.ManagementRegistrationRequest{
 		BasePath:         "/v0/management",
 		ResourceBasePath: "/v0/resource/plugins/workbuddy",
@@ -318,14 +318,14 @@ func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 		"Path":   "/v0/resource/plugins/workbuddy/status",
 	})
 	if !htmlEnv.OK {
-		t.Fatalf("management.handle status page failed: %+v", htmlEnv.Error)
+		t.Fatalf("management.handle removed status resource failed: %+v", htmlEnv.Error)
 	}
 	var mResp pluginapi.ManagementResponse
 	if err := json.Unmarshal(htmlEnv.Result, &mResp); err != nil {
 		t.Fatalf("decode management response: %v", err)
 	}
-	if mResp.StatusCode != http.StatusOK || !strings.Contains(string(mResp.Body), "cpamp:plugin-theme") {
-		t.Fatalf("unexpected SSR HTML response: status=%d", mResp.StatusCode)
+	if mResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("removed standalone status resource status = %d, want 404", mResp.StatusCode)
 	}
 
 	// CPAMP v2 Tier 2 manifest across the real compiled .so C-ABI boundary.

@@ -159,8 +159,8 @@ func buildManifest(pluginID string) extensionManifest {
 				Providers: []string{region.ProviderCN, region.ProviderGlobal},
 				Label: map[string]string{
 					"en":    "WorkBuddy",
-					"zh-CN": "WorkBuddy 状态",
-					"zh-TW": "WorkBuddy 狀態",
+					"zh-CN": "WorkBuddy",
+					"zh-TW": "WorkBuddy",
 				},
 				Entry: resourceBase + "/account-tab.html",
 				Order: 10,

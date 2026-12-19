@@ -486,7 +486,7 @@ func TestRPCIdentifiersModelsExecutorQuotaManagement(t *testing.T) {
 	if abiErr != nil {
 		t.Fatalf("management.register failed: %+v", abiErr)
 	}
-	if len(mgmtReg.Routes) != 9 || len(mgmtReg.Resources) != 3 {
+	if len(mgmtReg.Routes) != 9 || len(mgmtReg.Resources) != 2 {
 		t.Fatalf("unexpected management.register: routes=%d resources=%d", len(mgmtReg.Routes), len(mgmtReg.Resources))
 	}
 	foundManifestRoute := false
@@ -503,8 +503,8 @@ func TestRPCIdentifiersModelsExecutorQuotaManagement(t *testing.T) {
 	for _, res := range mgmtReg.Resources {
 		resourceMenus[res.Path] = res.Menu
 	}
-	if resourceMenus["/status"] == "" {
-		t.Fatalf("expected non-empty Menu for /status resource, got %+v", resourceMenus)
+	if _, ok := resourceMenus["/status"]; ok {
+		t.Fatalf("standalone /status resource must not be registered: %+v", resourceMenus)
 	}
 	if menu, ok := resourceMenus["/logo.svg"]; !ok || menu != "" {
 		t.Fatalf("expected /logo.svg resource with empty Menu, got ok=%v menu=%q", ok, menu)
@@ -599,7 +599,8 @@ func TestRPCIdentifiersModelsExecutorQuotaManagement(t *testing.T) {
 		t.Fatalf("unexpected logo.svg content")
 	}
 
-	// management.handle JSON status & SSR HTML status page.
+	// management.handle JSON status remains available; the standalone HTML
+	// status resource was removed.
 	statusResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
 		"Method": http.MethodGet,
 		"Path":   "/v0/management/wb-custom/status",
@@ -608,26 +609,12 @@ func TestRPCIdentifiersModelsExecutorQuotaManagement(t *testing.T) {
 		t.Fatalf("management status failed: %+v err=%+v", statusResp, abiErr)
 	}
 
-	htmlResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
+	removedResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
 		"Method": http.MethodGet,
 		"Path":   "/v0/resource/plugins/wb-custom/status",
 	})
-	if abiErr != nil || htmlResp.StatusCode != http.StatusOK {
-		t.Fatalf("resource status page failed: %+v err=%+v", htmlResp, abiErr)
-	}
-	htmlBody := string(htmlResp.Body)
-	for _, want := range []string{
-		"cpamp:plugin-theme",
-		`data-cpamp-ui="native"`,
-		"cpamp:plugin-host-context",
-		"cpamp:plugin-ready",
-	} {
-		if !strings.Contains(htmlBody, want) {
-			t.Fatalf("SSR HTML missing %q", want)
-		}
-	}
-	if strings.Contains(htmlBody, "at-cn-secret") {
-		t.Fatal("SSR HTML leaked raw access token")
+	if abiErr != nil || removedResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("standalone status resource status = %d err=%+v, want 404", removedResp.StatusCode, abiErr)
 	}
 
 	// Unknown method returns unknown_method error envelope.

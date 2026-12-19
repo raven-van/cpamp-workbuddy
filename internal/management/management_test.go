@@ -176,33 +176,28 @@ func TestRegisterManagementCustomPluginID(t *testing.T) {
 		}
 	}
 
-	if len(resp.Resources) != 3 {
-		t.Fatalf("Resources count = %d, want 3", len(resp.Resources))
+	if len(resp.Resources) != 2 {
+		t.Fatalf("Resources count = %d, want 2", len(resp.Resources))
 	}
-	res := resp.Resources[0]
-	if res.Path != "/status" {
-		t.Fatalf("resource path = %q, want /status", res.Path)
+	for _, res := range resp.Resources {
+		if res.Path == "/status" {
+			t.Fatalf("standalone /status resource must not be registered: %+v", res)
+		}
+		if res.Handler == nil {
+			t.Fatalf("resource %q handler is nil", res.Path)
+		}
 	}
-	if strings.TrimSpace(res.Menu) == "" {
-		t.Fatalf("resource Menu must be non-empty")
-	}
-	if strings.ContainsAny(res.Description, "&\"'<>") {
-		t.Fatalf("resource Description contains HTML-escaped characters: %q", res.Description)
-	}
-	if res.Handler == nil {
-		t.Fatalf("resource handler is nil")
-	}
-	logoRes := resp.Resources[1]
-	if logoRes.Path != "/logo.svg" || logoRes.Menu != "" || logoRes.Description != "" || logoRes.Handler == nil {
+	logoRes := resp.Resources[0]
+	if logoRes.Path != "/logo.svg" || logoRes.Menu != "" || logoRes.Description != "" {
 		t.Fatalf("unexpected logo resource route: %+v", logoRes)
 	}
-	accountTabRes := resp.Resources[2]
-	if accountTabRes.Path != "/account-tab.html" || accountTabRes.Menu != "" || accountTabRes.Description != "" || accountTabRes.Handler == nil {
+	accountTabRes := resp.Resources[1]
+	if accountTabRes.Path != "/account-tab.html" || accountTabRes.Menu != "" || accountTabRes.Description != "" {
 		t.Fatalf("unexpected account-tab resource route: %+v", accountTabRes)
 	}
 }
 
-func TestLogoResourceRouteAndLocaleSSR(t *testing.T) {
+func TestLogoResourceRouteAndStatusRemoved(t *testing.T) {
 	h, _ := newTestHandler()
 	_, _ = h.RegisterManagement(context.Background(), pluginapi.ManagementRegistrationRequest{
 		ResourceBasePath: "/v0/resource/plugins/workbuddy",
@@ -225,19 +220,16 @@ func TestLogoResourceRouteAndLocaleSSR(t *testing.T) {
 		t.Fatalf("unexpected logo SVG body")
 	}
 
-	zhResp, err := h.HandleManagement(context.Background(), pluginapi.ManagementRequest{
+	statusResp, err := h.HandleManagement(context.Background(), pluginapi.ManagementRequest{
 		Method:  http.MethodGet,
 		Path:    "/v0/resource/plugins/workbuddy/status",
 		Headers: http.Header{"Accept-Language": []string{"zh-CN,zh;q=0.9,en;q=0.8"}},
 	})
-	if err != nil || zhResp.StatusCode != http.StatusOK {
-		t.Fatalf("status zh-CN failed: status=%d err=%v", zhResp.StatusCode, err)
+	if err != nil {
+		t.Fatalf("HandleManagement(/status) error = %v", err)
 	}
-	if !strings.Contains(string(zhResp.Body), `<html lang="zh-CN"`) {
-		t.Fatalf("expected zh-CN lang attribute in SSR status page")
-	}
-	if !strings.Contains(string(zhResp.Body), `cpamp:plugin-locale`) {
-		t.Fatalf("expected forward-compatible cpamp:plugin-locale listener")
+	if statusResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("standalone status resource status = %d, want 404", statusResp.StatusCode)
 	}
 }
 
@@ -426,111 +418,6 @@ func TestHandleManagementFallbackPluginID(t *testing.T) {
 	}
 }
 
-func TestStatusResourcePage(t *testing.T) {
-	h, backend := newTestHandler()
-	registerCustom(t, h)
-
-	// Inject malicious HTML into label, disabled reason, and error to verify escaping.
-	backend.accounts[0].Label = `<script>alert("xss-label")</script>`
-	backend.accounts[1].DisabledReason = `<img src=x onerror=alert(1)>`
-	backend.history[0].Error = `<b onmouseover="evil()">boom</b>`
-
-	resp := handle(t, h, http.MethodGet, "/v0/resource/plugins/workbuddy-custom/status", nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	if ct := resp.Headers.Get("Content-Type"); ct != "text/html; charset=utf-8" {
-		t.Fatalf("Content-Type = %q, want text/html; charset=utf-8", ct)
-	}
-	body := string(resp.Body)
-
-	// Rendered CN & Global account data + history.
-	for _, want := range []string{
-		"WorkBuddy Status",
-		"workbuddy-custom",
-		"v1.2.3",
-		"Global Primary",
-		"u***1",
-		"g***2",
-		"CN",
-		"GLOBAL",
-		"checkin",
-		"manual",
-		"123.45",
-		"Disabled",
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("status page missing %q", want)
-		}
-	}
-
-	// Malicious HTML must be escaped, never emitted verbatim.
-	for _, raw := range []string{
-		`<script>alert("xss-label")</script>`,
-		`<img src=x onerror=alert(1)>`,
-		`<b onmouseover="evil()">boom</b>`,
-	} {
-		if strings.Contains(body, raw) {
-			t.Fatalf("status page contains unescaped HTML: %q", raw)
-		}
-	}
-	// And the escaped forms must be present so the check above is not vacuous.
-	for _, escaped := range []string{
-		"&lt;script&gt;",
-		"&lt;img src=x onerror=alert(1)&gt;",
-		"&lt;b onmouseover=&#34;evil()&#34;&gt;boom&lt;/b&gt;",
-	} {
-		if !strings.Contains(body, escaped) {
-			t.Fatalf("status page missing escaped rendering %q", escaped)
-		}
-	}
-
-	// cpamp:plugin-theme version 1 listener.
-	for _, want := range []string{
-		"cpamp:plugin-theme",
-		`msg.version !== 1`,
-		"themeAttribute",
-		"hostAttribute",
-		"variables",
-		"addEventListener(\"message\"",
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("status page missing theme listener token %q", want)
-		}
-	}
-
-	// Opaque-origin sandbox compatibility: forbidden strings must be absent.
-	for _, forbidden := range []string{
-		"localStorage",
-		"sessionStorage",
-		"document.cookie",
-		"fetch(",
-		"XMLHttpRequest",
-		"/v0/management/",
-	} {
-		if strings.Contains(body, forbidden) {
-			t.Fatalf("status page contains forbidden token %q", forbidden)
-		}
-	}
-
-	// No external CDN assets.
-	for _, forbidden := range []string{"<link", "<script src", "<img src", "https://", "http://"} {
-		if strings.Contains(body, forbidden) {
-			t.Fatalf("status page contains external asset reference %q", forbidden)
-		}
-	}
-}
-
-func TestStatusResourcePageMethodNotAllowed(t *testing.T) {
-	h, _ := newTestHandler()
-	registerCustom(t, h)
-
-	resp := handle(t, h, http.MethodPost, "/v0/resource/plugins/workbuddy-custom/status", nil)
-	if resp.StatusCode != http.StatusMethodNotAllowed {
-		t.Fatalf("status = %d, want 405", resp.StatusCode)
-	}
-}
-
 func TestHandleManagementMethodNotAllowed(t *testing.T) {
 	h, _ := newTestHandler()
 	registerCustom(t, h)
@@ -572,39 +459,6 @@ func TestHandleManagementSchedulerStoppedMessage(t *testing.T) {
 	}
 	if !strings.Contains(string(resp.Body), "scheduler stopped") {
 		t.Fatalf("503 body missing scheduler stopped message: %s", resp.Body)
-	}
-}
-
-func TestStatusResourcePageNilBackendReturnsServiceUnavailable(t *testing.T) {
-	h := New(nil)
-
-	resp := handle(t, h, http.MethodGet, "/v0/resource/plugins/workbuddy/status", nil)
-	if resp.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d, want 503; body=%s", resp.StatusCode, resp.Body)
-	}
-}
-
-func TestStatusResourcePageThemeMessageHardening(t *testing.T) {
-	h, _ := newTestHandler()
-	registerCustom(t, h)
-
-	resp := handle(t, h, http.MethodGet, "/v0/resource/plugins/workbuddy-custom/status", nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	body := string(resp.Body)
-	for _, want := range []string{
-		`event.source !== window.parent`,
-		`msg.hostAttribute === "data-cpamp-plugin-host"`,
-		`msg.themeAttribute === "dark" || msg.themeAttribute === "white"`,
-		`/^--[a-zA-Z0-9_-]+$/`,
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("status page script missing hardening token %q", want)
-		}
-	}
-	if strings.Contains(body, `k.indexOf("--") === 0`) {
-		t.Fatal("status page script still uses loose CSS variable prefix check")
 	}
 }
 
@@ -922,6 +776,15 @@ func TestManifestEndpointAndConstraints(t *testing.T) {
 		}
 	}
 	assertManifestStringMap(t, "drawerTabs[0].label", tab["label"], 32)
+	tabLabel, ok := tab["label"].(map[string]any)
+	if !ok {
+		t.Fatalf("drawerTabs[0].label is not an object: %T", tab["label"])
+	}
+	for _, code := range []string{"en", "zh-CN", "zh-TW"} {
+		if got, _ := tabLabel[code].(string); got != "WorkBuddy" {
+			t.Fatalf("drawerTabs[0].label[%q] = %q, want WorkBuddy", code, got)
+		}
+	}
 
 	entry, _ := tab["entry"].(string)
 	wantEntry := resourceBase + "account-tab.html"
@@ -1017,93 +880,6 @@ func TestManifestEndpointAndConstraints(t *testing.T) {
 	})
 }
 
-func TestStatusResourcePageTier2NativeKitAndBridge(t *testing.T) {
-	h, _ := newTestHandler()
-	registerCustom(t, h)
-
-	resp := handle(t, h, http.MethodGet, "/v0/resource/plugins/workbuddy-custom/status", nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	body := string(resp.Body)
-
-	// Native UI shell declaration and embedding contract.
-	for _, want := range []string{
-		`<html lang="en" data-cpamp-ui="native" data-cpamp-shell="contained"`,
-		"background: transparent",
-		`data-visual-effects="reduced"`,
-		"--glass-backdrop-filter: none",
-		"--app-surface-strong",
-		"cpamp-page",
-		"cpamp-card",
-		"cpamp-badge",
-		"cpamp-btn",
-		"cpamp:plugin-ready",
-		"cpamp:plugin-host-context",
-		"cpamp:plugin-theme",
-		"cpamp:plugin-locale",
-		"event.origin !== HOST_ORIGIN",
-		"event.source !== window.parent",
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("status page missing Tier 2 token %q", want)
-		}
-	}
-	// Direction application is part of the locale/host bridge.
-	if !strings.Contains(body, "dir") {
-		t.Fatal("status page missing dir direction handling")
-	}
-
-	// Locale SSR.
-	for _, tc := range []struct {
-		name       string
-		headers    http.Header
-		query      url.Values
-		wantPrefix string
-	}{
-		{name: "accept_language_zh_cn", headers: http.Header{"Accept-Language": []string{"zh-CN,zh;q=0.9"}}, wantPrefix: `<html lang="zh-CN"`},
-		{name: "accept_language_zh_tw", headers: http.Header{"Accept-Language": []string{"zh-TW,zh;q=0.9"}}, wantPrefix: `<html lang="zh-TW"`},
-		{name: "query_zh_tw", query: url.Values{"lang": {"zh-TW"}}, wantPrefix: `<html lang="zh-TW"`},
-		{name: "query_zh_cn", query: url.Values{"lang": {"zh-CN"}}, wantPrefix: `<html lang="zh-CN"`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r, err := h.HandleManagement(context.Background(), pluginapi.ManagementRequest{
-				Method:  http.MethodGet,
-				Path:    "/v0/resource/plugins/workbuddy-custom/status",
-				Headers: tc.headers,
-				Query:   tc.query,
-			})
-			if err != nil || r.StatusCode != http.StatusOK {
-				t.Fatalf("status request failed: status=%d err=%v", r.StatusCode, err)
-			}
-			if !strings.Contains(string(r.Body), tc.wantPrefix) {
-				t.Fatalf("status page missing %q", tc.wantPrefix)
-			}
-		})
-	}
-
-	// Opaque-origin sandbox compatibility: zero storage/network/external asset
-	// references in the rendered output.
-	for _, forbidden := range []string{
-		"localStorage",
-		"sessionStorage",
-		"document.cookie",
-		"fetch(",
-		"XMLHttpRequest",
-		"/v0/management/",
-		"/v8/management/",
-		"<link",
-		"<script src",
-		"<img src",
-		"https://",
-		"http://",
-	} {
-		if strings.Contains(body, forbidden) {
-			t.Fatalf("status page contains forbidden token %q", forbidden)
-		}
-	}
-}
-
 // extractEmbeddedSnapshot pulls the raw JS value assigned to
 // `var WB_SNAPSHOT = ...;` out of a rendered account-tab page.
 func extractEmbeddedSnapshot(t *testing.T, body string) string {
@@ -1130,6 +906,8 @@ func TestAccountTabResourcePage(t *testing.T) {
 	h, backend := newTestHandler()
 	registerCustom(t, h)
 
+	updatedAt := time.Date(2026, 12, 16, 9, 30, 0, 0, time.UTC)
+	backend.accounts[0].BalanceUpdatedAt = &updatedAt
 	backend.accounts[0].Label = xssScriptImg
 	backend.accounts[1].DisabledReason = xssScript
 	backend.history[0].AccountResults[0].Message = xssScriptImg
@@ -1146,14 +924,20 @@ func TestAccountTabResourcePage(t *testing.T) {
 	}
 	body := string(resp.Body)
 
-	// Native CPAMP UI kit, transparent embedded canvas, and reduced effects.
+	// Native CPAMP rc.1 drawer kit, transparent canvas, flat sections, reduced effects.
 	for _, want := range []string{
 		`data-cpamp-ui="native"`,
 		`data-cpamp-shell="contained"`,
 		"cpamp-page",
-		"cpamp-card",
-		"cpamp-badge",
+		"cpamp-drawer-section",
+		"cpamp-drawer-kv",
+		"cpamp-table",
 		"cpamp-btn",
+		"cpamp-btn-secondary",
+		"cpamp-btn-sm",
+		"cpamp-badge",
+		"cpamp-badge-info",
+		"cpamp-empty-state",
 		"background: transparent",
 		`data-visual-effects="reduced"`,
 		"--app-surface-strong",
@@ -1162,8 +946,48 @@ func TestAccountTabResourcePage(t *testing.T) {
 			t.Fatalf("account tab missing native kit token %q", want)
 		}
 	}
+	// No nested cards or duplicate header/logo/footer/actions removed by the redesign.
+	for _, forbidden := range []string{
+		"cpamp-card",
+		"wb-logo",
+		"<svg",
+		"wb-foot",
+		"wb-btn-quota",
+		"wb-btn-models",
+		"open-tab",
+		"action.quota",
+		"action.models",
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("account tab still contains removed UI token %q", forbidden)
+		}
+	}
 
-	// Tier 2 drawer bridge protocol tokens.
+	// Required compact credits surface and localized task/schedule copy.
+	for _, want := range []string{
+		`id="wb-val-uid"`,
+		`id="wb-val-expiry"`,
+		`id="wb-credits-remaining"`,
+		`id="wb-credits-total"`,
+		`id="wb-active-packages"`,
+		`id="wb-balance-updated"`,
+		`id="wb-schedule-body"`,
+		`id="wb-history-body"`,
+		`id="wb-history-empty"`,
+		`"task.checkin": "每日签到"`,
+		`"task.balanceSync": "余额同步"`,
+		`"task.keepalive": "令牌保活"`,
+		`"task.activity": "活跃心跳"`,
+		`"task.travel": "伙伴漫游"`,
+		`"time.today": "今天"`,
+		`"time.tomorrow": "明天"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("account tab missing required UI contract token %q", want)
+		}
+	}
+
+	// Tier 2 drawer bridge protocol and action guards.
 	for _, want := range []string{
 		"cpamp:plugin-ready",
 		"cpamp:plugin-host-context",
@@ -1174,17 +998,12 @@ func TestAccountTabResourcePage(t *testing.T) {
 		"channelToken",
 		"selectionKey",
 		"refresh-account",
-		"open-tab",
-		`"quota"`,
-		`"models"`,
 		"start-reauth",
 		"runtimeOnly",
 		"120",
 		"4000",
 		"event.origin !== HOST_ORIGIN",
 		"event.source !== window.parent",
-		"sched.runtimeOnly",
-		"(!targetIdx || !res.auth_index)",
 		`!/url\s*\(/i.test(v)`,
 	} {
 		if !strings.Contains(body, want) {
@@ -1199,24 +1018,20 @@ func TestAccountTabResourcePage(t *testing.T) {
 	// Raw XSS payloads (including HTML comment open inside script) never appear verbatim.
 	for _, raw := range []string{
 		`</script><!--<img`,
-		`</script>`,
 		`<img src=x onerror=alert(1)>`,
 		`<script>alert("xss")</script>`,
 	} {
-		if raw == `</script>` {
-			// Ensure only the two structural closing tags of our own inline scripts exist.
-			if got := strings.Count(body, raw); got != 2 {
-				t.Fatalf("account tab </script> tag count = %d, want 2", got)
-			}
-			continue
-		}
 		if strings.Contains(body, raw) {
 			t.Fatalf("account tab contains unescaped XSS payload %q", raw)
 		}
 	}
+	// Only the two structural closing tags of our own inline scripts exist.
+	if got := strings.Count(body, `</script>`); got != 2 {
+		t.Fatalf("account tab </script> tag count = %d, want 2", got)
+	}
 
 	// The embedded snapshot must still decode cleanly with the XSS strings
-	// intact as plain JSON data.
+	// intact as plain JSON data, preserving server timestamps.
 	snapshotJSON := extractEmbeddedSnapshot(t, body)
 	var snap accountTabSnapshot
 	if err := json.Unmarshal([]byte(snapshotJSON), &snap); err != nil {
@@ -1231,6 +1046,9 @@ func TestAccountTabResourcePage(t *testing.T) {
 	if snap.Accounts[0].Label != xssScriptImg {
 		t.Fatalf("snapshot accounts[0].label = %q, want XSS string intact", snap.Accounts[0].Label)
 	}
+	if snap.Accounts[0].BalanceUpdatedAt != updatedAt.Format(time.RFC3339) {
+		t.Fatalf("snapshot balance_updated_at = %q, want %q", snap.Accounts[0].BalanceUpdatedAt, updatedAt.Format(time.RFC3339))
+	}
 	if snap.Accounts[1].DisabledReason != xssScript {
 		t.Fatalf("snapshot accounts[1].disabled_reason = %q, want XSS string intact", snap.Accounts[1].DisabledReason)
 	}
@@ -1242,6 +1060,9 @@ func TestAccountTabResourcePage(t *testing.T) {
 	}
 	if len(snap.NextRuns) != 1 || snap.NextRuns[TaskCheckin] == "" {
 		t.Fatalf("snapshot next_runs = %+v, want one checkin entry", snap.NextRuns)
+	}
+	if _, err := time.Parse(time.RFC3339, snap.NextRuns[TaskCheckin]); err != nil {
+		t.Fatalf("snapshot next_runs[checkin] = %q is not preserved RFC3339: %v", snap.NextRuns[TaskCheckin], err)
 	}
 	if len(snap.History) != 1 {
 		t.Fatalf("snapshot history length = %d, want 1", len(snap.History))

@@ -1,5 +1,5 @@
-// Package management implements the CPA v8 ManagementAPI endpoints and the
-// CPAMP v2 sandboxed SSR status resource page for the WorkBuddy plugin.
+// Package management implements the CPA v8 ManagementAPI endpoints, the
+// WorkBuddy logo resource, and the CPAMP v2 account-detail drawer tab.
 package management
 
 import (
@@ -55,7 +55,7 @@ const (
 )
 
 // AccountView describes a single discovered WorkBuddy account for management
-// and status page rendering. Raw tokens are never represented here.
+// JSON responses. Raw tokens are never represented here.
 type AccountView struct {
 	AuthIndex               string     `json:"auth_index"`
 	FileName                string     `json:"file_name"`
@@ -99,7 +99,7 @@ type TaskHistoryItem struct {
 }
 
 // StatusView summarizes plugin, scheduler, and config state for the status
-// endpoint and status page header/summary cards.
+// endpoint.
 type StatusView struct {
 	PluginID            string                      `json:"plugin_id"`
 	Version             string                      `json:"version"`
@@ -127,7 +127,7 @@ type Backend interface {
 }
 
 // Handler implements pluginapi.ManagementAPI, pluginapi.ManagementHandler for
-// the JSON management routes, and the SSR resource handler for the status page.
+// the JSON management routes, and the embedded resource handlers.
 type Handler struct {
 	backend  Backend
 	pluginID atomic.Value // string
@@ -172,7 +172,7 @@ func extractPluginID(resourceBasePath string) string {
 
 // RegisterManagement implements pluginapi.ManagementAPI. It extracts the
 // dynamic plugin ID from the host's ResourceBasePath, stores it atomically,
-// and returns the management routes plus the status resource route.
+// and returns the management routes plus the logo and account-tab resources.
 func (h *Handler) RegisterManagement(_ context.Context, req pluginapi.ManagementRegistrationRequest) (pluginapi.ManagementRegistrationResponse, error) {
 	pluginID := extractPluginID(req.ResourceBasePath)
 	h.pluginID.Store(pluginID)
@@ -191,12 +191,6 @@ func (h *Handler) RegisterManagement(_ context.Context, req pluginapi.Management
 	}
 	resources := []pluginapi.ResourceRoute{
 		{
-			Path:        "/status",
-			Menu:        "WorkBuddy",
-			Description: "WorkBuddy CN and Global accounts, credits, and scheduler status",
-			Handler:     h,
-		},
-		{
 			Path:        "/logo.svg",
 			Menu:        "",
 			Description: "",
@@ -213,7 +207,7 @@ func (h *Handler) RegisterManagement(_ context.Context, req pluginapi.Management
 }
 
 // HandleManagement dispatches both authenticated management API requests and
-// unauthenticated status resource requests.
+// unauthenticated resource requests.
 func (h *Handler) HandleManagement(ctx context.Context, req pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -224,22 +218,13 @@ func (h *Handler) HandleManagement(ctx context.Context, req pluginapi.Management
 	}
 	path := normalizeRequestPath(req.Path)
 
-	// Resource routes: /v0/resource/plugins/<pluginID>/{status,logo.svg,account-tab.html} (GET only).
+	// Resource routes: /v0/resource/plugins/<pluginID>/{logo.svg,account-tab.html} (GET only).
 	if resourceID, rest, ok := splitResourcePath(path); ok {
 		if method != http.MethodGet {
 			return jsonError(http.StatusMethodNotAllowed, "method not allowed"), nil
 		}
 		if resourceID == h.PluginID() || resourceID == DefaultPluginID {
 			switch rest {
-			case "/status":
-				if h.backend == nil {
-					return jsonError(http.StatusServiceUnavailable, "backend unavailable"), nil
-				}
-				body, errRender := h.renderStatusPage(ctx, req)
-				if errRender != nil {
-					return jsonError(http.StatusInternalServerError, "failed to render status page"), nil
-				}
-				return htmlResponse(http.StatusOK, body), nil
 			case "/logo.svg":
 				return svgResponse(http.StatusOK, logoSVGBytes), nil
 			case "/account-tab.html":

@@ -68,14 +68,10 @@ type accountTabHistoryResult struct {
 }
 
 type accountTabPageData struct {
-	Lang               string
-	ExplicitLang       bool
-	Title              string
-	LogoSVG            template.HTML
-	PluginID           string
-	Version            string
-	GeneratedAtDisplay string
-	SnapshotJS         template.JS
+	Lang         string
+	ExplicitLang bool
+	Title        string
+	SnapshotJS   template.JS
 }
 
 func (h *Handler) renderAccountTabPage(ctx context.Context, req pluginapi.ManagementRequest) ([]byte, error) {
@@ -108,14 +104,10 @@ func (h *Handler) renderAccountTabPage(ctx context.Context, req pluginapi.Manage
 	safeJSON := strings.ReplaceAll(string(rawJSON), "</", `<\/`)
 
 	data := accountTabPageData{
-		Lang:               locale,
-		ExplicitLang:       explicit,
-		Title:              "WorkBuddy Account",
-		LogoSVG:            inlineLogoHTML,
-		PluginID:           pluginID,
-		Version:            ver,
-		GeneratedAtDisplay: now.Format("2006-01-02 15:04:05 UTC"),
-		SnapshotJS:         template.JS(safeJSON),
+		Lang:         locale,
+		ExplicitLang: explicit,
+		Title:        "WorkBuddy Account",
+		SnapshotJS:   template.JS(safeJSON),
 	}
 
 	var buf bytes.Buffer
@@ -258,10 +250,7 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
 <style>
   :root {
     color-scheme: light;
-    --app-bg: #eff2f7;
-    --app-bg-ambient-image: radial-gradient(900px circle at 12% -10%, rgba(59, 130, 246, 0.12), transparent 55%),
-      radial-gradient(760px circle at 92% 4%, rgba(14, 200, 169, 0.10), transparent 50%);
-    --app-surface: rgba(255, 255, 255, 0.92);
+    --app-surface: transparent;
     --app-surface-strong: rgba(255, 255, 255, 0.98);
     --app-surface-muted: rgba(248, 250, 252, 0.9);
     --app-text-primary: #1e293b;
@@ -272,10 +261,9 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     --app-border: rgba(15, 23, 42, 0.08);
     --app-border-strong: rgba(15, 23, 42, 0.14);
     --border-color: var(--app-border);
-    --app-shadow: 0 1px 3px rgba(15, 23, 42, 0.04), 0 4px 16px rgba(15, 23, 42, 0.03);
     --app-radius-md: 12px;
     --app-radius-sm: 8px;
-    --glass-backdrop-filter: blur(18px) saturate(160%);
+    --glass-backdrop-filter: none;
     --accent-color: #2563eb;
     --accent-hover: #1d4ed8;
     --brand-color: #0ec8a9;
@@ -295,10 +283,6 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
   @media (prefers-color-scheme: dark) {
     :root:not([data-cpamp-plugin-host]) {
       color-scheme: dark;
-      --app-bg: #0a0a0a;
-      --app-bg-ambient-image: radial-gradient(860px circle at 12% -10%, rgba(59, 130, 246, 0.12), transparent 55%),
-        radial-gradient(720px circle at 92% 4%, rgba(14, 200, 169, 0.08), transparent 52%);
-      --app-surface: rgba(20, 20, 22, 0.92);
       --app-surface-strong: rgba(24, 24, 27, 0.98);
       --app-surface-muted: rgba(30, 30, 34, 0.88);
       --app-text-primary: #f1f5f9;
@@ -309,7 +293,6 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
       --app-border: rgba(255, 255, 255, 0.08);
       --app-border-strong: rgba(255, 255, 255, 0.16);
       --border-color: var(--app-border);
-      --app-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
       --accent-color: #3b82f6;
       --accent-hover: #2563eb;
       --ok-bg: rgba(16, 185, 129, 0.18);
@@ -326,10 +309,6 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
   }
   html[data-theme="dark"] {
     color-scheme: dark;
-    --app-bg: #0a0a0a;
-    --app-bg-ambient-image: radial-gradient(860px circle at 12% -10%, rgba(59, 130, 246, 0.12), transparent 55%),
-      radial-gradient(720px circle at 92% 4%, rgba(14, 200, 169, 0.08), transparent 52%);
-    --app-surface: rgba(20, 20, 22, 0.92);
     --app-surface-strong: rgba(24, 24, 27, 0.98);
     --app-surface-muted: rgba(30, 30, 34, 0.88);
     --app-text-primary: #f1f5f9;
@@ -340,7 +319,6 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     --app-border: rgba(255, 255, 255, 0.08);
     --app-border-strong: rgba(255, 255, 255, 0.16);
     --border-color: var(--app-border);
-    --app-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
     --accent-color: #3b82f6;
     --accent-hover: #2563eb;
     --ok-bg: rgba(16, 185, 129, 0.18);
@@ -364,10 +342,10 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
   html, body {
     margin: 0;
     padding: 0;
-    min-height: 100%;
-    background-color: var(--app-bg);
-    background-image: var(--app-bg-ambient-image);
-    background-attachment: fixed;
+    min-height: 0;
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
     color: var(--text-primary, var(--app-text-primary));
     font-family: var(--font-sans);
     font-size: 13px;
@@ -383,7 +361,6 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     background: transparent;
     background-color: transparent;
     background-image: none;
-    background-attachment: scroll;
   }
   html[data-cpamp-plugin-host][data-theme="light"],
   html.wb-embedded[data-theme="light"] {
@@ -400,154 +377,66 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     opacity: 1;
     transition: opacity 0.12s ease;
   }
-  .wb-drawer {
-    max-width: 720px;
-    margin: 0 auto;
-    padding: 16px 18px 24px;
+  .cpamp-drawer-section {
+    display: block;
+    min-width: 0;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+  }
+  .cpamp-drawer-kv {
     display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-  html[data-cpamp-plugin-host] .wb-drawer,
-  html.wb-embedded .wb-drawer {
-    max-width: none;
-    padding: 0 0 4px;
-  }
-  .cpamp-card,
-  .wb-card {
-    background: var(--app-surface);
-    backdrop-filter: var(--glass-backdrop-filter);
-    -webkit-backdrop-filter: var(--glass-backdrop-filter);
-    border: 1px solid var(--border-color, var(--app-border));
-    border-radius: var(--app-radius-md);
-    box-shadow: var(--app-shadow);
-    padding: 14px 16px;
-  }
-  html[data-visual-effects="reduced"] .cpamp-card,
-  html[data-visual-effects="reduced"] .wb-card {
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-    background: var(--app-surface-strong, var(--app-surface));
-  }
-  .wb-head {
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
-  }
-  .wb-logo {
-    flex: 0 0 auto;
-    border-radius: 9px;
-    box-shadow: 0 2px 8px rgba(14, 200, 169, 0.22);
-  }
-  .wb-head-main {
-    flex: 1 1 auto;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 2px 12px;
     min-width: 0;
   }
-  .wb-title-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px 8px;
+  .cpamp-table {
+    width: 100%;
+    border-collapse: collapse;
+    background: transparent;
+    font-size: 12px;
   }
-  .wb-account-title {
-    margin: 0;
-    font-size: 16px;
-    font-weight: 600;
-    letter-spacing: -0.01em;
-    line-height: 1.3;
-    word-break: break-word;
-  }
-  .wb-badges {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-  }
-  .cpamp-badge,
-  .wb-badge {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    line-height: 1.4;
+  .cpamp-table th,
+  .cpamp-table td {
+    padding: 6px 8px 6px 0;
+    border-bottom: 1px solid var(--border-color, var(--app-border));
+    text-align: left;
+    vertical-align: top;
     white-space: nowrap;
   }
-  .wb-badge-ok,
-  .cpamp-badge-success { background: var(--ok-bg); color: var(--ok-fg); }
-  .wb-badge-warn,
-  .cpamp-badge-warning { background: var(--warn-bg); color: var(--warn-fg); }
-  .wb-badge-err,
-  .cpamp-badge-danger { background: var(--err-bg); color: var(--err-fg); }
-  .wb-badge-info,
-  .cpamp-badge-info { background: var(--info-bg); color: var(--info-fg); }
-  .wb-badge-muted { background: var(--muted-bg); color: var(--muted-fg); }
-
-  .wb-meta-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-    gap: 8px 12px;
-    margin-top: 12px;
-    padding-top: 10px;
-    border-top: 1px solid var(--border-color, var(--app-border));
-  }
-  .wb-kv-label {
+  .cpamp-table th {
     color: var(--text-secondary, var(--app-text-muted));
     font-size: 11px;
-    font-weight: 500;
-    margin-bottom: 2px;
+    font-weight: 600;
   }
-  .wb-kv-val {
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--text-primary, var(--app-text-primary));
-    word-break: break-word;
+  .cpamp-table tr:last-child td {
+    border-bottom: 0;
   }
-  .wb-alert {
-    margin-top: 10px;
-    padding: 8px 10px;
-    border-radius: var(--app-radius-sm);
-    font-size: 12px;
-    line-height: 1.45;
-    word-break: break-word;
-  }
-  .wb-alert-err {
-    background: var(--err-bg);
-    color: var(--err-fg);
-  }
-  .wb-alert-warn {
-    background: var(--warn-bg);
-    color: var(--warn-fg);
-  }
-  .wb-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 12px;
-    padding-top: 12px;
-    border-top: 1px solid var(--border-color, var(--app-border));
+  .cpamp-table td .wb-cell-note {
+    white-space: normal;
   }
   .cpamp-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 6px;
-    padding: 6px 12px;
-    border-radius: var(--app-radius-sm);
+    padding: 6px 10px;
+    border: 1px solid var(--border-color, var(--app-border-strong));
+    border-radius: var(--app-radius-sm, 8px);
+    background: transparent;
+    color: var(--text-primary, var(--app-text-primary));
     font-family: inherit;
     font-size: 12px;
     font-weight: 500;
     line-height: 1.4;
     cursor: pointer;
-    border: 1px solid var(--border-color, var(--app-border-strong));
-    background: var(--app-surface-muted);
-    color: var(--text-primary, var(--app-text-primary));
     transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
   }
   .cpamp-btn:hover:not(:disabled) {
     border-color: var(--app-border-strong);
-    background: var(--app-surface-strong, var(--app-surface));
+    background: var(--app-surface-muted);
   }
   .cpamp-btn:focus-visible {
     outline: 2px solid var(--accent-color);
@@ -557,26 +446,77 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     opacity: 0.48;
     cursor: not-allowed;
   }
-  .cpamp-btn-primary {
-    background: var(--accent-color);
-    border-color: var(--accent-color);
-    color: #ffffff;
-  }
-  .cpamp-btn-primary:hover:not(:disabled) {
-    background: var(--accent-hover, var(--accent-color));
-    border-color: var(--accent-hover, var(--accent-color));
-    color: #ffffff;
-  }
   .cpamp-btn-secondary {
-    background: var(--app-surface-muted);
+    background: transparent;
     color: var(--text-primary, var(--app-text-primary));
+  }
+  .cpamp-btn-sm {
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+  .cpamp-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.4;
+    white-space: nowrap;
+    background: var(--muted-bg);
+    color: var(--muted-fg);
+  }
+  .cpamp-badge-info {
+    background: var(--info-bg);
+    color: var(--info-fg);
+  }
+  .cpamp-badge-success {
+    background: var(--ok-bg);
+    color: var(--ok-fg);
+  }
+  .cpamp-badge-warning {
+    background: var(--warn-bg);
+    color: var(--warn-fg);
+  }
+  .cpamp-badge-danger {
+    background: var(--err-bg);
+    color: var(--err-fg);
+  }
+  .cpamp-empty-state {
+    padding: 4px 0;
+    background: transparent;
+    color: var(--text-secondary, var(--app-text-muted));
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .wb-drawer {
+    max-width: 720px;
+    margin: 0 auto;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  html[data-cpamp-plugin-host] .wb-drawer,
+  html.wb-embedded .wb-drawer {
+    max-width: none;
+    padding: 0;
+  }
+  .wb-section {
+    padding: 10px 0;
+  }
+  .wb-section:first-child {
+    padding-top: 2px;
+  }
+  .wb-section + .wb-section {
+    border-top: 1px solid var(--border-color, var(--app-border));
   }
   .wb-section-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 10px;
+    gap: 4px 8px;
+    margin-bottom: 6px;
   }
   .wb-section-title {
     margin: 0;
@@ -584,95 +524,88 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     font-weight: 600;
     color: var(--text-primary, var(--app-text-primary));
   }
-  .wb-section-sub {
+  .wb-section-meta {
     color: var(--text-secondary, var(--app-text-muted));
     font-size: 11px;
   }
-  .wb-stats {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
-    gap: 8px;
+  .wb-kv-list {
+    display: flex;
+    flex-direction: column;
   }
-  .wb-stat-box {
-    background: var(--app-surface-muted);
-    border: 1px solid var(--border-color, var(--app-border));
-    border-radius: var(--app-radius-sm);
-    padding: 9px 10px;
+  .wb-kv-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 2px 12px;
+    padding: 4px 0;
   }
-  .wb-stat-label {
+  .wb-kv-label {
     color: var(--text-secondary, var(--app-text-muted));
     font-size: 11px;
     font-weight: 500;
-    margin-bottom: 3px;
   }
-  .wb-stat-val {
-    font-size: 16px;
+  .wb-kv-val {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-primary, var(--app-text-primary));
+    word-break: break-word;
+  }
+  .wb-credit-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px 12px;
+  }
+  @media (max-width: 360px) {
+    .wb-credit-grid {
+      grid-template-columns: 1fr;
+      gap: 4px 0;
+    }
+  }
+  .wb-credit-item {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .wb-credit-val {
+    font-size: 15px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     line-height: 1.25;
-  }
-  .wb-stat-val-sm {
-    font-size: 12px;
-    font-weight: 500;
-    line-height: 1.4;
-  }
-  .wb-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .wb-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px 10px;
-    padding: 8px 10px;
-    border-radius: var(--app-radius-sm);
-    background: var(--app-surface-muted);
-    border: 1px solid var(--border-color, var(--app-border));
-  }
-  .wb-row-left {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-  .wb-row-right {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    margin-left: auto;
-  }
-  .wb-row-msg {
-    width: 100%;
-    color: var(--text-secondary, var(--app-text-regular));
-    font-size: 11px;
-    line-height: 1.4;
+    color: var(--text-primary, var(--app-text-primary));
     word-break: break-word;
   }
-  .wb-subhead {
-    margin: 12px 0 8px;
+  .wb-notice {
+    padding: 6px 0 0;
     font-size: 12px;
-    font-weight: 600;
-    color: var(--text-secondary, var(--app-text-regular));
+    line-height: 1.45;
+    word-break: break-word;
   }
-  .wb-empty {
-    color: var(--text-secondary, var(--app-text-muted));
-    font-size: 12px;
-    padding: 6px 2px;
+  .wb-notice-err {
+    color: var(--err-fg);
   }
-  .wb-foot {
+  .wb-notice-warn {
+    color: var(--warn-fg);
+  }
+  .wb-actions {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px 12px;
+    gap: 8px;
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-color, var(--app-border));
+  }
+  .wb-table-wrap {
+    overflow-x: auto;
+  }
+  .wb-cell-note {
+    margin-top: 2px;
     color: var(--text-secondary, var(--app-text-muted));
     font-size: 11px;
-    padding: 0 2px;
+    line-height: 1.4;
+    white-space: normal;
+    word-break: break-word;
   }
   .mono {
     font-family: var(--font-mono);
@@ -686,85 +619,91 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
 </head>
 <body>
 <main class="cpamp-page wb-drawer" id="wb-root">
-  <section class="cpamp-card wb-card" aria-labelledby="wb-account-title">
-    <div class="wb-head">
-      {{.LogoSVG}}
-      <div class="wb-head-main">
-        <div class="wb-title-row">
-          <h1 class="wb-account-title" id="wb-account-title" data-i18n="title.waiting">WorkBuddy Account</h1>
-          <div class="wb-badges" id="wb-header-badges"></div>
-        </div>
-        <div class="wb-section-sub" id="wb-account-subtitle" data-i18n="subtitle.waiting">Waiting for account context from host.</div>
+  <section class="cpamp-drawer-section wb-section">
+    <div class="wb-kv-list">
+      <div class="cpamp-drawer-kv wb-kv-row">
+        <span class="wb-kv-label" data-i18n="field.uid">Masked UID</span>
+        <span class="wb-kv-val mono" id="wb-val-uid">—</span>
+      </div>
+      <div class="cpamp-drawer-kv wb-kv-row">
+        <span class="wb-kv-label" data-i18n="field.expiry">Token Expiry</span>
+        <span class="wb-kv-val mono" id="wb-val-expiry">—</span>
+      </div>
+      <div class="cpamp-drawer-kv wb-kv-row" id="wb-fail-row" hidden>
+        <span class="wb-kv-label" data-i18n="field.authFailures">Auth Failures</span>
+        <span class="wb-kv-val mono" id="wb-val-failures">0</span>
       </div>
     </div>
 
-    <div class="wb-meta-grid" id="wb-meta-grid">
-      <div>
-        <div class="wb-kv-label" data-i18n="field.provider">Provider</div>
-        <div class="wb-kv-val mono" id="wb-val-provider">—</div>
-      </div>
-      <div>
-        <div class="wb-kv-label" data-i18n="field.uid">Masked UID</div>
-        <div class="wb-kv-val mono" id="wb-val-uid">—</div>
-      </div>
-      <div>
-        <div class="wb-kv-label" data-i18n="field.expiry">Token Expiry</div>
-        <div class="wb-kv-val mono" id="wb-val-expiry">—</div>
-      </div>
-      <div id="wb-fail-box" hidden>
-        <div class="wb-kv-label" data-i18n="field.authFailures">Auth Failures</div>
-        <div class="wb-kv-val mono" id="wb-val-failures">0</div>
-      </div>
-    </div>
-
-    <div class="wb-alert wb-alert-err" id="wb-disabled-reason" hidden></div>
-    <div class="wb-alert wb-alert-warn" id="wb-runtime-notice" hidden></div>
+    <div class="wb-notice wb-notice-err" id="wb-disabled-reason" hidden></div>
+    <div class="wb-notice wb-notice-warn" id="wb-runtime-notice" hidden></div>
 
     <div class="wb-actions" role="group" aria-label="Account actions">
-      <button type="button" class="cpamp-btn cpamp-btn-primary" id="wb-btn-refresh" disabled data-i18n="action.refresh">Refresh Account</button>
-      <button type="button" class="cpamp-btn cpamp-btn-secondary" id="wb-btn-quota" disabled data-i18n="action.quota">Open Quota</button>
-      <button type="button" class="cpamp-btn cpamp-btn-secondary" id="wb-btn-models" disabled data-i18n="action.models">Open Models</button>
-      <button type="button" class="cpamp-btn cpamp-btn-secondary" id="wb-btn-reauth" disabled data-i18n="action.reauth">Re-authenticate</button>
+      <button type="button" class="cpamp-btn cpamp-btn-secondary cpamp-btn-sm" id="wb-btn-refresh" disabled data-i18n="action.refresh">Refresh Account</button>
+      <button type="button" class="cpamp-btn cpamp-btn-secondary cpamp-btn-sm" id="wb-btn-reauth" disabled data-i18n="action.reauth">Re-authenticate</button>
     </div>
   </section>
 
-  <section class="cpamp-card wb-card" aria-labelledby="wb-credits-heading">
+  <section class="cpamp-drawer-section wb-section" aria-labelledby="wb-credits-heading">
     <div class="wb-section-head">
-      <h2 class="wb-section-title" id="wb-credits-heading" data-i18n="section.credits">Credits &amp; Quota Snapshot</h2>
-      <span class="wb-section-sub mono" id="wb-balance-updated">—</span>
+      <h2 class="wb-section-title" id="wb-credits-heading" data-i18n="section.credits">Credits</h2>
+      <span class="wb-section-meta"><span data-i18n="credits.updatedPrefix">Updated</span>: <span class="mono" id="wb-balance-updated">—</span></span>
     </div>
-    <div class="wb-stats">
-      <div class="wb-stat-box">
-        <div class="wb-stat-label" data-i18n="metric.remaining">Credits Remaining</div>
-        <div class="wb-stat-val" id="wb-credits-remaining">—</div>
+    <div class="wb-credit-grid">
+      <div class="cpamp-drawer-kv wb-credit-item">
+        <span class="wb-kv-label" data-i18n="metric.remaining">Credits Remaining</span>
+        <span class="wb-credit-val" id="wb-credits-remaining">—</span>
       </div>
-      <div class="wb-stat-box">
-        <div class="wb-stat-label" data-i18n="metric.total">Credits Total</div>
-        <div class="wb-stat-val" id="wb-credits-total">—</div>
+      <div class="cpamp-drawer-kv wb-credit-item">
+        <span class="wb-kv-label" data-i18n="metric.total">Credits Total</span>
+        <span class="wb-credit-val" id="wb-credits-total">—</span>
       </div>
-      <div class="wb-stat-box">
-        <div class="wb-stat-label" data-i18n="metric.packages">Active Packages</div>
-        <div class="wb-stat-val" id="wb-active-packages">—</div>
+      <div class="cpamp-drawer-kv wb-credit-item">
+        <span class="wb-kv-label" data-i18n="metric.packages">Active Packages</span>
+        <span class="wb-credit-val" id="wb-active-packages">—</span>
       </div>
     </div>
-    <div class="wb-empty" id="wb-credits-note" hidden></div>
+    <div class="cpamp-empty-state" id="wb-credits-note" hidden></div>
   </section>
 
-  <section class="cpamp-card wb-card" aria-labelledby="wb-schedule-heading">
+  <section class="cpamp-drawer-section wb-section" aria-labelledby="wb-schedule-heading">
     <div class="wb-section-head">
-      <h2 class="wb-section-title" id="wb-schedule-heading" data-i18n="section.maintenance">Maintenance Schedule &amp; Recent Tasks</h2>
-      <span class="cpamp-badge wb-badge wb-badge-muted" id="wb-scheduler-badge"></span>
+      <h2 class="wb-section-title" id="wb-schedule-heading" data-i18n="section.maintenance">Maintenance Schedule</h2>
+      <span class="cpamp-badge cpamp-badge-info" id="wb-scheduler-badge"></span>
     </div>
-    <div class="wb-list" id="wb-schedule-list"></div>
-    <div class="wb-subhead" data-i18n="section.recent">Recent Outcomes for This Account</div>
-    <div class="wb-list" id="wb-history-list"></div>
-    <div class="wb-empty" id="wb-history-empty" hidden data-i18n="empty.history">No recent task outcomes recorded for this account.</div>
+    <div class="wb-table-wrap">
+      <table class="cpamp-table">
+        <thead>
+          <tr>
+            <th data-i18n="col.name">Name</th>
+            <th data-i18n="col.next">Next</th>
+            <th data-i18n="col.status">Status</th>
+          </tr>
+        </thead>
+        <tbody id="wb-schedule-body"></tbody>
+      </table>
+    </div>
   </section>
 
-  <footer class="wb-foot">
-    <span><span class="mono">{{.PluginID}}</span>{{if .Version}} · <span class="mono">{{.Version}}</span>{{end}}</span>
-    <span><span data-i18n="footer.snapshot">Snapshot</span>: <span class="mono" id="wb-generated-at">{{.GeneratedAtDisplay}}</span></span>
-  </footer>
+  <section class="cpamp-drawer-section wb-section" aria-labelledby="wb-history-heading">
+    <div class="wb-section-head">
+      <h2 class="wb-section-title" id="wb-history-heading" data-i18n="section.history">Recent History</h2>
+    </div>
+    <div class="wb-table-wrap" id="wb-history-wrap" hidden>
+      <table class="cpamp-table">
+        <thead>
+          <tr>
+            <th data-i18n="col.task">Task</th>
+            <th data-i18n="col.trigger">Trigger</th>
+            <th data-i18n="col.outcome">Status</th>
+            <th data-i18n="col.time">Time</th>
+          </tr>
+        </thead>
+        <tbody id="wb-history-body"></tbody>
+      </table>
+    </div>
+    <div class="cpamp-empty-state" id="wb-history-empty" hidden data-i18n="empty.history">No recent task outcomes recorded for this account.</div>
+  </section>
 </main>
 <script>
 var WB_SNAPSHOT = {{.SnapshotJS}};
@@ -781,51 +720,48 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
   var I18N = {
     "en": {
       "doc.title": "WorkBuddy Account",
-      "title.waiting": "WorkBuddy Account",
-      "subtitle.waiting": "Waiting for account context from host.",
-      "subtitle.runtime": "Runtime-only session; not persisted as a local auth file.",
-      "subtitle.unmatched": "Account not yet present in WorkBuddy snapshot; showing host metadata.",
-      "field.provider": "Provider",
       "field.uid": "Masked UID",
       "field.expiry": "Token Expiry",
       "field.authFailures": "Auth Failures",
       "field.disabledReason": "Disabled reason",
       "action.refresh": "Refresh Account",
-      "action.quota": "Open Quota",
-      "action.models": "Open Models",
       "action.reauth": "Re-authenticate",
-      "section.credits": "Credits & Quota Snapshot",
-      "section.maintenance": "Maintenance Schedule & Recent Tasks",
-      "section.recent": "Recent Outcomes for This Account",
+      "runtime.notice": "Runtime-only session; not persisted as a local auth file.",
+      "section.credits": "Credits",
       "metric.remaining": "Credits Remaining",
       "metric.total": "Credits Total",
       "metric.packages": "Active Packages",
       "credits.updatedPrefix": "Updated",
       "credits.notCached": "Credit balance has not been cached yet. Refresh the account or wait for the next balance sync.",
       "credits.runtime": "Credit snapshot is unavailable for runtime-only accounts.",
-      "region.cn": "CN",
-      "region.global": "Global",
-      "status.active": "Active",
-      "status.disabled": "Disabled",
-      "status.expired": "Expired",
-      "status.runtimeOnly": "Runtime Only",
-      "status.skipTasks": "Tasks Skipped",
       "scheduler.running": "Scheduler running",
       "scheduler.idle": "Scheduler idle",
       "scheduler.disabled": "Scheduler disabled",
+      "section.maintenance": "Maintenance Schedule",
+      "col.name": "Name",
+      "col.next": "Next",
+      "col.status": "Status",
       "sched.scheduled": "Scheduled",
       "sched.idle": "Idle",
-      "sched.cnOnlySkipped": "CN only (skipped)",
       "sched.globalBalanceOnly": "Balance only (Global)",
       "sched.accountDisabled": "Skipped (disabled)",
       "sched.runtimeOnly": "Skipped (runtime only)",
       "sched.optOut": "Skipped (opt-out)",
+      "section.history": "Recent History",
+      "col.task": "Task",
+      "col.trigger": "Trigger",
+      "col.outcome": "Status",
+      "col.time": "Time",
+      "task.checkin": "Daily Check-in",
+      "task.balanceSync": "Balance Sync",
       "task.keepalive": "Token Keepalive",
       "task.activity": "Activity Heartbeat",
       "task.travel": "Buddy Travel",
       "task.experimental": "Experimental",
-      "trigger.schedule": "schedule",
-      "trigger.manual": "manual",
+      "task.other": "Other Task",
+      "trigger.schedule": "Scheduled",
+      "trigger.manual": "Manual",
+      "trigger.other": "Other",
       "outcome.succeeded": "Succeeded",
       "outcome.checked_in": "Checked in",
       "outcome.already_checked_in": "Already checked in",
@@ -840,58 +776,69 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       "outcome.failed": "Failed",
       "outcome.auth_failed": "Auth failed",
       "outcome.auto_disabled": "Auto-disabled",
+      "outcome.recovered_auto_disabled": "Recovered",
+      "outcome.adopted": "Adopted",
+      "outcome.claimed": "Claimed",
+      "outcome.departed": "Departed",
+      "outcome.idle": "Idle",
+      "outcome.completed": "Completed",
       "outcome.disabled": "Disabled",
       "outcome.cancelled": "Cancelled",
+      "outcome.skipped_disabled_probe_failed": "Probe failed",
+      "outcome.skipped_disabled_probe_cooldown": "Probe cooldown",
+      "outcome.skipped_first_buddy_precondition": "Precondition not met",
+      "outcome.skipped_no_active_buddy": "No active buddy",
+      "outcome.skipped_traveling": "Traveling",
+      "outcome.ok": "OK",
+      "outcome.other": "Unknown",
       "empty.history": "No recent task outcomes recorded for this account.",
-      "footer.snapshot": "Snapshot"
+      "time.today": "Today",
+      "time.tomorrow": "Tomorrow"
     },
     "zh-CN": {
       "doc.title": "WorkBuddy 账号",
-      "title.waiting": "WorkBuddy 账号",
-      "subtitle.waiting": "正在等待宿主传入账号上下文。",
-      "subtitle.runtime": "仅运行时会话，未作为本地凭据文件持久化。",
-      "subtitle.unmatched": "当前快照中暂未匹配到该账号，以下展示宿主元数据。",
-      "field.provider": "提供方",
       "field.uid": "脱敏 UID",
       "field.expiry": "令牌过期时间",
       "field.authFailures": "连续鉴权失败",
       "field.disabledReason": "禁用原因",
       "action.refresh": "刷新账号",
-      "action.quota": "查看额度",
-      "action.models": "查看模型",
       "action.reauth": "重新授权",
-      "section.credits": "积分与额度快照",
-      "section.maintenance": "维护排期与近期任务",
-      "section.recent": "当前账号近期执行记录",
+      "runtime.notice": "仅运行时会话，未作为本地凭据文件持久化。",
+      "section.credits": "积分",
       "metric.remaining": "剩余积分",
       "metric.total": "总积分",
       "metric.packages": "有效套餐包",
       "credits.updatedPrefix": "更新于",
       "credits.notCached": "暂未缓存积分余额，请刷新账号或等待下次余额同步。",
       "credits.runtime": "仅运行时账号暂不展示本地缓存积分快照。",
-      "region.cn": "CN 国内版",
-      "region.global": "Global 国际版",
-      "status.active": "正常",
-      "status.disabled": "已禁用",
-      "status.expired": "已过期",
-      "status.runtimeOnly": "仅运行时",
-      "status.skipTasks": "已跳过任务",
       "scheduler.running": "调度器运行中",
       "scheduler.idle": "调度器空闲",
       "scheduler.disabled": "调度器已停用",
+      "section.maintenance": "维护排期",
+      "col.name": "名称",
+      "col.next": "下次",
+      "col.status": "状态",
       "sched.scheduled": "已排期",
       "sched.idle": "空闲",
-      "sched.cnOnlySkipped": "仅国内版（跳过）",
       "sched.globalBalanceOnly": "仅同步余额（国际版）",
       "sched.accountDisabled": "已跳过（账号禁用）",
       "sched.runtimeOnly": "已跳过（仅运行时）",
       "sched.optOut": "已跳过（配置关闭）",
+      "section.history": "近期记录",
+      "col.task": "任务",
+      "col.trigger": "触发方式",
+      "col.outcome": "状态",
+      "col.time": "时间",
+      "task.checkin": "每日签到",
+      "task.balanceSync": "余额同步",
       "task.keepalive": "令牌保活",
       "task.activity": "活跃心跳",
       "task.travel": "伙伴漫游",
       "task.experimental": "实验任务",
+      "task.other": "其他任务",
       "trigger.schedule": "定时",
       "trigger.manual": "手动",
+      "trigger.other": "其他",
       "outcome.succeeded": "成功",
       "outcome.checked_in": "已签到",
       "outcome.already_checked_in": "今日已签到",
@@ -906,58 +853,69 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       "outcome.failed": "失败",
       "outcome.auth_failed": "鉴权失败",
       "outcome.auto_disabled": "已自动禁用",
+      "outcome.recovered_auto_disabled": "已恢复",
+      "outcome.adopted": "已领养",
+      "outcome.claimed": "已领取",
+      "outcome.departed": "已出发",
+      "outcome.idle": "空闲",
+      "outcome.completed": "已完成",
       "outcome.disabled": "已禁用",
       "outcome.cancelled": "已取消",
+      "outcome.skipped_disabled_probe_failed": "探测失败",
+      "outcome.skipped_disabled_probe_cooldown": "探测冷却中",
+      "outcome.skipped_first_buddy_precondition": "前置条件未满足",
+      "outcome.skipped_no_active_buddy": "无活跃伙伴",
+      "outcome.skipped_traveling": "漫游中",
+      "outcome.ok": "正常",
+      "outcome.other": "未知",
       "empty.history": "暂无当前账号的近期任务执行记录。",
-      "footer.snapshot": "快照时间"
+      "time.today": "今天",
+      "time.tomorrow": "明天"
     },
     "zh-TW": {
       "doc.title": "WorkBuddy 帳號",
-      "title.waiting": "WorkBuddy 帳號",
-      "subtitle.waiting": "正在等待宿主傳入帳號上下文。",
-      "subtitle.runtime": "僅執行階段工作階段，未以本機憑證檔持久化。",
-      "subtitle.unmatched": "目前快照尚未匹配到此帳號，以下顯示宿主中繼資料。",
-      "field.provider": "提供方",
       "field.uid": "遮罩 UID",
       "field.expiry": "權杖到期時間",
       "field.authFailures": "連續驗證失敗",
       "field.disabledReason": "停用原因",
       "action.refresh": "重新整理帳號",
-      "action.quota": "檢視額度",
-      "action.models": "檢視模型",
       "action.reauth": "重新授權",
-      "section.credits": "積分與額度快照",
-      "section.maintenance": "維護排程與近期任務",
-      "section.recent": "目前帳號近期執行紀錄",
+      "runtime.notice": "僅執行階段工作階段，未以本機憑證檔持久化。",
+      "section.credits": "積分",
       "metric.remaining": "剩餘積分",
       "metric.total": "總積分",
       "metric.packages": "有效方案包",
       "credits.updatedPrefix": "更新於",
       "credits.notCached": "尚未快取積分餘額，請重新整理帳號或等待下次餘額同步。",
       "credits.runtime": "僅執行階段帳號暫不提供本機快取積分快照。",
-      "region.cn": "CN 國內版",
-      "region.global": "Global 國際版",
-      "status.active": "正常",
-      "status.disabled": "已停用",
-      "status.expired": "已過期",
-      "status.runtimeOnly": "僅執行階段",
-      "status.skipTasks": "已略過任務",
       "scheduler.running": "排程器執行中",
       "scheduler.idle": "排程器閒置",
       "scheduler.disabled": "排程器已停用",
+      "section.maintenance": "維護排程",
+      "col.name": "名稱",
+      "col.next": "下次",
+      "col.status": "狀態",
       "sched.scheduled": "已排程",
       "sched.idle": "閒置",
-      "sched.cnOnlySkipped": "僅國內版（略過）",
       "sched.globalBalanceOnly": "僅同步餘額（國際版）",
       "sched.accountDisabled": "已略過（帳號停用）",
       "sched.runtimeOnly": "已略過（僅執行階段）",
       "sched.optOut": "已略過（設定關閉）",
+      "section.history": "近期紀錄",
+      "col.task": "任務",
+      "col.trigger": "觸發方式",
+      "col.outcome": "狀態",
+      "col.time": "時間",
+      "task.checkin": "每日簽到",
+      "task.balanceSync": "餘額同步",
       "task.keepalive": "權杖保活",
       "task.activity": "活躍心跳",
       "task.travel": "夥伴漫遊",
       "task.experimental": "實驗任務",
+      "task.other": "其他任務",
       "trigger.schedule": "排程",
       "trigger.manual": "手動",
+      "trigger.other": "其他",
       "outcome.succeeded": "成功",
       "outcome.checked_in": "已簽到",
       "outcome.already_checked_in": "今日已簽到",
@@ -972,10 +930,24 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       "outcome.failed": "失敗",
       "outcome.auth_failed": "驗證失敗",
       "outcome.auto_disabled": "已自動停用",
+      "outcome.recovered_auto_disabled": "已恢復",
+      "outcome.adopted": "已領養",
+      "outcome.claimed": "已領取",
+      "outcome.departed": "已出發",
+      "outcome.idle": "閒置",
+      "outcome.completed": "已完成",
       "outcome.disabled": "已停用",
       "outcome.cancelled": "已取消",
+      "outcome.skipped_disabled_probe_failed": "探測失敗",
+      "outcome.skipped_disabled_probe_cooldown": "探測冷卻中",
+      "outcome.skipped_first_buddy_precondition": "前置條件未滿足",
+      "outcome.skipped_no_active_buddy": "無活躍夥伴",
+      "outcome.skipped_traveling": "漫遊中",
+      "outcome.ok": "正常",
+      "outcome.other": "未知",
       "empty.history": "尚無目前帳號的近期任務執行紀錄。",
-      "footer.snapshot": "快照時間"
+      "time.today": "今天",
+      "time.tomorrow": "明天"
     }
   };
 
@@ -1059,12 +1031,11 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
 
   function makeBadge(text, variant) {
     var span = document.createElement("span");
-    var cls = "cpamp-badge wb-badge";
-    if (variant === "ok") cls += " cpamp-badge-success wb-badge-ok";
-    else if (variant === "warn") cls += " cpamp-badge-warning wb-badge-warn";
-    else if (variant === "err") cls += " cpamp-badge-danger wb-badge-err";
-    else if (variant === "info") cls += " cpamp-badge-info wb-badge-info";
-    else cls += " wb-badge-muted";
+    var cls = "cpamp-badge";
+    if (variant === "ok") cls += " cpamp-badge-success";
+    else if (variant === "warn") cls += " cpamp-badge-warning";
+    else if (variant === "err") cls += " cpamp-badge-danger";
+    else if (variant === "info") cls += " cpamp-badge-info";
     span.className = cls;
     span.textContent = text;
     return span;
@@ -1074,24 +1045,104 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     return n < 10 ? "0" + n : String(n);
   }
 
-  function formatDateUTC(date) {
+  function localTimeZone() {
+    try {
+      if (window.Intl && Intl.DateTimeFormat) {
+        var tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        if (typeof tz === "string") return tz;
+      }
+    } catch (e) {}
+    return "";
+  }
+
+  function formatLocalDateTime(date, withSeconds) {
     if (!date || isNaN(date.getTime())) return "—";
-    return date.getUTCFullYear() + "-" +
-      pad2(date.getUTCMonth() + 1) + "-" +
-      pad2(date.getUTCDate()) + " " +
-      pad2(date.getUTCHours()) + ":" +
-      pad2(date.getUTCMinutes()) + " UTC";
+    var s = date.getFullYear() + "-" +
+      pad2(date.getMonth() + 1) + "-" +
+      pad2(date.getDate()) + " " +
+      pad2(date.getHours()) + ":" +
+      pad2(date.getMinutes());
+    if (withSeconds) {
+      s += ":" + pad2(date.getSeconds());
+    }
+    return s;
   }
 
-  function formatRFC3339UTC(raw) {
-    if (typeof raw !== "string" || !raw) return "—";
+  function formatLocalTitle(date, raw) {
+    if (!date || isNaN(date.getTime())) return "";
+    var title = formatLocalDateTime(date, true);
+    var tz = localTimeZone();
+    if (tz) title += " (" + tz + ")";
+    if (typeof raw === "string" && raw) title += " · " + raw;
+    return title;
+  }
+
+  function parseRFC3339(raw) {
+    if (typeof raw !== "string" || !raw) return null;
     var d = new Date(raw);
-    return formatDateUTC(d);
+    return isNaN(d.getTime()) ? null : d;
   }
 
-  function formatUnixUTC(ts) {
-    if (typeof ts !== "number" || !isFinite(ts) || ts <= 0) return "—";
-    return formatDateUTC(new Date(ts * 1000));
+  function setTimeValue(el, date, raw, withSeconds) {
+    if (!el) return;
+    if (!date || isNaN(date.getTime())) {
+      el.textContent = "—";
+      el.removeAttribute("title");
+      return;
+    }
+    el.textContent = formatLocalDateTime(date, withSeconds);
+    el.setAttribute("title", formatLocalTitle(date, raw));
+  }
+
+  function setUnixTime(el, ts, withSeconds) {
+    if (typeof ts !== "number" || !isFinite(ts) || ts <= 0) {
+      setTimeValue(el, null, "", withSeconds);
+      return;
+    }
+    setTimeValue(el, new Date(ts * 1000), "", withSeconds);
+  }
+
+  function setRFC3339Time(el, raw, withSeconds) {
+    setTimeValue(el, parseRFC3339(raw), raw, withSeconds);
+  }
+
+  function isSameLocalDay(a, b) {
+    return a.getFullYear() === b.getFullYear() &&
+      a.getMonth() === b.getMonth() &&
+      a.getDate() === b.getDate();
+  }
+
+  function addLocalDays(base, days) {
+    return new Date(
+      base.getFullYear(),
+      base.getMonth(),
+      base.getDate() + days,
+      base.getHours(),
+      base.getMinutes(),
+      base.getSeconds()
+    );
+  }
+
+  function setNextRunTime(el, raw) {
+    if (!el) return;
+    var d = parseRFC3339(raw);
+    if (!d) {
+      el.textContent = "—";
+      el.removeAttribute("title");
+      return;
+    }
+    var now = new Date();
+    var clock = pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+    var text;
+    if (isSameLocalDay(d, now)) {
+      text = t("time.today") + " " + clock;
+    } else if (isSameLocalDay(d, addLocalDays(now, 1))) {
+      text = t("time.tomorrow") + " " + clock;
+    } else {
+      text = formatLocalDateTime(d, false);
+    }
+    el.textContent = text;
+    el.setAttribute("title", formatLocalTitle(d, raw));
   }
 
   function formatCredits(v) {
@@ -1161,13 +1212,13 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
 
   function outcomeVariant(status) {
     var s = typeof status === "string" ? status.toLowerCase() : "";
-    if (s === "succeeded" || s === "checked_in" || s === "already_checked_in" || s === "refreshed" || s === "reported" || s === "ok") {
+    if (s === "succeeded" || s === "checked_in" || s === "already_checked_in" || s === "refreshed" || s === "reported" || s === "recovered_auto_disabled" || s === "adopted" || s === "claimed" || s === "departed" || s === "idle" || s === "completed" || s === "ok") {
       return "ok";
     }
-    if (s === "failed" || s === "auth_failed" || s === "auto_disabled" || s === "disabled") {
+    if (s === "failed" || s === "auth_failed" || s === "auto_disabled" || s === "disabled" || s === "skipped_disabled_probe_failed") {
       return "err";
     }
-    if (s === "cancelled" || s === "skipped_rate_limited") {
+    if (s === "cancelled" || s === "skipped_rate_limited" || s === "skipped_disabled_probe_cooldown") {
       return "warn";
     }
     return "muted";
@@ -1178,19 +1229,24 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     if (!s) return "—";
     var key = "outcome." + s;
     var translated = t(key);
-    return translated === key ? status : translated;
+    return translated === key ? t("outcome.other") : translated;
   }
 
-  function taskLabel(task) {
-    var key = "task." + task;
-    var translated = t(key);
-    return translated === key ? task : translated;
+  function taskLabel(task, isGlobal) {
+    var s = typeof task === "string" ? task.trim().toLowerCase() : "";
+    if (s === "checkin") return isGlobal ? t("task.balanceSync") : t("task.checkin");
+    if (s === "keepalive") return t("task.keepalive");
+    if (s === "activity") return t("task.activity");
+    if (s === "travel") return t("task.travel");
+    if (s === "experimental") return t("task.experimental");
+    return t("task.other");
   }
 
   function triggerLabel(trigger) {
-    var key = "trigger." + trigger;
-    var translated = t(key);
-    return translated === key ? trigger : translated;
+    var s = typeof trigger === "string" ? trigger.trim().toLowerCase() : "";
+    if (s === "schedule" || s === "scheduled") return t("trigger.schedule");
+    if (s === "manual") return t("trigger.manual");
+    return t("trigger.other");
   }
 
   function postResize(force) {
@@ -1240,9 +1296,6 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       selectionKey: hostContext.account.selectionKey,
       action: payload.action
     };
-    if (typeof payload.tab === "string" && payload.tab) {
-      msg.tab = payload.tab;
-    }
     try {
       window.parent.postMessage(msg, HOST_ORIGIN);
     } catch (e) {}
@@ -1265,78 +1318,27 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       hostAcct.selectionKey
     );
 
-    var titleEl = document.getElementById("wb-account-title");
-    var subEl = document.getElementById("wb-account-subtitle");
-    var badgesEl = document.getElementById("wb-header-badges");
-    var providerEl = document.getElementById("wb-val-provider");
     var uidEl = document.getElementById("wb-val-uid");
     var expiryEl = document.getElementById("wb-val-expiry");
-    var failBoxEl = document.getElementById("wb-fail-box");
+    var failRowEl = document.getElementById("wb-fail-row");
     var failValEl = document.getElementById("wb-val-failures");
     var disabledReasonEl = document.getElementById("wb-disabled-reason");
     var runtimeNoticeEl = document.getElementById("wb-runtime-notice");
 
-    clearChildren(badgesEl);
-
     var acctRegion = inferRegion(snapAcct, hostAcct);
-    var provider = (snapAcct && snapAcct.provider) || (hostAcct && hostAcct.provider) || (acctRegion === "global" ? "workbuddy-global" : (acctRegion === "cn" ? "workbuddy-cn" : "—"));
-    var label = (snapAcct && snapAcct.label) ||
-      (hostAcct && (hostAcct.accountLabel || baseName(hostAcct.fileName) || hostAcct.authIndex)) ||
-      t("title.waiting");
+    var isGlobal = acctRegion === "global";
     var isDisabled = snapAcct ? !!snapAcct.disabled : !!(hostAcct && hostAcct.disabled);
-    var isExpired = false;
-    if (snapAcct && typeof snapAcct.expires_at === "number" && snapAcct.expires_at > 0) {
-      isExpired = (snapAcct.expires_at * 1000) < Date.now();
-    }
+    var skipTasks = !!(snapAcct && snapAcct.skip_tasks);
 
-    titleEl.textContent = label;
-    if (!hostAcct) {
-      subEl.textContent = t("subtitle.waiting");
-    } else if (isRuntimeOnly) {
-      subEl.textContent = t("subtitle.runtime");
-    } else if (!snapAcct) {
-      subEl.textContent = t("subtitle.unmatched");
-    } else {
-      subEl.textContent = snapAcct.file_name || snapAcct.auth_index || provider;
-    }
-
-    if (acctRegion === "cn") {
-      badgesEl.appendChild(makeBadge(t("region.cn"), "info"));
-    } else if (acctRegion === "global") {
-      badgesEl.appendChild(makeBadge(t("region.global"), "info"));
-    }
-
-    if (hostAcct || snapAcct) {
-      if (isRuntimeOnly) {
-        badgesEl.appendChild(makeBadge(t("status.runtimeOnly"), "warn"));
-      }
-      if (isDisabled) {
-        badgesEl.appendChild(makeBadge(t("status.disabled"), "muted"));
-      } else if (isExpired) {
-        badgesEl.appendChild(makeBadge(t("status.expired"), "err"));
-      } else if (hostAcct && typeof hostAcct.status === "string" && hostAcct.status.trim() && !snapAcct) {
-        var stLower = hostAcct.status.trim().toLowerCase();
-        var stVar = (stLower === "active" || stLower === "ok" || stLower === "ready") ? "ok" :
-          ((stLower === "error" || stLower === "expired" || stLower === "failed") ? "err" : "muted");
-        badgesEl.appendChild(makeBadge(hostAcct.status.trim(), stVar));
-      } else {
-        badgesEl.appendChild(makeBadge(t("status.active"), "ok"));
-      }
-      if (snapAcct && snapAcct.skip_tasks) {
-        badgesEl.appendChild(makeBadge(t("status.skipTasks"), "warn"));
-      }
-    }
-
-    providerEl.textContent = provider || "—";
     uidEl.textContent = (snapAcct && snapAcct.masked_uid) ? snapAcct.masked_uid : "—";
-    expiryEl.textContent = snapAcct ? formatUnixUTC(snapAcct.expires_at) : "—";
+    setUnixTime(expiryEl, snapAcct ? snapAcct.expires_at : 0, false);
 
     var failures = (snapAcct && typeof snapAcct.consecutive_auth_failures === "number") ? snapAcct.consecutive_auth_failures : 0;
     if (failures > 0) {
-      failBoxEl.hidden = false;
+      failRowEl.hidden = false;
       failValEl.textContent = String(failures);
     } else {
-      failBoxEl.hidden = true;
+      failRowEl.hidden = true;
       failValEl.textContent = "0";
     }
 
@@ -1350,21 +1352,15 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
 
     if (isRuntimeOnly) {
       runtimeNoticeEl.hidden = false;
-      runtimeNoticeEl.textContent = t("subtitle.runtime");
+      runtimeNoticeEl.textContent = t("runtime.notice");
     } else {
       runtimeNoticeEl.hidden = true;
       runtimeNoticeEl.textContent = "";
     }
 
-    // Action buttons state.
     var btnRefresh = document.getElementById("wb-btn-refresh");
-    var btnQuota = document.getElementById("wb-btn-quota");
-    var btnModels = document.getElementById("wb-btn-models");
     var btnReauth = document.getElementById("wb-btn-reauth");
-
     btnRefresh.disabled = !hasActionChannel;
-    btnQuota.disabled = !hasActionChannel;
-    btnModels.disabled = !hasActionChannel;
     if (isRuntimeOnly) {
       btnReauth.hidden = true;
       btnReauth.disabled = true;
@@ -1373,7 +1369,6 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       btnReauth.disabled = !hasActionChannel;
     }
 
-    // Credits & Quota Snapshot.
     var remEl = document.getElementById("wb-credits-remaining");
     var totEl = document.getElementById("wb-credits-total");
     var pkgEl = document.getElementById("wb-active-packages");
@@ -1384,7 +1379,12 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       remEl.textContent = formatCredits(snapAcct.credits_remaining);
       totEl.textContent = formatCredits(snapAcct.credits_total);
       pkgEl.textContent = String(typeof snapAcct.active_packages === "number" ? snapAcct.active_packages : 0);
-      updEl.textContent = snapAcct.balance_updated_at ? (t("credits.updatedPrefix") + ": " + formatRFC3339UTC(snapAcct.balance_updated_at)) : "—";
+      if (snapAcct.balance_updated_at) {
+        setRFC3339Time(updEl, snapAcct.balance_updated_at, false);
+      } else {
+        updEl.textContent = "—";
+        updEl.removeAttribute("title");
+      }
       creditsNoteEl.hidden = true;
       creditsNoteEl.textContent = "";
     } else {
@@ -1392,6 +1392,7 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       totEl.textContent = "—";
       pkgEl.textContent = "—";
       updEl.textContent = "—";
+      updEl.removeAttribute("title");
       if (isRuntimeOnly) {
         creditsNoteEl.hidden = false;
         creditsNoteEl.textContent = t("credits.runtime");
@@ -1404,22 +1405,20 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       }
     }
 
-    // Scheduler badge.
     var schedBadge = document.getElementById("wb-scheduler-badge");
     if (WB_SNAPSHOT && WB_SNAPSHOT.scheduler_running) {
-      schedBadge.className = "cpamp-badge wb-badge cpamp-badge-success wb-badge-ok";
+      schedBadge.className = "cpamp-badge cpamp-badge-success";
       schedBadge.textContent = t("scheduler.running");
     } else if (WB_SNAPSHOT && WB_SNAPSHOT.scheduler_enabled) {
-      schedBadge.className = "cpamp-badge wb-badge cpamp-badge-warning wb-badge-warn";
+      schedBadge.className = "cpamp-badge cpamp-badge-warning";
       schedBadge.textContent = t("scheduler.idle");
     } else {
-      schedBadge.className = "cpamp-badge wb-badge wb-badge-muted";
+      schedBadge.className = "cpamp-badge";
       schedBadge.textContent = t("scheduler.disabled");
     }
 
-    // Upcoming scheduled tasks.
-    var schedList = document.getElementById("wb-schedule-list");
-    clearChildren(schedList);
+    var scheduleBody = document.getElementById("wb-schedule-body");
+    clearChildren(scheduleBody);
     var nextRuns = (WB_SNAPSHOT && WB_SNAPSHOT.next_runs && typeof WB_SNAPSHOT.next_runs === "object") ? WB_SNAPSHOT.next_runs : {};
     var taskOrder = ["checkin", "keepalive", "activity", "travel"];
     var extraKeys = Object.keys(nextRuns);
@@ -1428,57 +1427,54 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
         taskOrder.push(extraKeys[ek]);
       }
     }
-    var isGlobal = acctRegion === "global";
-    var skipTasks = !!(snapAcct && snapAcct.skip_tasks);
 
     for (var ti = 0; ti < taskOrder.length; ti++) {
       var taskName = taskOrder[ti];
+      if (isGlobal && taskName === "travel") continue;
       var nextIso = nextRuns[taskName];
-      var row = document.createElement("div");
-      row.className = "wb-row";
 
-      var left = document.createElement("div");
-      left.className = "wb-row-left";
-      var nameSpan = document.createElement("span");
-      nameSpan.textContent = taskLabel(taskName);
-      var codeSpan = document.createElement("span");
-      codeSpan.className = "mono wb-section-sub";
-      codeSpan.textContent = taskName;
-      left.appendChild(nameSpan);
-      left.appendChild(codeSpan);
+      var tr = document.createElement("tr");
+      var tdName = document.createElement("td");
+      tdName.textContent = taskLabel(taskName, isGlobal);
 
-      var right = document.createElement("div");
-      right.className = "wb-row-right";
-      var timeSpan = document.createElement("span");
-      timeSpan.className = "mono wb-section-sub";
-      timeSpan.textContent = nextIso ? formatRFC3339UTC(nextIso) : "—";
-      right.appendChild(timeSpan);
+      var tdNext = document.createElement("td");
+      tdNext.className = "mono";
+      setNextRunTime(tdNext, nextIso);
 
-      if (taskName === "travel" && isGlobal) {
-        right.appendChild(makeBadge(t("sched.cnOnlySkipped"), "muted"));
-      } else if (isDisabled) {
-        right.appendChild(makeBadge(t("sched.accountDisabled"), "muted"));
+      var tdStatus = document.createElement("td");
+      var badgeText;
+      var badgeVariant;
+      if (isDisabled) {
+        badgeText = t("sched.accountDisabled");
+        badgeVariant = "muted";
       } else if (isRuntimeOnly) {
-        right.appendChild(makeBadge(t("sched.runtimeOnly"), "muted"));
+        badgeText = t("sched.runtimeOnly");
+        badgeVariant = "muted";
       } else if (skipTasks && taskName !== "keepalive") {
-        right.appendChild(makeBadge(t("sched.optOut"), "muted"));
+        badgeText = t("sched.optOut");
+        badgeVariant = "muted";
       } else if (taskName === "checkin" && isGlobal) {
-        right.appendChild(makeBadge(t("sched.globalBalanceOnly"), "info"));
+        badgeText = t("sched.globalBalanceOnly");
+        badgeVariant = "info";
       } else if (nextIso) {
-        right.appendChild(makeBadge(t("sched.scheduled"), "info"));
+        badgeText = t("sched.scheduled");
+        badgeVariant = "info";
       } else {
-        right.appendChild(makeBadge(t("sched.idle"), "muted"));
+        badgeText = t("sched.idle");
+        badgeVariant = "muted";
       }
+      tdStatus.appendChild(makeBadge(badgeText, badgeVariant));
 
-      row.appendChild(left);
-      row.appendChild(right);
-      schedList.appendChild(row);
+      tr.appendChild(tdName);
+      tr.appendChild(tdNext);
+      tr.appendChild(tdStatus);
+      scheduleBody.appendChild(tr);
     }
 
-    // Recent outcomes filtered for this account.
-    var historyList = document.getElementById("wb-history-list");
+    var historyBody = document.getElementById("wb-history-body");
+    var historyWrap = document.getElementById("wb-history-wrap");
     var historyEmpty = document.getElementById("wb-history-empty");
-    clearChildren(historyList);
+    clearChildren(historyBody);
 
     var targetIdx = (snapAcct && snapAcct.auth_index) || (hostAcct && hostAcct.authIndex) || "";
     var targetLabel = (snapAcct && snapAcct.label) || (hostAcct && hostAcct.accountLabel) || "";
@@ -1488,7 +1484,10 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     if (hostAcct || snapAcct) {
       for (var hi = 0; hi < historyRuns.length && matchedCount < 12; hi++) {
         var run = historyRuns[hi];
-        if (!run || !Array.isArray(run.results)) continue;
+        if (!run) continue;
+        var runTask = typeof run.task === "string" ? run.task.trim().toLowerCase() : "";
+        if (isGlobal && runTask === "travel") continue;
+        if (!Array.isArray(run.results)) continue;
         for (var ri = 0; ri < run.results.length && matchedCount < 12; ri++) {
           var res = run.results[ri];
           if (!res) continue;
@@ -1503,60 +1502,48 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
           if (!idxMatch && !labelMatch) continue;
 
           matchedCount++;
-          var hRow = document.createElement("div");
-          hRow.className = "wb-row";
+          var hRow = document.createElement("tr");
 
-          var hLeft = document.createElement("div");
-          hLeft.className = "wb-row-left";
-          var hTask = document.createElement("span");
-          hTask.textContent = taskLabel(run.task || "");
-          var hTrigger = document.createElement("span");
-          hTrigger.className = "mono wb-section-sub";
-          hTrigger.textContent = triggerLabel(run.trigger || "");
-          hLeft.appendChild(hTask);
-          hLeft.appendChild(hTrigger);
+          var hTask = document.createElement("td");
+          hTask.textContent = taskLabel(run.task, isGlobal);
 
-          var hRight = document.createElement("div");
-          hRight.className = "wb-row-right";
-          var hTime = document.createElement("span");
-          hTime.className = "mono wb-section-sub";
-          hTime.textContent = formatRFC3339UTC(run.finished_at || run.started_at);
-          hRight.appendChild(hTime);
-          hRight.appendChild(makeBadge(outcomeLabel(res.status), outcomeVariant(res.status)));
+          var hTrigger = document.createElement("td");
+          hTrigger.textContent = triggerLabel(run.trigger);
 
-          hRow.appendChild(hLeft);
-          hRow.appendChild(hRight);
-
+          var hOutcome = document.createElement("td");
+          hOutcome.appendChild(makeBadge(outcomeLabel(res.status), outcomeVariant(res.status)));
           var detailMsg = res.message || run.error || "";
           if (detailMsg) {
             var hMsg = document.createElement("div");
-            hMsg.className = "wb-row-msg";
+            hMsg.className = "wb-cell-note";
             hMsg.textContent = detailMsg;
-            hRow.appendChild(hMsg);
+            hOutcome.appendChild(hMsg);
           }
-          historyList.appendChild(hRow);
+
+          var hTime = document.createElement("td");
+          hTime.className = "mono";
+          setRFC3339Time(hTime, run.finished_at || run.started_at, false);
+
+          hRow.appendChild(hTask);
+          hRow.appendChild(hTrigger);
+          hRow.appendChild(hOutcome);
+          hRow.appendChild(hTime);
+          historyBody.appendChild(hRow);
         }
       }
     }
     historyEmpty.hidden = matchedCount > 0;
+    historyWrap.hidden = matchedCount === 0;
   }
 
-  // Action button listeners.
   document.getElementById("wb-btn-refresh").addEventListener("click", function () {
     postDrawerAction({ action: "refresh-account" });
-  });
-  document.getElementById("wb-btn-quota").addEventListener("click", function () {
-    postDrawerAction({ action: "open-tab", tab: "quota" });
-  });
-  document.getElementById("wb-btn-models").addEventListener("click", function () {
-    postDrawerAction({ action: "open-tab", tab: "models" });
   });
   document.getElementById("wb-btn-reauth").addEventListener("click", function () {
     if (hostContext && hostContext.account && hostContext.account.runtimeOnly === true) return;
     postDrawerAction({ action: "start-reauth" });
   });
 
-  // Initialize locale from SSR lang or browser preferences.
   var initialLang = normLocale(root.getAttribute("lang") || "") || "en";
   if (root.getAttribute("data-explicit-lang") !== "1") {
     var navLangs = (navigator.languages && navigator.languages.length) ? navigator.languages : [navigator.language];

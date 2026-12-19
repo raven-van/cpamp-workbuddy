@@ -18,6 +18,7 @@ Native **CLIProxyAPI v8** (`ABIVersion=1`, `SchemaVersion=15`) + **CPAMP v2** C-
   - Credential-wide quota exhaustion (`14018`) is reported to the scheduler (the executor's `req.AuthID` is translated to the runtime `auth_index`), which issues a bounded `host.routing.reset_cooldown` callback only after a fresh balance snapshot observes credit recovery (`remaining > 0` or `unlimited`) on an enabled account (`no-op` on older CPA hosts, with a one-time warning).
 - **Native `QuotaProvider`**
   - Serves `GET`/`POST /v8/management/plugins/<id>/quota` for both `workbuddy-cn` and `workbuddy-global` credentials, returning CPAMP v2-compatible `Subscription`, `Summary`, `Groups`, and `Buckets` (remaining credits, active packages, RFC3339 reset timestamps).
+  - Known quota strings (plan/package labels, `积分` units, expiry and summary labels) use a Simplified Chinese fallback for both regions because the pinned `QuotaFetchRequest` ABI carries no locale field and the plugin has no locale config; unknown package names are preserved verbatim.
 - **Built-in Lifecycle-Managed Background Scheduler**
   - Runs inside CPA using `host.auth.*` and `host.http.do` callbacks; hot-reloads on `plugin.reconfigure` and drains cleanly on `plugin.quiesce` / `shutdown`.
   - Daily check-in for CN (5xx/`10001`-only retry backoff, already-checked-in idempotency, balance refresh even after business failure) + read-only balance refresh for Global.
@@ -27,16 +28,15 @@ Native **CLIProxyAPI v8** (`ABIVersion=1`, `SchemaVersion=15`) + **CPAMP v2** C-
   - Seasonal/promotional activity tasks isolated behind `experimental_activity_tasks_enabled: false`.
 - **CPAMP v2 Visual Config, Tier 2 Open-Access Extension & Embedded Views**
   - Native `Metadata.ConfigFields` schema rendered in CPAMP v2's plugin config drawer.
-  - **Tier 2 Extension Manifest v1** at `GET /v0/management/cpamp-ext/<pluginID>/manifest`: opts into the native UI kit, declares localized provider branding (`WorkBuddy CN` / `WorkBuddy Global`), unified OAuth metadata (browser flow, `supportsCallback: false`), and the `account-detail` drawer tab. Older CPAMP hosts that do not fetch the manifest continue working unchanged.
+  - **Tier 2 Extension Manifest v1** at `GET /v0/management/cpamp-ext/<pluginID>/manifest`: opts into the native UI kit, declares localized provider branding (`WorkBuddy CN` / `WorkBuddy Global`), unified OAuth metadata (browser flow, `supportsCallback: false`), logo assets, and the `account-detail` drawer tab named `WorkBuddy`. Older CPAMP hosts that do not fetch the manifest continue working unchanged.
   - Authenticated `/v0/management/<pluginID>/*` JSON endpoints for status, accounts, task history, and manual triggers.
-  - Read-only SSR HTML status page at `/v0/resource/plugins/<pluginID>/status`, upgraded for CPAMP v2's **Tier 2 Native Visual Kit** (transparent canvas with `cpamp:plugin-host-context`, `cpamp:plugin-theme`, and `cpamp:plugin-locale` sync) while preserving zero-storage, zero-external-asset Tier 1 fallback compatibility.
-  - **Account detail drawer tab** at `/v0/resource/plugins/<pluginID>/account-tab.html`: per-account credits, maintenance schedule, recent task outcomes, and channel-token-gated `cpamp:plugin-action` controls (`refresh-account`, `open-tab`, `start-reauth`) with zero cookies/`localStorage`/management fetches.
+  - **Account detail drawer tab** at `/v0/resource/plugins/<pluginID>/account-tab.html`: compact native CPAMP drawer sections showing masked UID, token expiry, localized credits, maintenance schedule, recent task outcomes, and channel-token-gated `cpamp:plugin-action` controls (`refresh-account`, `start-reauth`) with zero cookies/`localStorage`/management fetches and live light/dark + `zh-CN`/`zh-TW`/`en` host sync.
 
 ## Requirements
 
 - Go `1.26.11+` with `CGO_ENABLED=1` and a C toolchain (`gcc` / `clang`)
 - CLIProxyAPI `v8.1.29+` (`ABIVersion=1`, `SchemaVersion=15`); older CPA builds (`< v8.1.29`) remain supported at runtime with reduced plugin ABI surface
-- Optional: CPAMP v2 for visual plugin configuration, Tier 2 extension manifest, OAuth login cards, credit quota display, embedded status page, and account drawer tab (Tier 1 CPAMP hosts keep the read-only fallbacks)
+- Optional: CPAMP v2 for visual plugin configuration, Tier 2 extension manifest, OAuth login cards, credit quota display, and account drawer tab
 
 ## Building
 
@@ -149,7 +149,7 @@ Once enabled, CPAMP v2 automatically displays two custom OAuth login cards:
 
 Both use CPAMP v2's standard status polling (`GET /v0/management/get-auth-status?state=...`) and persist separate region-tagged credential files (`workbuddy-cn-<uid>.json` and `workbuddy-global-<uid>.json`).
 
-## ManagementAPI & Status Page
+## ManagementAPI & Embedded Resources
 
 Authenticated ManagementAPI endpoints (replace `<pluginID>` with the `.so` basename ID, default `workbuddy`):
 
@@ -165,9 +165,9 @@ Authenticated ManagementAPI endpoints (replace `<pluginID>` with the `.so` basen
 | `POST` | `/v0/management/<pluginID>/tasks/experimental` | Run gated seasonal tasks (`403` unless `experimental_activity_tasks_enabled: true`) |
 | `GET` | `/v0/management/cpamp-ext/<pluginID>/manifest` | Tier 2 Extension Manifest v1: native UI kit opt-in, localized branding, unified OAuth metadata, account drawer tab declaration |
 
-CPAMP v2 embedded plugin views (zero external assets, zero cookies/`localStorage`/management fetches, compatible with both Tier 2 same-origin iframes and Tier 1 fallbacks):
-- `/v0/resource/plugins/<pluginID>/status` — Tier 2 Native Visual Kit status page (transparent canvas, `cpamp:plugin-host-context` / `cpamp:plugin-theme` / `cpamp:plugin-locale` sync; mounted under the **WorkBuddy** plugin menu item).
-- `/v0/resource/plugins/<pluginID>/account-tab.html` — per-account credits, maintenance schedule, recent task outcomes, and gated `cpamp:plugin-action` controls shown in CPAMP v2's account detail drawer.
+CPAMP v2 embedded plugin resources (zero external assets, zero cookies/`localStorage`/management fetches):
+- `/v0/resource/plugins/<pluginID>/logo.svg` — embedded WorkBuddy SVG logo referenced by the manifest.
+- `/v0/resource/plugins/<pluginID>/account-tab.html` — Tier 2 account detail drawer tab named `WorkBuddy`, with masked UID, expiry, credits, localized maintenance schedule/history, and gated `cpamp:plugin-action` controls (`cpamp:plugin-host-context` / `cpamp:plugin-theme` / `cpamp:plugin-locale` sync).
 
 ## Architecture
 

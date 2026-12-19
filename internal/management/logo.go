@@ -2,9 +2,7 @@ package management
 
 import (
 	_ "embed"
-	"html/template"
 	"net/http"
-	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -15,15 +13,6 @@ const LogoResourcePath = "/v0/resource/plugins/" + DefaultPluginID + "/logo.svg"
 
 //go:embed logo.svg
 var logoSVGBytes []byte
-
-// inlineLogoHTML holds an HTML5 inline SVG copy without the http:// XML
-// namespace declaration so the sandboxed SSR status page never contains raw
-// http:// literals or external asset references.
-var inlineLogoHTML = template.HTML(strings.ReplaceAll(
-	strings.ReplaceAll(string(logoSVGBytes), ` xmlns="http://www.w3.org/2000/svg"`, ""),
-	`width="40" height="40"`,
-	`class="wb-logo" width="32" height="32" aria-hidden="true"`,
-))
 
 func svgResponse(status int, body []byte) pluginapi.ManagementResponse {
 	return pluginapi.ManagementResponse{
