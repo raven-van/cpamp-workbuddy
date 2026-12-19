@@ -281,10 +281,8 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
   @media (prefers-color-scheme: dark) {
-    :root:not([data-cpamp-plugin-host]) {
-      color-scheme: dark;
-    }
     html:not([data-cpamp-plugin-host]):not([data-theme="light"]):not([data-theme="white"]):not([data-theme-attr="white"]) {
+      color-scheme: dark;
       --app-surface-strong: rgba(24, 24, 27, 0.98);
       --app-surface-muted: rgba(30, 30, 34, 0.88);
       --app-text-primary: #f1f5f9;
@@ -307,9 +305,6 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
       --info-fg: #60a5fa;
       --muted-bg: rgba(148, 163, 184, 0.16);
       --muted-fg: #94a3b8;
-    }
-    html:not([data-theme="dark"]):not([data-theme-attr="dark"]) {
-      color-scheme: light;
     }
   }
   html[data-theme="dark"],
@@ -1029,11 +1024,11 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
   }
 
   function applyLocaleHint(locale, language) {
-    var hasLocale = typeof locale === "string";
-    var hasLanguage = typeof language === "string";
-    if (!hasLocale && !hasLanguage) return false;
-    var next = pickLocale(hasLocale ? locale : language);
-    if (!next || next === currentLang) return false;
+    var raw = (typeof locale === "string" && locale.trim()) ? locale
+      : ((typeof language === "string" && language.trim()) ? language : "");
+    if (!raw) return false;
+    var next = pickLocale(raw);
+    if (next === currentLang) return false;
     currentLang = next;
     return true;
   }
@@ -1293,11 +1288,6 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     return task === "travel" || task === "experimental";
   }
 
-  function isSkippedOutcome(status) {
-    var s = typeof status === "string" ? status.trim().toLowerCase() : "";
-    return s === "skipped" || s.indexOf("skipped_") === 0;
-  }
-
   function taskLabel(task, isGlobal) {
     var s = normTask(task);
     if (s === "checkin") return isGlobal ? t("task.balanceSync") : t("task.checkin");
@@ -1320,8 +1310,11 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     if (!hostContext || typeof hostContext.channelToken !== "string" || !hostContext.channelToken) return;
     var drawerH = 0;
     try {
-      if (root && typeof root.getBoundingClientRect === "function") {
-        drawerH = Math.ceil(root.getBoundingClientRect().height);
+      var drawerEl = document.querySelector(".wb-drawer");
+      if (drawerEl) {
+        var drawerRect = typeof drawerEl.getBoundingClientRect === "function" ? drawerEl.getBoundingClientRect() : null;
+        var intrinsic = Math.max(drawerEl.scrollHeight || 0, drawerRect ? drawerRect.height || 0 : 0);
+        if (intrinsic > 0) drawerH = Math.ceil(intrinsic);
       }
     } catch (e) {}
     var bodyH = 0;
@@ -1331,7 +1324,14 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
         bodyH = Math.max(document.body.scrollHeight || 0, bodyRect ? Math.ceil(bodyRect.height) : 0);
       }
     } catch (e) {}
-    var measured = drawerH > 0 ? drawerH : (bodyH > 0 ? Math.ceil(bodyH) : (root ? Math.ceil(root.scrollHeight) : 120));
+    var rootH = 0;
+    try {
+      if (root) {
+        var rootRect = typeof root.getBoundingClientRect === "function" ? root.getBoundingClientRect() : null;
+        rootH = Math.max(root.scrollHeight || 0, rootRect ? Math.ceil(rootRect.height || 0) : 0);
+      }
+    } catch (e) {}
+    var measured = drawerH > 0 ? drawerH : (bodyH > 0 ? Math.ceil(bodyH) : (rootH > 0 ? Math.ceil(rootH) : 120));
     var height = Math.max(120, Math.min(4000, measured));
     if (!force && height === lastPostedHeight) return;
     lastPostedHeight = height;
@@ -1345,21 +1345,28 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
   }
 
   var resizeFrame = null;
+  var pendingResizeForce = false;
   function scheduleResize(force) {
+    pendingResizeForce = pendingResizeForce || !!force;
     if (resizeFrame !== null) return;
     if (resizeTimer !== null) {
       clearTimeout(resizeTimer);
       resizeTimer = null;
     }
+    var run = function () {
+      var shouldForce = pendingResizeForce;
+      pendingResizeForce = false;
+      postResize(shouldForce);
+    };
     if (typeof window.requestAnimationFrame === "function") {
       resizeFrame = window.requestAnimationFrame(function () {
         resizeFrame = null;
-        postResize(force);
+        run();
       });
     } else {
       resizeTimer = setTimeout(function () {
         resizeTimer = null;
-        postResize(force);
+        run();
       }, 16);
     }
   }
@@ -1367,7 +1374,7 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
   var drawerObserved = null;
   if (IS_EMBEDDED && typeof window.ResizeObserver === "function" && root) {
     try {
-      drawerObserved = root.querySelector ? root.querySelector(".wb-drawer") : null;
+      drawerObserved = document.querySelector(".wb-drawer");
       if (!drawerObserved) drawerObserved = root;
       var resizeObserver = new window.ResizeObserver(function () {
         scheduleResize(false);
@@ -1514,7 +1521,7 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     clearChildren(scheduleBody);
     var nextRuns = (WB_SNAPSHOT && WB_SNAPSHOT.next_runs && typeof WB_SNAPSHOT.next_runs === "object") ? WB_SNAPSHOT.next_runs : {};
     var canonicalNextRuns = {};
-    var taskOrder = ["checkin", "keepalive", "activity", "travel", "experimental"];
+    var taskOrder = ["checkin", "keepalive", "activity", "travel"];
     var nextRunKeys = Object.keys(nextRuns);
     for (var nk = 0; nk < nextRunKeys.length; nk++) {
       var rawKey = nextRunKeys[nk];
@@ -1532,6 +1539,7 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       var taskName = taskOrder[ti];
       if (isGlobal && taskHiddenForGlobal(taskName)) continue;
       var nextIso = canonicalNextRuns[taskName];
+      var taskSkipped = isDisabled || isRuntimeOnly || (skipTasks && taskName !== "keepalive");
 
       var tr = document.createElement("tr");
       var tdName = document.createElement("td");
@@ -1539,7 +1547,12 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
 
       var tdNext = document.createElement("td");
       tdNext.className = "mono";
-      setNextRunTime(tdNext, nextIso);
+      if (taskSkipped) {
+        tdNext.textContent = "—";
+        tdNext.removeAttribute("title");
+      } else {
+        setNextRunTime(tdNext, nextIso);
+      }
 
       var tdStatus = document.createElement("td");
       var badgeText;
@@ -1622,12 +1635,7 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
 
           var hTime = document.createElement("td");
           hTime.className = "mono";
-          if (isSkippedOutcome(res.status)) {
-            hTime.textContent = "—";
-            hTime.removeAttribute("title");
-          } else {
-            setRFC3339Time(hTime, run.finished_at || run.started_at, false);
-          }
+          setRFC3339Time(hTime, run.finished_at || run.started_at, false);
 
           hRow.appendChild(hTask);
           hRow.appendChild(hTrigger);
@@ -1656,10 +1664,6 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       var m = normLocale(navLangs[n]);
       if (m) {
         initialLang = m;
-        break;
-      }
-      if (typeof navLangs[n] === "string" && navLangs[n].trim()) {
-        initialLang = pickLocale(navLangs[n]);
         break;
       }
     }
@@ -1698,6 +1702,7 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       lastPostedHeight = 0;
 
       applyTheme(data.theme);
+      applyThemeAttribute(data.themeAttribute);
       if (data.dir === "rtl" || data.dir === "ltr") {
         applyDir(data.dir);
       }
@@ -1733,12 +1738,7 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
 
     if (data.type === "cpamp:plugin-locale" && data.version === 1) {
       applyDir(data.dir === "rtl" ? "rtl" : "ltr");
-      if (data.locale !== undefined || data.language !== undefined) {
-        var updatedLang = pickLocale(data.locale !== undefined ? data.locale : data.language);
-        if (updatedLang) {
-          currentLang = updatedLang;
-        }
-      }
+      applyLocaleHint(data.locale, data.language);
       render();
       revealPage();
       scheduleResize(false);
