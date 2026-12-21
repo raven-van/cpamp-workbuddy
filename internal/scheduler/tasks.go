@@ -294,6 +294,7 @@ type RunRecord struct {
 // It is never populated for Global accounts and contains no secret material.
 type AccountGrowthSnapshot struct {
 	CheckedInDate        string    `json:"checked_in_date,omitempty"`
+	ActiveDate           string    `json:"active_date,omitempty"`
 	StreakDays           *int      `json:"streak_days,omitempty"`
 	MakeupCards          *int      `json:"makeup_cards,omitempty"`
 	RewardSummary        string    `json:"reward_summary,omitempty"`

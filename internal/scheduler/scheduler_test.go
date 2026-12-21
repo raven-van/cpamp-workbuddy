@@ -3648,6 +3648,16 @@ func TestTriggerAccountTaskTravelAndActivityGrowth(t *testing.T) {
 	} else if len(rec.Results) != 1 || rec.Results[0].Status != "reported" {
 		t.Fatalf("unexpected activity result: %+v", rec.Results)
 	}
+	postAct := sched.Accounts(context.Background())
+	if len(postAct) != 1 || postAct[0].Growth == nil {
+		t.Fatalf("growth missing after activity: %+v", postAct)
+	}
+	if postAct[0].Growth.ActiveDate != "2026-12-16" {
+		t.Fatalf("active_date after activity = %q, want 2026-12-16", postAct[0].Growth.ActiveDate)
+	}
+	if postAct[0].Growth.TravelStatus != "ready" {
+		t.Fatalf("travel_status after activity with skipped_has_buddy = %q, want ready", postAct[0].Growth.TravelStatus)
+	}
 
 	recTravel, err := sched.TriggerAccountTask(context.Background(), "idx-cn-growth", TaskTravel)
 	if err != nil {
@@ -3736,6 +3746,8 @@ func TestRefreshAccountGrowthReadOnlyCNProbe(t *testing.T) {
 			switch {
 			case strings.HasSuffix(req.URL, "/activity/growth/streak"):
 				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"days":17,"checked_in_today":true,"makeup_cards":{"balance":3,"max":5}}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/heatmap"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"cells":[{"date":"2026-12-16","score":5}]}}`)}, nil
 			case strings.HasSuffix(req.URL, "/activity/growth/buddy/travel/status"):
 				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"status":"claimable","reward_credit":15,"location_id":4}}`)}, nil
 			case strings.HasSuffix(req.URL, "/v2/activity/growth/tasks"):
@@ -3816,6 +3828,9 @@ func TestRefreshAccountGrowthReadOnlyCNProbe(t *testing.T) {
 	if g.CheckedInDate != "2026-12-16" {
 		t.Fatalf("checked_in_date = %q, want 2026-12-16", g.CheckedInDate)
 	}
+	if g.ActiveDate != "2026-12-16" {
+		t.Fatalf("active_date = %q, want 2026-12-16", g.ActiveDate)
+	}
 	if g.TravelStatus != "claimed" {
 		t.Fatalf("travel_status = %q, want claimed", g.TravelStatus)
 	}
@@ -3835,9 +3850,10 @@ func TestRefreshAccountGrowthReadOnlyCNProbe(t *testing.T) {
 		t.Fatalf("growth.updated_at = %v, want %v", g.UpdatedAt, now)
 	}
 
-	// Only the 3 CN personal GET probes happened; never a POST/claim call.
+	// Only the 4 CN personal GET probes happened; never a POST/claim call.
 	wantPaths := []string{
 		"/activity/growth/streak",
+		"/activity/growth/heatmap",
 		"/activity/growth/buddy/travel/status",
 		"/v2/activity/growth/tasks",
 	}
@@ -3882,14 +3898,33 @@ func TestRefreshAccountGrowthReadOnlyCNProbe(t *testing.T) {
 		t.Fatalf("second RefreshAccountGrowth error: %v", err)
 	}
 	g = snap.Growth
-	if g.TravelStatus != "idle" || g.TravelReward != nil || g.TravelLocation != "" {
-		t.Fatalf("stale travel state not cleared: %+v", g)
+	if g.TravelStatus != "ready" || g.TravelReward != nil || g.TravelLocation != "" {
+		t.Fatalf("stale travel state not cleared / expected ready: %+v", g)
 	}
 	if g.StreakDays == nil || *g.StreakDays != 18 || g.GrowthTasksTotal == nil || *g.GrowthTasksTotal != 0 {
 		t.Fatalf("second probe values wrong: %+v", g)
 	}
 	if g.CheckedInDate != "2026-12-16" {
 		t.Fatalf("checked_in_date changed unexpectedly: %q", g.CheckedInDate)
+	}
+
+	// A response explicitly indicating no buddy maps to no_active_buddy.
+	httpClient.mu.Lock()
+	httpClient.handler = func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		switch {
+		case strings.HasSuffix(req.URL, "/activity/growth/buddy/travel/status"):
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"has_buddy":false,"status":"idle"}}`)}, nil
+		default:
+			return pluginapi.HTTPResponse{StatusCode: 404}, nil
+		}
+	}
+	httpClient.mu.Unlock()
+	snap, err = sched.RefreshAccountGrowth(context.Background(), "idx-cn-personal")
+	if err != nil {
+		t.Fatalf("third RefreshAccountGrowth error: %v", err)
+	}
+	if snap.Growth == nil || snap.Growth.TravelStatus != "no_active_buddy" {
+		t.Fatalf("expected no_active_buddy when has_buddy=false, got %+v", snap.Growth)
 	}
 }
 

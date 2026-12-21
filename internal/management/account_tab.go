@@ -65,6 +65,8 @@ type accountTabAccount struct {
 type accountTabGrowth struct {
 	CheckedInToday       bool     `json:"checked_in_today,omitempty"`
 	CheckedInDate        string   `json:"checked_in_date,omitempty"`
+	ActiveToday          bool     `json:"active_today,omitempty"`
+	ActiveDate           string   `json:"active_date,omitempty"`
 	StreakDays           *int     `json:"streak_days,omitempty"`
 	MakeupCards          *int     `json:"makeup_cards,omitempty"`
 	RewardSummary        string   `json:"reward_summary,omitempty"`
@@ -280,6 +282,8 @@ func sanitizeAccountTabGrowth(g *AccountGrowthView) *accountTabGrowth {
 	out := &accountTabGrowth{
 		CheckedInToday: g.CheckedInToday,
 		CheckedInDate:  g.CheckedInDate,
+		ActiveToday:    g.ActiveToday,
+		ActiveDate:     g.ActiveDate,
 		RewardSummary:  g.RewardSummary,
 		TravelStatus:   g.TravelStatus,
 		TravelLocation: g.TravelLocation,
@@ -678,20 +682,28 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     font-size: 11px;
     font-weight: 400;
   }
-  .wb-expiry-banner {
+  .cpamp-drawer-section.wb-expiry-banner {
     display: flex;
+    flex-direction: row;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 6px 10px;
-    border-color: var(--warn-fg, var(--app-border-strong));
+    gap: 8px 12px;
+    padding: 10px 14px;
+    border-color: color-mix(in srgb, var(--warn-fg, #b45309) 34%, var(--border-color, var(--app-border)));
     background: var(--warn-bg);
     color: var(--warn-fg);
   }
   .wb-expiry-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    text-align: left;
     font-size: 12px;
     font-weight: 500;
     line-height: 1.45;
+  }
+  .cpamp-drawer-section.wb-expiry-banner .cpamp-btn {
+    flex: none;
   }
   .wb-notice {
     padding: 6px 0 0;
@@ -765,7 +777,7 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     width: 18px;
     height: 18px;
     border-radius: 50%;
-    background: var(--primary-contrast, #ffffff);
+    background: #ffffff;
     box-shadow: 0 1px 2px rgba(15, 23, 42, 0.16), 0 0 0 1px color-mix(in srgb, var(--border-color, rgba(15, 23, 42, 0.12)) 90%, transparent);
     transition: transform 0.14s ease, background-color 0.14s ease;
   }
@@ -775,7 +787,12 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
   }
   .wb-switch:checked::after {
     transform: translateX(18px);
-    background: var(--primary-contrast, #ffffff);
+    background: #ffffff;
+  }
+  html[data-theme="dark"] .wb-switch:not(:checked),
+  html[data-theme-attr="dark"] .wb-switch:not(:checked) {
+    background: rgba(148, 163, 184, 0.28);
+    box-shadow: inset 0 0 0 1px rgba(148, 163, 184, 0.36);
   }
   .wb-switch:focus-visible {
     outline: 2px solid var(--accent-color);
@@ -902,6 +919,13 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     <div class="wb-notice wb-notice-muted" id="wb-growth-enterprise" hidden data-i18n="growth.enterprise">Enterprise accounts do not have personal daily check-in, buddy travel, or growth-center tasks.</div>
     <div class="wb-notice wb-notice-muted" id="wb-growth-global-note" hidden data-i18n="growth.globalNote">Global only supports balance sync, token keepalive, and activity heartbeat; CN-only daily check-in, buddy travel, and growth-center tasks do not apply.</div>
     <div class="wb-kv-list" id="wb-growth-kv"></div>
+    <div class="wb-toggle-row" id="wb-exp-toggle-row" hidden>
+      <div class="wb-toggle-text">
+        <span class="wb-toggle-label" data-i18n="exp.label">Enable Growth Event Claims (Global)</span>
+        <span class="wb-toggle-hint" data-i18n="exp.hint">Global plugin setting for all CN accounts; scans and claims completed event rewards only.</span>
+      </div>
+      <input type="checkbox" class="wb-switch" id="wb-exp-toggle" role="switch" aria-label="Enable Growth Event Claims (Global)" disabled>
+    </div>
   </section>
 
   <section class="cpamp-drawer-section" aria-labelledby="wb-schedule-heading">
@@ -965,6 +989,9 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
   var pluginRoutesReady = false;
   var pluginRouteMap = {};
   var hostHasRequestCap = false;
+  var pluginConfigReady = false;
+  var pendingExpToggle = false;
+  var expRefreshTimers = [];
   var pendingBridgeRequests = {};
   var bridgeRequestSeq = 0;
   var BRIDGE_REQUEST_TIMEOUT_MS = 35000;
@@ -1016,6 +1043,12 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "skip.savedOn": "Auto maintenance tasks are now skipped.",
       "skip.savedOff": "Auto maintenance tasks are resumed.",
       "skip.failed": "Failed to update skip setting.",
+      "exp.label": "Enable Growth Event Claims (Global)",
+      "exp.hint": "Global plugin setting for all CN accounts; scans and claims completed event rewards only.",
+      "exp.disabledTooltip": "Unavailable without host config bridge.",
+      "exp.savedOn": "Growth event claims enabled globally for all CN accounts.",
+      "exp.savedOff": "Growth event claims disabled globally for all CN accounts.",
+      "exp.failed": "Failed to update growth event setting.",
       "growth.enterprise": "Enterprise accounts do not have personal daily check-in, buddy travel, or growth-center tasks.",
       "growth.globalNote": "Global only supports balance sync, token keepalive, and activity heartbeat; CN-only daily check-in, buddy travel, and growth-center tasks do not apply.",
       "growth.scope.global": "Global scope",
@@ -1032,6 +1065,10 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "growth.notCheckedIn": "Not checked in",
       "growth.notSynced": "Not synced",
       "growth.notProbed": "Not probed",
+      "growth.activeToday": "Active today",
+      "growth.checkinUnconfirmed": "Check-in unconfirmed",
+      "growth.pendingCheckin": "Pending check-in",
+      "growth.checkinActionHint": "Click Run Check-in below",
       "growth.activeHeartbeat": "Activity Heartbeat",
       "growth.balanceSync": "Balance Sync",
       "growth.heartbeatValue": "last {time} · {status}",
@@ -1051,6 +1088,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "growth.travel.departed": "Departed",
       "growth.travel.no_active_buddy": "No buddy",
       "growth.travel.idle": "Idle",
+      "growth.travel.ready": "Adopted · Ready",
       "growth.travel.travelingPlain": "Traveling",
       "growth.travel.unknown": "—",
       "growth.location": "Location {n}",
@@ -1072,7 +1110,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "sched.runtimeOnly": "Skipped (runtime only)",
       "sched.optOut": "Skipped (opt-out)",
       "sched.disabled": "Disabled",
-      "sched.enableInSettings": "Enable in plugin settings",
+      "sched.enableInSettings": "Enable in Activity & Growth above",
       "task.checkin": "Daily Check-in",
       "task.balanceSync": "Balance Sync",
       "task.keepalive": "Token Keepalive",
@@ -1160,7 +1198,34 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "detail.skippedGlobal": "Not applicable on Global",
       "detail.skippedDisabled": "Skipped (account disabled)",
       "detail.skippedTasksDisabled": "Skipped (auto maintenance disabled)",
-      "detail.checkinGlobalReadOnly": "Daily check-in is CN-only; read-only balance fetched on Global"
+      "detail.checkinGlobalReadOnly": "Daily check-in is CN-only; read-only balance fetched on Global",
+      "detail.noActiveBuddy": "No active buddy",
+      "detail.buddyTraveling": "Buddy is traveling",
+      "detail.dailyTravelLimit": "Daily travel limit reached",
+      "detail.rateLimited": "Rate limited; skipped without penalty",
+      "detail.recoveredAutoDisabled": "Auto-disabled credential recovered via keepalive refresh",
+      "detail.recoveryProbeFailed": "Auto-disabled recovery probe failed",
+      "reward.gift": "Event gift +{n} credits",
+      "reward.comp": "Compensation +{n} credits",
+      "reward.redeemDays": "{n}d streak reward",
+      "reward.redeemOther": "{tier} streak reward",
+      "reward.lottery": "Lottery",
+      "reward.makeup": "Makeup applied",
+      "tok.streak": "Streak {n}d",
+      "tok.reports": "Reports {sent}/{req}",
+      "tok.gift": "Gift +{n} credits",
+      "tok.comp": "Compensation +{n} credits",
+      "tok.redeemDays": "Claimed {n}d reward",
+      "tok.redeemOther": "Claimed {tier} reward",
+      "tok.lottery": "Lottery drawn",
+      "tok.location": "Location #{n}",
+      "tok.growth": "Growth tasks claimed: {n}",
+      "tok.school": "School events claimed: {n}",
+      "tok.skippedHasBuddy": "Buddy already adopted",
+      "tok.adopted": "Buddy adopted",
+      "tok.skippedFirstBuddyPrecondition": "Adoption precondition not met",
+      "tok.reward": "Travel reward +{n} credits",
+      "tok.makeup": "Makeup applied"
     },
     "zh-CN": {
       "doc.title": "WorkBuddy 账号",
@@ -1208,6 +1273,12 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "skip.savedOn": "已开启跳过自动维护任务。",
       "skip.savedOff": "已恢复自动维护任务。",
       "skip.failed": "更新跳过设置失败。",
+      "exp.label": "启用成长活动领奖（全局）",
+      "exp.hint": "全局插件配置，对所有国内版账号生效；仅自动扫描并领取已完成活动奖励。",
+      "exp.disabledTooltip": "未接入宿主配置桥接时不可操作。",
+      "exp.savedOn": "已全局启用成长活动领奖（对所有国内版账号生效）。",
+      "exp.savedOff": "已全局关闭成长活动领奖（对所有国内版账号生效）。",
+      "exp.failed": "更新成长活动配置失败。",
       "growth.enterprise": "企业账号不适用个人每日签到、伙伴漫游与成长中心活动。",
       "growth.globalNote": "国际版仅支持余额同步、令牌保活与活跃心跳；国内版专属每日签到、伙伴漫游与成长中心活动不适用。",
       "growth.scope.global": "国际版范围",
@@ -1224,6 +1295,10 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "growth.notCheckedIn": "今日未签",
       "growth.notSynced": "未查询",
       "growth.notProbed": "未探测",
+      "growth.activeToday": "今日已活跃",
+      "growth.checkinUnconfirmed": "签到待确认",
+      "growth.pendingCheckin": "待签到",
+      "growth.checkinActionHint": "可点下方「立即签到」",
       "growth.activeHeartbeat": "活跃心跳",
       "growth.balanceSync": "余额同步",
       "growth.heartbeatValue": "{time} · {status}",
@@ -1243,6 +1318,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "growth.travel.departed": "已出发",
       "growth.travel.no_active_buddy": "未领养",
       "growth.travel.idle": "空闲",
+      "growth.travel.ready": "已领养 · 待出发",
       "growth.travel.travelingPlain": "漫游中",
       "growth.travel.unknown": "—",
       "growth.location": "位置 {n}",
@@ -1264,7 +1340,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "sched.runtimeOnly": "已跳过（仅运行时）",
       "sched.optOut": "已跳过（配置关闭）",
       "sched.disabled": "未启用",
-      "sched.enableInSettings": "可在插件配置中开启",
+      "sched.enableInSettings": "可在上方「活动与成长」中开启",
       "task.checkin": "每日签到",
       "task.balanceSync": "余额同步",
       "task.keepalive": "令牌保活",
@@ -1352,7 +1428,34 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "detail.skippedGlobal": "国际版不适用",
       "detail.skippedDisabled": "已跳过（账号已禁用）",
       "detail.skippedTasksDisabled": "已跳过（已关闭自动维护）",
-      "detail.checkinGlobalReadOnly": "每日签到仅限国内版；国际版已完成只读余额同步"
+      "detail.checkinGlobalReadOnly": "每日签到仅限国内版；国际版已完成只读余额同步",
+      "detail.noActiveBuddy": "暂无活跃伙伴",
+      "detail.buddyTraveling": "伙伴正在漫游中",
+      "detail.dailyTravelLimit": "今日漫游次数已达上限",
+      "detail.rateLimited": "触发限流，已无惩罚跳过",
+      "detail.recoveredAutoDisabled": "已通过保活续期自动恢复停用凭据",
+      "detail.recoveryProbeFailed": "自动停用恢复探测失败",
+      "reward.gift": "活动赠礼 +{n} 积分",
+      "reward.comp": "补偿 +{n} 积分",
+      "reward.redeemDays": "{n} 天连登奖励",
+      "reward.redeemOther": "{tier} 连登奖励",
+      "reward.lottery": "抽奖",
+      "reward.makeup": "已补签昨日",
+      "tok.streak": "连续 {n} 天",
+      "tok.reports": "活跃上报 {sent}/{req}",
+      "tok.gift": "赠礼 +{n} 积分",
+      "tok.comp": "补偿 +{n} 积分",
+      "tok.redeemDays": "已领 {n} 天奖励",
+      "tok.redeemOther": "已领 {tier} 奖励",
+      "tok.lottery": "已抽奖",
+      "tok.location": "地点 #{n}",
+      "tok.growth": "成长任务领奖 {n} 项",
+      "tok.school": "校园活动领奖 {n} 项",
+      "tok.skippedHasBuddy": "已有伙伴（无需领养）",
+      "tok.adopted": "已领养伙伴",
+      "tok.skippedFirstBuddyPrecondition": "尚未满足领养前置条件",
+      "tok.reward": "漫游奖励 +{n} 积分",
+      "tok.makeup": "已补签昨日"
     },
     "zh-TW": {
       "doc.title": "WorkBuddy 帳號",
@@ -1400,6 +1503,12 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "skip.savedOn": "已開啟略過自動維護任務。",
       "skip.savedOff": "已恢復自動維護任務。",
       "skip.failed": "更新略過設定失敗。",
+      "exp.label": "啟用成長活動領獎（全域）",
+      "exp.hint": "全域外掛設定，對所有國內版帳號生效；僅自動掃描並領取已完成活動獎勵。",
+      "exp.disabledTooltip": "未連接主機設定橋接時無法操作。",
+      "exp.savedOn": "已全域啟用成長活動領獎（對所有國內版帳號生效）。",
+      "exp.savedOff": "已全域關閉成長活動領獎（對所有國內版帳號生效）。",
+      "exp.failed": "更新成長活動設定失敗。",
       "growth.enterprise": "企業帳號不適用個人每日簽到、夥伴漫遊與成長中心活動。",
       "growth.globalNote": "國際版僅支援餘額同步、權杖保活與活躍心跳；國內版專屬每日簽到、夥伴漫遊與成長中心活動不適用。",
       "growth.scope.global": "國際版範圍",
@@ -1416,6 +1525,10 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "growth.notCheckedIn": "今日未簽",
       "growth.notSynced": "未查詢",
       "growth.notProbed": "未探測",
+      "growth.activeToday": "今日已活躍",
+      "growth.checkinUnconfirmed": "簽到待確認",
+      "growth.pendingCheckin": "待簽到",
+      "growth.checkinActionHint": "可點下方「立即簽到」",
       "growth.activeHeartbeat": "活躍心跳",
       "growth.balanceSync": "餘額同步",
       "growth.heartbeatValue": "{time} · {status}",
@@ -1435,6 +1548,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "growth.travel.departed": "已出發",
       "growth.travel.no_active_buddy": "未領養",
       "growth.travel.idle": "閒置",
+      "growth.travel.ready": "已領養 · 待出發",
       "growth.travel.travelingPlain": "漫遊中",
       "growth.travel.unknown": "—",
       "growth.location": "位置 {n}",
@@ -1456,7 +1570,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "sched.runtimeOnly": "已略過（僅執行階段）",
       "sched.optOut": "已略過（設定關閉）",
       "sched.disabled": "未啟用",
-      "sched.enableInSettings": "可於外掛設定中開啟",
+      "sched.enableInSettings": "可在上方「活動與成長」中開啟",
       "task.checkin": "每日簽到",
       "task.balanceSync": "餘額同步",
       "task.keepalive": "權杖保活",
@@ -1544,7 +1658,34 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "detail.skippedGlobal": "國際版不適用",
       "detail.skippedDisabled": "已略過（帳號已停用）",
       "detail.skippedTasksDisabled": "已略過（已關閉自動維護）",
-      "detail.checkinGlobalReadOnly": "每日簽到僅限國內版；國際版已完成唯讀餘額同步"
+      "detail.checkinGlobalReadOnly": "每日簽到僅限國內版；國際版已完成唯讀餘額同步",
+      "detail.noActiveBuddy": "暫無活躍夥伴",
+      "detail.buddyTraveling": "夥伴正在漫遊中",
+      "detail.dailyTravelLimit": "今日漫遊次數已達上限",
+      "detail.rateLimited": "觸發限流，已無懲罰略過",
+      "detail.recoveredAutoDisabled": "已透過保活續期自動恢復停用憑證",
+      "detail.recoveryProbeFailed": "自動停用恢復探測失敗",
+      "reward.gift": "活動贈禮 +{n} 積分",
+      "reward.comp": "補償 +{n} 積分",
+      "reward.redeemDays": "{n} 天連登獎勵",
+      "reward.redeemOther": "{tier} 連登獎勵",
+      "reward.lottery": "抽獎",
+      "reward.makeup": "已補簽昨日",
+      "tok.streak": "連續 {n} 天",
+      "tok.reports": "活躍上報 {sent}/{req}",
+      "tok.gift": "贈禮 +{n} 積分",
+      "tok.comp": "補償 +{n} 積分",
+      "tok.redeemDays": "已領 {n} 天獎勵",
+      "tok.redeemOther": "已領 {tier} 獎勵",
+      "tok.lottery": "已抽獎",
+      "tok.location": "地點 #{n}",
+      "tok.growth": "成長任務領獎 {n} 項",
+      "tok.school": "校園活動領獎 {n} 項",
+      "tok.skippedHasBuddy": "已有夥伴（無需領養）",
+      "tok.adopted": "已領養夥伴",
+      "tok.skippedFirstBuddyPrecondition": "尚未滿足領養前置條件",
+      "tok.reward": "漫遊獎勵 +{n} 積分",
+      "tok.makeup": "已補簽昨日"
     }
   };
 
@@ -1913,9 +2054,108 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     return taskStatusLabel(status);
   }
 
-  // localizeOutcomeDetail maps known backend English detail strings to the
-  // active locale. Genuinely dynamic / unknown error text falls through to
-  // rawDetail unchanged.
+  // formatRewardSummary localizes comma-separated backend reward tokens
+  // (e.g. "gift +50, redeem 14d, lottery") for the Activity & Growth card.
+  function formatRewardSummary(raw) {
+    if (typeof raw !== "string") return "";
+    var trimmed = raw.trim();
+    if (!trimmed) return "";
+    var parts = trimmed.split(",");
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var item = parts[i].trim();
+      if (!item) continue;
+      var m;
+      if ((m = /^gift\s+\+?([\d.]+)$/i.exec(item))) {
+        out.push(tpl("reward.gift", { n: m[1] }));
+      } else if ((m = /^(?:comp|compensation)\s+\+?([\d.]+)$/i.exec(item))) {
+        out.push(tpl("reward.comp", { n: m[1] }));
+      } else if ((m = /^redeem\s+(\d+)d$/i.exec(item))) {
+        out.push(tpl("reward.redeemDays", { n: m[1] }));
+      } else if ((m = /^redeem\s+(\S+)$/i.exec(item))) {
+        out.push(tpl("reward.redeemOther", { tier: m[1] }));
+      } else if (/^lottery$/i.test(item)) {
+        out.push(t("reward.lottery"));
+      } else if (/^makeup(?:\s+\S+)?$/i.test(item)) {
+        out.push(t("reward.makeup"));
+      } else {
+        out.push(item);
+      }
+    }
+    return out.join(" · ");
+  }
+
+  // parseStructuredOutcomeSummary localizes space-separated summary tokens
+  // produced by deriveResultSummary. Returns "" if any token is unrecognized
+  // so dynamic error strings remain untouched.
+  function parseStructuredOutcomeSummary(detail) {
+    var tokens = detail.split(/\s+/);
+    if (!tokens.length) return "";
+    var out = [];
+    var i = 0;
+    while (i < tokens.length) {
+      var tok = tokens[i];
+      var low = tok.toLowerCase();
+      var next = (i + 1 < tokens.length) ? tokens[i + 1] : "";
+      var m;
+      if (low === "streak" && (m = /^(\d+)d$/i.exec(next))) {
+        out.push(tpl("tok.streak", { n: m[1] }));
+        i += 2;
+      } else if (low === "reports" && (m = /^(\d+)\/(\d+)$/.exec(next))) {
+        out.push(tpl("tok.reports", { sent: m[1], req: m[2] }));
+        i += 2;
+      } else if (low === "gift" && (m = /^\+([\d.]+)$/.exec(next))) {
+        out.push(tpl("tok.gift", { n: m[1] }));
+        i += 2;
+      } else if ((low === "comp" || low === "compensation") && (m = /^\+([\d.]+)$/.exec(next))) {
+        out.push(tpl("tok.comp", { n: m[1] }));
+        i += 2;
+      } else if (low === "redeem" && next) {
+        if ((m = /^(\d+)d$/i.exec(next))) {
+          out.push(tpl("tok.redeemDays", { n: m[1] }));
+        } else if (/^\w+$/.test(next)) {
+          out.push(tpl("tok.redeemOther", { tier: next }));
+        } else {
+          return "";
+        }
+        i += 2;
+      } else if (low === "reward" && (m = /^\+([\d.]+)$/.exec(next))) {
+        out.push(tpl("tok.reward", { n: m[1] }));
+        i += 2;
+      } else if (low === "location" && (m = /^(\d+)$/.exec(next))) {
+        out.push(tpl("tok.location", { n: m[1] }));
+        i += 2;
+      } else if (low === "growth" && (m = /^(\d+)$/.exec(next))) {
+        out.push(tpl("tok.growth", { n: m[1] }));
+        i += 2;
+      } else if (low === "school" && (m = /^(\d+)$/.exec(next))) {
+        out.push(tpl("tok.school", { n: m[1] }));
+        i += 2;
+      } else if (low === "lottery") {
+        out.push(t("tok.lottery"));
+        i += 1;
+      } else if (low === "skipped_has_buddy") {
+        out.push(t("tok.skippedHasBuddy"));
+        i += 1;
+      } else if (low === "adopted") {
+        out.push(t("tok.adopted"));
+        i += 1;
+      } else if (low === "skipped_first_buddy_precondition") {
+        out.push(t("tok.skippedFirstBuddyPrecondition"));
+        i += 1;
+      } else if (low === "makeup") {
+        out.push(t("tok.makeup"));
+        i += 1;
+      } else {
+        return "";
+      }
+    }
+    return out.length > 0 ? out.join(" · ") : "";
+  }
+
+  // localizeOutcomeDetail maps known backend English detail strings and
+  // structured deriveResultSummary tokens to the active locale. Genuinely
+  // dynamic / unknown error text falls through to rawDetail unchanged.
   function localizeOutcomeDetail(task, outcome, rawDetail) {
     if (typeof rawDetail !== "string" || !rawDetail.trim()) return "";
     var detail = rawDetail.trim();
@@ -1944,6 +2184,14 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
         lower.indexOf("first-chat task not completed") >= 0) {
       return t("detail.firstBuddyPrecondition");
     }
+    if (lower === "no active buddy") return t("detail.noActiveBuddy");
+    if (lower === "buddy is traveling") return t("detail.buddyTraveling");
+    if (lower === "daily travel limit reached") return t("detail.dailyTravelLimit");
+    if (lower.indexOf("rate limited; skipped without penalty") >= 0) return t("detail.rateLimited");
+    if (lower.indexOf("auto-disabled credential recovered via keepalive refresh") >= 0) return t("detail.recoveredAutoDisabled");
+    if (lower.indexOf("auto-disabled recovery probe failed") >= 0) return t("detail.recoveryProbeFailed");
+    var structured = parseStructuredOutcomeSummary(detail);
+    if (structured) return structured;
     // Skip reasons with no structured backend message.
     if (outcomeKey === "skipped_global") return t("detail.skippedGlobal");
     if (outcomeKey === "skipped_disabled") return t("detail.skippedDisabled");
@@ -2020,6 +2268,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
 
   function detectPluginBridge() {
     pluginRoutesReady = false;
+    pluginConfigReady = false;
     pluginRouteMap = {};
     hostHasRequestCap = false;
     if (!IS_EMBEDDED) return false;
@@ -2039,16 +2288,19 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     }
     var caps = (ctx && ctx.capabilities) || (bridge && bridge.capabilities);
     var hasCap = false;
+    var hasConfigCap = false;
     var hasRequestCap = false;
     if (Array.isArray(caps)) {
       for (var i = 0; i < caps.length; i++) {
         if (caps[i] === "plugin-routes") hasCap = true;
+        else if (caps[i] === "config") hasConfigCap = true;
         else if (caps[i] === "host-request") hasRequestCap = true;
       }
     }
     hostHasRequestCap = hasRequestCap;
     var hasDirectRequest = !!(bridge && typeof bridge.request === "function");
     var hasTransport = hasDirectRequest || (hasRequestCap && !!HOST_ORIGIN && !!hostContext && typeof hostContext.channelToken === "string" && hostContext.channelToken.length > 0);
+    pluginConfigReady = hasTransport && hasConfigCap;
     if (!hasCap || !hasTransport) {
       return false;
     }
@@ -2179,6 +2431,36 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       reqPayload.headers = { "Content-Type": "application/json" };
       reqPayload.body = JSON.stringify(body);
     }
+    var raw;
+    try {
+      if (hasDirectRequest) {
+        raw = Promise.resolve(bridge.request(window, reqPayload));
+      } else {
+        raw = sendHostRequest(reqPayload);
+      }
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    return raw.then(function (resp) {
+      return unwrapBridgeResponse(resp);
+    });
+  }
+
+  function patchPluginConfig(patchObj) {
+    if (!pluginConfigReady) {
+      return Promise.reject(new Error("plugin config unavailable"));
+    }
+    var bridge = safePluginHost();
+    var hasDirectRequest = !!(bridge && typeof bridge.request === "function");
+    if (!hasDirectRequest && !hostHasRequestCap) {
+      return Promise.reject(new Error("plugin bridge unavailable"));
+    }
+    var reqPayload = {
+      target: "config",
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patchObj)
+    };
     var raw;
     try {
       if (hasDirectRequest) {
@@ -2457,6 +2739,8 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     var actionsEl = document.getElementById("wb-growth-actions");
     var refreshBtn = document.getElementById("wb-btn-growth-refresh");
     var runBtn = document.getElementById("wb-btn-growth-run");
+    var expToggleRow = document.getElementById("wb-exp-toggle-row");
+    var expToggle = document.getElementById("wb-exp-toggle");
     var kv = document.getElementById("wb-growth-kv");
     clearChildren(kv);
     if (!section) return;
@@ -2468,6 +2752,9 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     globalNoteEl.hidden = true;
     scopeBadge.hidden = !isGlobal;
     actionsEl.hidden = isGlobal || isEnterprise;
+    if (expToggleRow) {
+      expToggleRow.hidden = isGlobal || isEnterprise;
+    }
 
     var currentAuth = resolveAuthIndex(acct, hostAcct);
     var canProbe = pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly, isDisabled);
@@ -2513,8 +2800,17 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     checkinWrap.className = "wb-kv-val-inline";
     if (g && g.checked_in_today) {
       checkinWrap.appendChild(makeBadge(t("growth.checkedIn"), "ok"));
-    } else if (g && g.checked_in_date) {
-      checkinWrap.appendChild(makeBadge(t("growth.notCheckedIn"), "warn"));
+    } else if (g && (g.active_today || g.updated_at || g.checked_in_date)) {
+      if (g.active_today) {
+        checkinWrap.appendChild(makeBadge(t("growth.activeToday"), "ok"));
+        checkinWrap.appendChild(makeBadge(t("growth.checkinUnconfirmed"), "warn"));
+      } else {
+        checkinWrap.appendChild(makeBadge(t("growth.pendingCheckin"), "warn"));
+      }
+      var checkinHint = document.createElement("span");
+      checkinHint.className = "wb-kv-hint";
+      checkinHint.textContent = t("growth.checkinActionHint");
+      checkinWrap.appendChild(checkinHint);
     } else {
       checkinWrap.appendChild(makeBadge(t("growth.notSynced"), "muted"));
     }
@@ -2566,8 +2862,11 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       }
       else if (travelStatus === "adopted") { variant = "ok"; text = t("growth.travel.adopted"); }
       else if (travelStatus === "departed") { variant = "ok"; text = t("growth.travel.departed"); }
+      else if (travelStatus === "ready" || travelStatus === "has_buddy_idle" || travelStatus === "idle") {
+        variant = "ok";
+        text = t("growth.travel.ready");
+      }
       else if (travelStatus === "no_active_buddy") { variant = "muted"; text = t("growth.travel.no_active_buddy"); }
-      else if (travelStatus === "idle") { variant = "muted"; text = t("growth.travel.idle"); }
       else { text = t("growth.travel.unknown"); }
       travelWrap.appendChild(makeBadge(text, variant));
       if (g && typeof g.travel_location === "string" && g.travel_location) {
@@ -2603,7 +2902,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
 
     if (g && typeof g.reward_summary === "string" && g.reward_summary) {
       var rewardRow = makeRow("growth.rewards");
-      rewardRow.val.textContent = g.reward_summary;
+      rewardRow.val.textContent = formatRewardSummary(g.reward_summary);
       kv.appendChild(rewardRow.row);
     }
 
@@ -2614,6 +2913,19 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       setRFC3339Time(probedVal, g.updated_at, false);
       probedRow.val.appendChild(probedVal);
       kv.appendChild(probedRow.row);
+    }
+
+    if (expToggle) {
+      expToggle.setAttribute("aria-label", t("exp.label"));
+      expToggle.disabled = !pluginConfigReady || pendingExpToggle;
+      if (!pendingExpToggle) {
+        expToggle.checked = experimentalEnabled;
+      }
+      if (pluginConfigReady) {
+        expToggle.removeAttribute("title");
+      } else {
+        expToggle.setAttribute("title", t("exp.disabledTooltip"));
+      }
     }
   }
 
@@ -2853,6 +3165,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       var hasSkip = run && typeof run.skipped === "number" && run.skipped > 0 && !(run.succeeded > 0);
       if (summary) {
         var level = (hasFailure || statusVariant === "err") ? "error"
+          : (statusVariant === "ok") ? "success"
           : (hasSkip || statusVariant === "warn") ? "warning" : "success";
         var key = level === "error" ? "toast.task.err" : (level === "warning" ? "toast.task.warn" : "toast.task.ok");
         if (key === "toast.task.err") {
@@ -2926,7 +3239,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
           hOutcome.appendChild(makeBadge(taskOutcomeLabel(runTask, res.status), taskOutcomeVariant(runTask, res.status)));
           var detailMsg = res.message || "";
           if (!detailMsg && res.reward_credit) {
-            detailMsg = "+" + formatCredits(Number(res.reward_credit)) + " credits";
+            detailMsg = "reward +" + formatCredits(Number(res.reward_credit));
           }
           if (!detailMsg) detailMsg = run.error || "";
           detailMsg = localizeOutcomeDetail(runTask, res.status, detailMsg);
@@ -3164,6 +3477,66 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
   if (growthRunBtn) {
     growthRunBtn.addEventListener("click", function () {
       runAccountTask("activity", false);
+    });
+  }
+
+  function clearExpRefreshTimers() {
+    for (var i = 0; i < expRefreshTimers.length; i++) {
+      clearTimeout(expRefreshTimers[i]);
+    }
+    expRefreshTimers = [];
+  }
+
+  function scheduleExpSnapshotRefresh(expectedVal) {
+    if (!pluginRoutesReady) return;
+    var t1 = setTimeout(function () {
+      callPluginRoute("GET", "/account/snapshot").then(function (fresh) {
+        if (fresh && typeof fresh === "object" && !!fresh.experimental_enabled === expectedVal) {
+          setSnapshot(fresh);
+          return;
+        }
+        var t2 = setTimeout(function () {
+          callPluginRoute("GET", "/account/snapshot").then(function (fresh2) {
+            if (fresh2 && typeof fresh2 === "object") {
+              setSnapshot(fresh2);
+            }
+          }).catch(function () {});
+        }, 500);
+        expRefreshTimers.push(t2);
+      }).catch(function () {});
+    }, 300);
+    expRefreshTimers.push(t1);
+  }
+
+  var expToggleEl = document.getElementById("wb-exp-toggle");
+  if (expToggleEl) {
+    expToggleEl.addEventListener("change", function (ev) {
+      var toggle = ev && ev.target ? ev.target : document.getElementById("wb-exp-toggle");
+      if (!toggle || pendingExpToggle) return;
+      detectPluginBridge();
+      if (!pluginConfigReady) {
+        render();
+        return;
+      }
+      var nextVal = !!toggle.checked;
+      pendingExpToggle = true;
+      toggle.disabled = true;
+      clearExpRefreshTimers();
+      patchPluginConfig({ experimental_activity_tasks_enabled: nextVal }).then(function () {
+        pendingExpToggle = false;
+        if (WB_SNAPSHOT && typeof WB_SNAPSHOT === "object") {
+          WB_SNAPSHOT.experimental_enabled = nextVal;
+        }
+        render();
+        notifyToast("success", nextVal ? t("exp.savedOn") : t("exp.savedOff"));
+        scheduleResize(true);
+        scheduleExpSnapshotRefresh(nextVal);
+      }).catch(function (err) {
+        pendingExpToggle = false;
+        render();
+        notifyToast("error", t("exp.failed") + " " + describeError(err));
+        scheduleResize(true);
+      });
     });
   }
 

@@ -1224,6 +1224,16 @@ func (s *Scheduler) RefreshAccountGrowth(ctx context.Context, authIndex string) 
 		}
 	}
 
+	// Probe 1b: heatmap (read-only, non-fatal) to observe whether the account
+	// already logged activity today even when streak omits checked_in_today.
+	if resp, ok := get(ep.ChatBase + "/activity/growth/heatmap"); ok {
+		probed++
+		if score, found := heatmapDayScore(resp.Body, cstDay(now)); found && score > 0 {
+			g.ActiveDate = cstDay(now)
+			changed = true
+		}
+	}
+
 	// Probe 2: buddy travel status (normalized like the travel task).
 	if resp, ok := get(ep.ChatBase + "/activity/growth/buddy/travel/status"); ok {
 		ts := parseTravelStatus(resp.Body)
@@ -1295,6 +1305,9 @@ func mergeGrowthSnapshot(dst, src *AccountGrowthSnapshot) {
 	}
 	if src.CheckedInDate != "" {
 		dst.CheckedInDate = src.CheckedInDate
+	}
+	if src.ActiveDate != "" {
+		dst.ActiveDate = src.ActiveDate
 	}
 	if src.StreakDays != nil {
 		dst.StreakDays = new(*src.StreakDays)
@@ -2030,13 +2043,13 @@ func (s *Scheduler) WarmMissingBalances(ctx context.Context) {
 func normalizeTravelStatus(raw string) string {
 	v := strings.ToLower(strings.TrimSpace(raw))
 	switch v {
-	case "adopted", "traveling", "claimed", "departed", "no_active_buddy", "idle":
+	case "adopted", "traveling", "claimed", "departed", "no_active_buddy", "ready", "idle":
 		return v
 	case "no_buddy", "unadopted", "skipped_no_active_buddy", "skipped_first_buddy_precondition":
 		return "no_active_buddy"
 	case "skipped_traveling":
 		return "traveling"
-	case "", "ready", "free", "none":
+	case "", "free", "none":
 		return "idle"
 	case "completed", "complete", "finished", "claimable", "can_claim", "arrived", "reward_pending":
 		return "claimed"
@@ -2139,6 +2152,16 @@ func updateActivityGrowth(g *AccountGrowthSnapshot, res AccountTaskResult, at ti
 			g.RewardSummary = summary
 			changed = true
 		}
+		if adoptStatus, _ := details["adopt_status"].(string); adoptStatus == "skipped_has_buddy" {
+			if g.TravelStatus == "" || g.TravelStatus == "idle" {
+				g.TravelStatus = "ready"
+				changed = true
+			}
+		}
+	}
+	if res.Status == "reported" {
+		g.ActiveDate = cstDay(at)
+		changed = true
 	}
 	// A run on a new CST day replaces the previous day's reward summary.
 	// completed is true for a full activity report and for a read-only probe.
@@ -2199,12 +2222,17 @@ func deriveTravelProbeStatus(ts parsedTravelStatus) string {
 		return "traveling"
 	}
 	if ts.Idle {
-		return "idle"
+		return "ready"
 	}
 	if ts.Status != "" {
-		return normalizeTravelStatus(ts.Status)
+		if norm := normalizeTravelStatus(ts.Status); norm != "" {
+			if norm == "idle" {
+				return "ready"
+			}
+			return norm
+		}
 	}
-	return "idle"
+	return "ready"
 }
 
 func intPtr(v int) *int { return &v }

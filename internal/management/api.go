@@ -101,6 +101,8 @@ type AccountView struct {
 type AccountGrowthView struct {
 	CheckedInToday       bool       `json:"checked_in_today,omitempty"`
 	CheckedInDate        string     `json:"checked_in_date,omitempty"`
+	ActiveToday          bool       `json:"active_today,omitempty"`
+	ActiveDate           string     `json:"active_date,omitempty"`
 	StreakDays           *int       `json:"streak_days,omitempty"`
 	MakeupCards          *int       `json:"makeup_cards,omitempty"`
 	RewardSummary        string     `json:"reward_summary,omitempty"`

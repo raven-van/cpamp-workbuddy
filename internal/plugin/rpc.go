@@ -841,6 +841,8 @@ func toManagementAccountView(s scheduler.AccountSnapshot) management.AccountView
 		g := &management.AccountGrowthView{
 			CheckedInDate:        s.Growth.CheckedInDate,
 			CheckedInToday:       s.Growth.CheckedInDate == today,
+			ActiveDate:           s.Growth.ActiveDate,
+			ActiveToday:          s.Growth.ActiveDate != "" && s.Growth.ActiveDate == today,
 			StreakDays:           s.Growth.StreakDays,
 			MakeupCards:          s.Growth.MakeupCards,
 			RewardSummary:        s.Growth.RewardSummary,
