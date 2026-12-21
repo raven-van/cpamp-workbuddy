@@ -191,8 +191,9 @@ jobs:
             -ldflags "-s -w -X github.com/raven-van/cpamp-workbuddy/internal/plugin.Version=${VERSION}" \
             -o "$LIB" ./cmd/workbuddy-plugin
           objdump -p "$LIB" | grep -E 'cliproxy_plugin_init'
+          cp LICENSE README.md "$OUT_DIR/"
           ARCHIVE="dist/cpamp-workbuddy_${VERSION}_windows_amd64.zip"
-          7z a -tzip "$ARCHIVE" "$LIB" LICENSE README.md
+          (cd "$OUT_DIR" && 7z a -tzip "../../../${ARCHIVE}" "cpamp-workbuddy.dll" LICENSE README.md)
           7z l "$ARCHIVE"
 
       - name: Upload artifact
