@@ -3702,3 +3702,220 @@ func TestTriggerAccountTaskTravelAndActivityGrowth(t *testing.T) {
 		t.Fatalf("traveling growth = %+v, want traveling with no stale location/reward", snaps[0].Growth)
 	}
 }
+
+// --- 13. Read-only CN growth probe ---
+
+func TestRefreshAccountGrowthReadOnlyCNProbe(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	cnPersonal := cnCred("uid-cn-growth-probe", farExpiry)
+	cnPersonal.EnterpriseID = ""
+	authHost.addCredential("idx-cn-personal", "", cnPersonal, nil)
+	cnEnterprise := cnCred("uid-cn-ent-probe", farExpiry)
+	cnEnterprise.EnterpriseID = "ent-123"
+	authHost.addCredential("idx-cn-enterprise", "", cnEnterprise, nil)
+	gl := globalCred("uid-gl-probe", farExpiry)
+	authHost.addCredential("idx-gl-probe", "", gl, nil)
+	cnDisabled := cnCred("uid-cn-disabled-probe", farExpiry)
+	cnDisabled.Disabled = true
+	authHost.addCredential("idx-cn-disabled", "", cnDisabled, nil)
+
+	var mu sync.Mutex
+	var calls []pluginapi.HTTPRequest
+
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			mu.Lock()
+			calls = append(calls, req)
+			mu.Unlock()
+			if req.Method != http.MethodGet {
+				return pluginapi.HTTPResponse{StatusCode: 500, Body: []byte(`{"code":500,"msg":"mutation forbidden"}`)}, nil
+			}
+			switch {
+			case strings.HasSuffix(req.URL, "/activity/growth/streak"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"days":17,"checked_in_today":true,"makeup_cards":{"balance":3,"max":5}}}`)}, nil
+			case strings.HasSuffix(req.URL, "/activity/growth/buddy/travel/status"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"status":"claimable","reward_credit":15,"location_id":4}}`)}, nil
+			case strings.HasSuffix(req.URL, "/v2/activity/growth/tasks"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"tasks":[
+					{"code":"daily_chat","status":"claimable"},
+					{"code":"read_doc","status":"completed","can_claim":true},
+					{"code":"weekly_login","status":"in_progress"},
+					{"code":"done_task","status":"completed","claimed":true}
+				]}}`)}, nil
+			default:
+				return pluginapi.HTTPResponse{StatusCode: 404, Body: []byte(`{"code":404,"msg":"not found"}`)}, nil
+			}
+		},
+	}
+
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	sched.SetClock(func() time.Time { return now })
+
+	// Global account: zero upstream calls, returns current snapshot.
+	snap, err := sched.RefreshAccountGrowth(context.Background(), "idx-gl-probe")
+	if err != nil {
+		t.Fatalf("RefreshAccountGrowth(global) error: %v", err)
+	}
+	if snap.AuthIndex != "idx-gl-probe" || snap.Growth != nil {
+		t.Fatalf("unexpected global snapshot: %+v", snap)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("global account must make 0 upstream calls, got %d", len(calls))
+	}
+
+	// CN enterprise account: zero upstream calls.
+	snap, err = sched.RefreshAccountGrowth(context.Background(), "idx-cn-enterprise")
+	if err != nil {
+		t.Fatalf("RefreshAccountGrowth(enterprise) error: %v", err)
+	}
+	if snap.AuthIndex != "idx-cn-enterprise" || snap.Growth != nil {
+		t.Fatalf("unexpected enterprise snapshot: %+v", snap)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("enterprise account must make 0 upstream calls, got %d", len(calls))
+	}
+
+	// Disabled CN account: zero upstream calls.
+	snap, err = sched.RefreshAccountGrowth(context.Background(), "idx-cn-disabled")
+	if err != nil {
+		t.Fatalf("RefreshAccountGrowth(disabled) error: %v", err)
+	}
+	if snap.AuthIndex != "idx-cn-disabled" || snap.Growth != nil {
+		t.Fatalf("unexpected disabled snapshot: %+v", snap)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("disabled account must make 0 upstream calls, got %d", len(calls))
+	}
+
+	// Unknown account.
+	if _, err := sched.RefreshAccountGrowth(context.Background(), "idx-missing"); !errors.Is(err, ErrAccountNotFound) {
+		t.Fatalf("missing account error = %v, want ErrAccountNotFound", err)
+	}
+	if _, err := sched.RefreshAccountGrowth(context.Background(), "  "); !errors.Is(err, ErrAccountNotFound) {
+		t.Fatalf("empty authIndex error = %v, want ErrAccountNotFound", err)
+	}
+
+	// CN personal account: probes all 3 GET endpoints, never any POST.
+	snap, err = sched.RefreshAccountGrowth(context.Background(), "idx-cn-personal")
+	if err != nil {
+		t.Fatalf("RefreshAccountGrowth(personal) error: %v", err)
+	}
+	if snap.Growth == nil {
+		t.Fatal("expected growth populated for CN personal account")
+	}
+	g := snap.Growth
+	if g.StreakDays == nil || *g.StreakDays != 17 {
+		t.Fatalf("streak_days = %v, want 17", g.StreakDays)
+	}
+	if g.MakeupCards == nil || *g.MakeupCards != 3 {
+		t.Fatalf("makeup_cards = %v, want 3", g.MakeupCards)
+	}
+	if g.CheckedInDate != "2026-12-16" {
+		t.Fatalf("checked_in_date = %q, want 2026-12-16", g.CheckedInDate)
+	}
+	if g.TravelStatus != "claimed" {
+		t.Fatalf("travel_status = %q, want claimed", g.TravelStatus)
+	}
+	if g.TravelReward == nil || *g.TravelReward != 15 {
+		t.Fatalf("travel_reward = %v, want 15", g.TravelReward)
+	}
+	if g.TravelLocation != "4" {
+		t.Fatalf("travel_location = %q, want 4", g.TravelLocation)
+	}
+	if g.GrowthTasksClaimable == nil || *g.GrowthTasksClaimable != 2 {
+		t.Fatalf("growth_tasks_claimable = %v, want 2", g.GrowthTasksClaimable)
+	}
+	if g.GrowthTasksTotal == nil || *g.GrowthTasksTotal != 4 {
+		t.Fatalf("growth_tasks_total = %v, want 4", g.GrowthTasksTotal)
+	}
+	if !g.UpdatedAt.Equal(now) {
+		t.Fatalf("growth.updated_at = %v, want %v", g.UpdatedAt, now)
+	}
+
+	// Only the 3 CN personal GET probes happened; never a POST/claim call.
+	wantPaths := []string{
+		"/activity/growth/streak",
+		"/activity/growth/buddy/travel/status",
+		"/v2/activity/growth/tasks",
+	}
+	if len(calls) != len(wantPaths) {
+		t.Fatalf("probe call count = %d, want %d (%+v)", len(calls), len(wantPaths), calls)
+	}
+	seen := map[string]bool{}
+	for _, req := range calls {
+		if req.Method != http.MethodGet {
+			t.Fatalf("read-only probe issued non-GET %s %s", req.Method, req.URL)
+		}
+		for _, p := range wantPaths {
+			if strings.HasSuffix(req.URL, p) {
+				seen[p] = true
+			}
+		}
+	}
+	for _, p := range wantPaths {
+		if !seen[p] {
+			t.Fatalf("missing probe endpoint %s in %+v", p, calls)
+		}
+	}
+
+	// A second refresh with a stale travel payload clears transition reward/location.
+	calls = nil
+	httpClient.mu.Lock()
+	httpClient.handler = func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		switch {
+		case strings.HasSuffix(req.URL, "/activity/growth/streak"):
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"days":18,"checked_in_today":false}}`)}, nil
+		case strings.HasSuffix(req.URL, "/activity/growth/buddy/travel/status"):
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"status":"idle"}}`)}, nil
+		case strings.HasSuffix(req.URL, "/v2/activity/growth/tasks"):
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"tasks":[]}}`)}, nil
+		default:
+			return pluginapi.HTTPResponse{StatusCode: 404}, nil
+		}
+	}
+	httpClient.mu.Unlock()
+	snap, err = sched.RefreshAccountGrowth(context.Background(), "idx-cn-personal")
+	if err != nil {
+		t.Fatalf("second RefreshAccountGrowth error: %v", err)
+	}
+	g = snap.Growth
+	if g.TravelStatus != "idle" || g.TravelReward != nil || g.TravelLocation != "" {
+		t.Fatalf("stale travel state not cleared: %+v", g)
+	}
+	if g.StreakDays == nil || *g.StreakDays != 18 || g.GrowthTasksTotal == nil || *g.GrowthTasksTotal != 0 {
+		t.Fatalf("second probe values wrong: %+v", g)
+	}
+	if g.CheckedInDate != "2026-12-16" {
+		t.Fatalf("checked_in_date changed unexpectedly: %q", g.CheckedInDate)
+	}
+}
+
+func TestSummarizeGrowthTasksCountsAndDedup(t *testing.T) {
+	body := []byte(`{"code":0,"data":{"tasks":[
+		{"code":"daily_chat","status":"claimable"},
+		{"code":"daily_chat","status":"claimable"},
+		{"code":"read_doc","status":"completed","can_claim":true},
+		{"code":"pending_task","status":"in_progress"},
+		{"code":"done_task","status":"completed","claimed":true},
+		{"status":"claimable"}
+	]}}`)
+	total, claimable, codes, observed := summarizeGrowthTasks(body)
+	if !observed {
+		t.Fatal("observed = false, want true")
+	}
+	if total != 6 {
+		t.Fatalf("total = %d, want 6", total)
+	}
+	if claimable != 4 {
+		t.Fatalf("claimable = %d, want 4 (2 daily_chat dupes + read_doc + codeless)", claimable)
+	}
+	if len(codes) != 2 || codes[0] != "daily_chat" || codes[1] != "read_doc" {
+		t.Fatalf("codes = %v, want [daily_chat read_doc]", codes)
+	}
+	if _, _, _, ok := summarizeGrowthTasks([]byte(`{"code":0,"data":{}}`)); ok {
+		t.Fatal("observed = true when no task list present")
+	}
+}

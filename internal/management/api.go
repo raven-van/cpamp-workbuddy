@@ -99,15 +99,17 @@ type AccountView struct {
 // AccountGrowthView is the non-secret CN growth and buddy travel summary for
 // a single account. Global accounts never populate it.
 type AccountGrowthView struct {
-	CheckedInToday bool       `json:"checked_in_today,omitempty"`
-	CheckedInDate  string     `json:"checked_in_date,omitempty"`
-	StreakDays     *int       `json:"streak_days,omitempty"`
-	MakeupCards    *int       `json:"makeup_cards,omitempty"`
-	RewardSummary  string     `json:"reward_summary,omitempty"`
-	TravelStatus   string     `json:"travel_status,omitempty"`
-	TravelReward   *float64   `json:"travel_reward,omitempty"`
-	TravelLocation string     `json:"travel_location,omitempty"`
-	UpdatedAt      *time.Time `json:"updated_at,omitempty"`
+	CheckedInToday       bool       `json:"checked_in_today,omitempty"`
+	CheckedInDate        string     `json:"checked_in_date,omitempty"`
+	StreakDays           *int       `json:"streak_days,omitempty"`
+	MakeupCards          *int       `json:"makeup_cards,omitempty"`
+	RewardSummary        string     `json:"reward_summary,omitempty"`
+	TravelStatus         string     `json:"travel_status,omitempty"`
+	TravelReward         *float64   `json:"travel_reward,omitempty"`
+	TravelLocation       string     `json:"travel_location,omitempty"`
+	GrowthTasksClaimable *int       `json:"growth_tasks_claimable,omitempty"`
+	GrowthTasksTotal     *int       `json:"growth_tasks_total,omitempty"`
+	UpdatedAt            *time.Time `json:"updated_at,omitempty"`
 }
 
 // AccountTaskResult records the outcome of one account within a task run.
@@ -162,6 +164,7 @@ type Backend interface {
 	TriggerTask(ctx context.Context, task string) (TaskHistoryItem, error)
 	SetAccountSkipTasks(ctx context.Context, authIndex string, skipTasks bool) (AccountView, error)
 	TriggerAccountTask(ctx context.Context, authIndex string, task string) (TaskHistoryItem, error)
+	RefreshAccountGrowth(ctx context.Context, authIndex string) (AccountView, error)
 }
 
 // Handler implements pluginapi.ManagementAPI, pluginapi.ManagementHandler for
@@ -228,6 +231,7 @@ func (h *Handler) RegisterManagement(_ context.Context, req pluginapi.Management
 		{Method: http.MethodGet, Path: prefix + "/account/snapshot", Handler: h},
 		{Method: http.MethodPost, Path: prefix + "/account/skip-tasks", Handler: h},
 		{Method: http.MethodPost, Path: prefix + "/account/task", Handler: h},
+		{Method: http.MethodPost, Path: prefix + "/account/growth/refresh", Handler: h},
 		{Method: http.MethodGet, Path: "/v0/management/cpamp-ext/" + pluginID + "/manifest", Handler: h},
 	}
 	resources := []pluginapi.ResourceRoute{
@@ -310,7 +314,7 @@ func (h *Handler) HandleManagement(ctx context.Context, req pluginapi.Management
 		if method != http.MethodGet {
 			return jsonError(http.StatusMethodNotAllowed, "method not allowed"), nil
 		}
-	case rest == "/account/skip-tasks" || rest == "/account/task":
+	case rest == "/account/skip-tasks" || rest == "/account/task" || rest == "/account/growth/refresh":
 		if method != http.MethodPost {
 			return jsonError(http.StatusMethodNotAllowed, "method not allowed"), nil
 		}
@@ -328,6 +332,8 @@ func (h *Handler) HandleManagement(ctx context.Context, req pluginapi.Management
 		return h.handleSetAccountSkipTasks(ctx, req.Body), nil
 	case rest == "/account/task":
 		return h.handleTriggerAccountTask(ctx, req.Body), nil
+	case rest == "/account/growth/refresh":
+		return h.handleRefreshAccountGrowth(ctx, req.Body), nil
 	case rest == "/status":
 		return jsonResponse(http.StatusOK, h.backend.Status(ctx)), nil
 	case rest == "/accounts":
@@ -402,6 +408,10 @@ type accountTaskRequest struct {
 	Task      string `json:"task"`
 }
 
+type accountGrowthRefreshRequest struct {
+	AuthIndex string `json:"auth_index"`
+}
+
 type accountSkipTasksResponse struct {
 	OK       bool               `json:"ok"`
 	Account  AccountView        `json:"account"`
@@ -411,6 +421,12 @@ type accountSkipTasksResponse struct {
 type accountTaskResponse struct {
 	OK       bool               `json:"ok"`
 	Run      TaskHistoryItem    `json:"run"`
+	Snapshot accountTabSnapshot `json:"snapshot"`
+}
+
+type accountGrowthRefreshResponse struct {
+	OK       bool               `json:"ok"`
+	Account  AccountView        `json:"account"`
 	Snapshot accountTabSnapshot `json:"snapshot"`
 }
 
@@ -482,6 +498,26 @@ func (h *Handler) handleTriggerAccountTask(ctx context.Context, body []byte) plu
 	return jsonResponse(http.StatusOK, accountTaskResponse{
 		OK:       true,
 		Run:      run,
+		Snapshot: h.buildAccountTabSnapshot(ctx),
+	})
+}
+
+func (h *Handler) handleRefreshAccountGrowth(ctx context.Context, body []byte) pluginapi.ManagementResponse {
+	var req accountGrowthRefreshRequest
+	if err := decodeAccountActionBody(body, &req); err != nil {
+		return jsonError(http.StatusBadRequest, "invalid request body")
+	}
+	authIndex := strings.TrimSpace(req.AuthIndex)
+	if authIndex == "" {
+		return jsonError(http.StatusBadRequest, "auth_index is required")
+	}
+	account, err := h.backend.RefreshAccountGrowth(ctx, authIndex)
+	if err != nil {
+		return accountActionErrorResponse(err)
+	}
+	return jsonResponse(http.StatusOK, accountGrowthRefreshResponse{
+		OK:       true,
+		Account:  account,
 		Snapshot: h.buildAccountTabSnapshot(ctx),
 	})
 }

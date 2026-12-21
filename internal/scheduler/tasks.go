@@ -293,14 +293,16 @@ type RunRecord struct {
 // AccountGrowthSnapshot is the cached CN-only growth/travel runtime summary.
 // It is never populated for Global accounts and contains no secret material.
 type AccountGrowthSnapshot struct {
-	CheckedInDate  string    `json:"checked_in_date,omitempty"`
-	StreakDays     *int      `json:"streak_days,omitempty"`
-	MakeupCards    *int      `json:"makeup_cards,omitempty"`
-	RewardSummary  string    `json:"reward_summary,omitempty"`
-	TravelStatus   string    `json:"travel_status,omitempty"`
-	TravelReward   *float64  `json:"travel_reward,omitempty"`
-	TravelLocation string    `json:"travel_location,omitempty"`
-	UpdatedAt      time.Time `json:"updated_at,omitempty"`
+	CheckedInDate        string    `json:"checked_in_date,omitempty"`
+	StreakDays           *int      `json:"streak_days,omitempty"`
+	MakeupCards          *int      `json:"makeup_cards,omitempty"`
+	RewardSummary        string    `json:"reward_summary,omitempty"`
+	TravelStatus         string    `json:"travel_status,omitempty"`
+	TravelReward         *float64  `json:"travel_reward,omitempty"`
+	TravelLocation       string    `json:"travel_location,omitempty"`
+	GrowthTasksClaimable *int      `json:"growth_tasks_claimable,omitempty"`
+	GrowthTasksTotal     *int      `json:"growth_tasks_total,omitempty"`
+	UpdatedAt            time.Time `json:"updated_at,omitempty"`
 }
 
 // cloneAccountGrowthSnapshot returns a deep copy of g (nil-safe).
@@ -320,6 +322,14 @@ func cloneAccountGrowthSnapshot(g *AccountGrowthSnapshot) *AccountGrowthSnapshot
 	if g.TravelReward != nil {
 		v := *g.TravelReward
 		cp.TravelReward = &v
+	}
+	if g.GrowthTasksClaimable != nil {
+		v := *g.GrowthTasksClaimable
+		cp.GrowthTasksClaimable = &v
+	}
+	if g.GrowthTasksTotal != nil {
+		v := *g.GrowthTasksTotal
+		cp.GrowthTasksTotal = &v
 	}
 	return &cp
 }
@@ -1610,6 +1620,7 @@ type streakRewardState struct {
 	Days               int
 	MakeupCardsBalance int
 	MakeupCardsMax     int
+	CheckedInToday     bool
 	Redemption         redemptionStatus
 }
 
@@ -1686,6 +1697,15 @@ func parseStreakRewardState(body []byte) *streakRewardState {
 	}
 	if v, ok := anyToInt(target["days"]); ok && out.Days == 0 {
 		out.Days = v
+	}
+	if v, ok := anyToBool(target["checked_in_today"]); ok {
+		out.CheckedInToday = v
+	} else if v, ok := anyToBool(target["checkedInToday"]); ok {
+		out.CheckedInToday = v
+	} else if v, ok := anyToBool(target["checked_in"]); ok {
+		out.CheckedInToday = v
+	} else if v, ok := anyToBool(target["checkedIn"]); ok {
+		out.CheckedInToday = v
 	}
 	if mc, ok := target["makeup_cards"].(map[string]any); ok && mc != nil {
 		if v, ok := anyToInt(mc["balance"]); ok {
@@ -2461,8 +2481,14 @@ func (s *Scheduler) runExperimentalAccount(
 		res.Error = authErr.Error()
 		return res
 	}
+	growthObserved := false
+	growthTotal, growthClaimable := 0, 0
+	growthClaimCodes := []string(nil)
 	if growthResp.StatusCode >= 200 && growthResp.StatusCode < 300 && code == 0 {
-		for _, taskCode := range extractClaimableTaskCodes(growthResp.Body) {
+		var summaryObserved bool
+		growthTotal, growthClaimable, growthClaimCodes, summaryObserved = summarizeGrowthTasks(growthResp.Body)
+		growthObserved = summaryObserved
+		for _, taskCode := range growthClaimCodes {
 			claimURL := fmt.Sprintf("%s/activity/growth/tasks/%s/claim", ep.ChatBase, url.PathEscape(taskCode))
 			cResp, cErr := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
 				Method:  http.MethodPost,
@@ -2532,6 +2558,10 @@ func (s *Scheduler) runExperimentalAccount(
 		"growth_claimed": claimedGrowth,
 		"school_claimed": claimedSchool,
 	}
+	if growthObserved {
+		res.Details["growth_tasks_claimable"] = growthClaimable
+		res.Details["growth_tasks_total"] = growthTotal
+	}
 	return res
 }
 
@@ -2599,6 +2629,7 @@ type parsedTravelStatus struct {
 	Status            string
 	RecordID          int64
 	RewardCredit      int64
+	LocationID        string
 	Completed         bool
 	Idle              bool
 	DailyLimitReached bool
@@ -2665,6 +2696,28 @@ func parseTravelStatus(body []byte) parsedTravelStatus {
 		out.RewardCredit = v
 	} else if v, ok := anyToInt64(target["rewardCredit"]); ok && v > 0 {
 		out.RewardCredit = v
+	}
+
+	for _, key := range []string{"location_id", "locationId"} {
+		if s := firstNonEmpty(anyToString(target[key]), anyToString(target["current_location"]), anyToString(target["location"])); s != "" {
+			out.LocationID = s
+			break
+		}
+	}
+	if out.LocationID == "" {
+		for _, nestedKey := range []string{"current_trip", "trip", "record", "latest_record"} {
+			if m, ok := target[nestedKey].(map[string]any); ok && m != nil {
+				for _, key := range []string{"location_id", "locationId", "location"} {
+					if s := anyToString(m[key]); s != "" {
+						out.LocationID = s
+						break
+					}
+				}
+				if out.LocationID != "" {
+					break
+				}
+			}
+		}
 	}
 
 	if v, ok := anyToBool(target["can_claim"]); ok && v {
@@ -2741,10 +2794,19 @@ func schoolInPeriod(body []byte) bool {
 	return false
 }
 
+// extractClaimableTaskCodes returns the claimable task codes.
 func extractClaimableTaskCodes(body []byte) []string {
+	_, _, codes, _ := summarizeGrowthTasks(body)
+	return codes
+}
+
+// summarizeGrowthTasks extracts the total growth task count, the number of
+// claimable tasks, and the claimable task codes from a /v2/activity/growth/tasks
+// payload. Observed reports true only when a task list was present in the body.
+func summarizeGrowthTasks(body []byte) (total, claimable int, codes []string, observed bool) {
 	var root map[string]any
 	if err := json.Unmarshal(body, &root); err != nil || root == nil {
-		return nil
+		return 0, 0, nil, false
 	}
 
 	var items []any
@@ -2760,14 +2822,18 @@ func extractClaimableTaskCodes(body []byte) []string {
 			}
 		}
 	}
+	if items == nil {
+		return 0, 0, nil, false
+	}
 
 	seen := make(map[string]struct{})
-	codes := make([]string, 0)
+	codes = make([]string, 0)
 	for _, item := range items {
 		m, ok := item.(map[string]any)
 		if !ok || m == nil {
 			continue
 		}
+		total++
 		if !isTaskClaimable(m) {
 			continue
 		}
@@ -2777,6 +2843,7 @@ func extractClaimableTaskCodes(body []byte) []string {
 			anyToString(m["taskCode"]),
 			anyToString(m["id"]),
 		)
+		claimable++
 		if code == "" {
 			continue
 		}
@@ -2786,7 +2853,7 @@ func extractClaimableTaskCodes(body []byte) []string {
 		seen[code] = struct{}{}
 		codes = append(codes, code)
 	}
-	return codes
+	return total, claimable, codes, true
 }
 
 func isTaskClaimable(m map[string]any) bool {
@@ -2849,6 +2916,11 @@ func anyToString(v any) string {
 		return fmt.Sprintf("%d", t)
 	case int64:
 		return fmt.Sprintf("%d", t)
+	case bool:
+		if t {
+			return "true"
+		}
+		return "false"
 	default:
 		return ""
 	}
@@ -2857,6 +2929,24 @@ func anyToString(v any) string {
 func anyToInt(v any) (int, bool) {
 	n, ok := anyToInt64(v)
 	return int(n), ok
+}
+
+func anyToFloat64(v any) (float64, bool) {
+	switch t := v.(type) {
+	case float64:
+		return t, true
+	case float32:
+		return float64(t), true
+	case int:
+		return float64(t), true
+	case int64:
+		return float64(t), true
+	case json.Number:
+		f, err := t.Float64()
+		return f, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func anyToInt64(v any) (int64, bool) {

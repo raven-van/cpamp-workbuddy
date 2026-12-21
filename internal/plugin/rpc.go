@@ -839,14 +839,16 @@ func toManagementAccountView(s scheduler.AccountSnapshot) management.AccountView
 	if s.Region != region.RegionGlobal && s.Growth != nil {
 		today := time.Now().In(cstZone).Format("2006-01-02")
 		g := &management.AccountGrowthView{
-			CheckedInDate:  s.Growth.CheckedInDate,
-			CheckedInToday: s.Growth.CheckedInDate == today,
-			StreakDays:     s.Growth.StreakDays,
-			MakeupCards:    s.Growth.MakeupCards,
-			RewardSummary:  s.Growth.RewardSummary,
-			TravelStatus:   s.Growth.TravelStatus,
-			TravelReward:   s.Growth.TravelReward,
-			TravelLocation: s.Growth.TravelLocation,
+			CheckedInDate:        s.Growth.CheckedInDate,
+			CheckedInToday:       s.Growth.CheckedInDate == today,
+			StreakDays:           s.Growth.StreakDays,
+			MakeupCards:          s.Growth.MakeupCards,
+			RewardSummary:        s.Growth.RewardSummary,
+			TravelStatus:         s.Growth.TravelStatus,
+			TravelReward:         s.Growth.TravelReward,
+			TravelLocation:       s.Growth.TravelLocation,
+			GrowthTasksClaimable: s.Growth.GrowthTasksClaimable,
+			GrowthTasksTotal:     s.Growth.GrowthTasksTotal,
 		}
 		if !s.Growth.UpdatedAt.IsZero() {
 			g.UpdatedAt = &s.Growth.UpdatedAt
@@ -854,6 +856,21 @@ func toManagementAccountView(s scheduler.AccountSnapshot) management.AccountView
 		view.Growth = g
 	}
 	return view
+}
+
+func (b *managementBackendAdapter) RefreshAccountGrowth(ctx context.Context, authIndex string) (management.AccountView, error) {
+	snap, err := b.rt.scheduler.RefreshAccountGrowth(ctx, authIndex)
+	if err != nil {
+		switch {
+		case errors.Is(err, scheduler.ErrAccountNotFound):
+			return management.AccountView{}, fmt.Errorf("%w: %v", management.ErrAccountNotFound, err)
+		case errors.Is(err, scheduler.ErrSchedulerStopped):
+			return management.AccountView{}, fmt.Errorf("%w: %v", management.ErrSchedulerStopped, err)
+		default:
+			return management.AccountView{}, err
+		}
+	}
+	return toManagementAccountView(snap), nil
 }
 
 func (b *managementBackendAdapter) History(limit int) []management.TaskHistoryItem {

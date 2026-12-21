@@ -63,15 +63,17 @@ type accountTabAccount struct {
 // accountTabGrowth mirrors AccountGrowthView with RFC3339 timestamps. It is
 // emitted only for CN accounts.
 type accountTabGrowth struct {
-	CheckedInToday bool     `json:"checked_in_today,omitempty"`
-	CheckedInDate  string   `json:"checked_in_date,omitempty"`
-	StreakDays     *int     `json:"streak_days,omitempty"`
-	MakeupCards    *int     `json:"makeup_cards,omitempty"`
-	RewardSummary  string   `json:"reward_summary,omitempty"`
-	TravelStatus   string   `json:"travel_status,omitempty"`
-	TravelReward   *float64 `json:"travel_reward,omitempty"`
-	TravelLocation string   `json:"travel_location,omitempty"`
-	UpdatedAt      string   `json:"updated_at,omitempty"`
+	CheckedInToday       bool     `json:"checked_in_today,omitempty"`
+	CheckedInDate        string   `json:"checked_in_date,omitempty"`
+	StreakDays           *int     `json:"streak_days,omitempty"`
+	MakeupCards          *int     `json:"makeup_cards,omitempty"`
+	RewardSummary        string   `json:"reward_summary,omitempty"`
+	TravelStatus         string   `json:"travel_status,omitempty"`
+	TravelReward         *float64 `json:"travel_reward,omitempty"`
+	TravelLocation       string   `json:"travel_location,omitempty"`
+	GrowthTasksClaimable *int     `json:"growth_tasks_claimable,omitempty"`
+	GrowthTasksTotal     *int     `json:"growth_tasks_total,omitempty"`
+	UpdatedAt            string   `json:"updated_at,omitempty"`
 }
 
 type accountTabHistoryRun struct {
@@ -293,6 +295,14 @@ func sanitizeAccountTabGrowth(g *AccountGrowthView) *accountTabGrowth {
 	if g.TravelReward != nil && !math.IsNaN(*g.TravelReward) && !math.IsInf(*g.TravelReward, 0) {
 		v := *g.TravelReward
 		out.TravelReward = &v
+	}
+	if g.GrowthTasksClaimable != nil {
+		v := *g.GrowthTasksClaimable
+		out.GrowthTasksClaimable = &v
+	}
+	if g.GrowthTasksTotal != nil {
+		v := *g.GrowthTasksTotal
+		out.GrowthTasksTotal = &v
 	}
 	if g.UpdatedAt != nil && !g.UpdatedAt.IsZero() {
 		out.UpdatedAt = g.UpdatedAt.UTC().Format(time.RFC3339)
@@ -637,6 +647,11 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     color: var(--text-secondary, var(--app-text-muted));
     font-size: 11px;
   }
+  .wb-growth-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
   .wb-kv-list {
     display: flex;
     flex-direction: column;
@@ -705,8 +720,12 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     justify-content: space-between;
     gap: 4px 12px;
     margin-top: 8px;
-    padding-top: 8px;
+    padding-top: 10px;
     border-top: 1px solid var(--border-color, var(--app-border));
+  }
+  .wb-kv-list > .cpamp-drawer-kv:last-child {
+    border-bottom: 0;
+    padding-bottom: 2px;
   }
   .wb-toggle-text {
     display: flex;
@@ -728,33 +747,35 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     -webkit-appearance: none;
     position: relative;
     flex: none;
-    width: 34px;
-    height: 20px;
+    width: 40px;
+    height: 22px;
     margin: 0;
+    border: 0;
     border-radius: 999px;
-    border: 1px solid var(--app-border-strong, var(--border-color));
-    background: var(--muted-bg);
+    background: color-mix(in srgb, var(--text-secondary, #64748b) 22%, var(--surface-subtle, #f1f5f9));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border-primary, var(--app-border-strong)) 74%, transparent);
     cursor: pointer;
-    transition: background-color 0.14s ease, border-color 0.14s ease;
+    transition: background-color 0.14s ease, box-shadow 0.14s ease;
   }
   .wb-switch::after {
     content: "";
     position: absolute;
     top: 2px;
     left: 2px;
-    width: 14px;
-    height: 14px;
+    width: 18px;
+    height: 18px;
     border-radius: 50%;
-    background: var(--text-primary, var(--app-text-primary));
-    transition: transform 0.14s ease;
+    background: var(--primary-contrast, #ffffff);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.16), 0 0 0 1px color-mix(in srgb, var(--border-color, rgba(15, 23, 42, 0.12)) 90%, transparent);
+    transition: transform 0.14s ease, background-color 0.14s ease;
   }
   .wb-switch:checked {
-    background: var(--accent-color);
-    border-color: var(--accent-color);
+    background: var(--primary-solid, var(--accent-color, #2563eb));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary-solid-active, var(--accent-hover, #1d4ed8)) 70%, transparent);
   }
   .wb-switch:checked::after {
-    transform: translateX(14px);
-    background: #ffffff;
+    transform: translateX(18px);
+    background: var(--primary-contrast, #ffffff);
   }
   .wb-switch:focus-visible {
     outline: 2px solid var(--accent-color);
@@ -766,6 +787,40 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
   }
   .wb-table-wrap {
     overflow-x: auto;
+    border: 1px solid color-mix(in srgb, var(--border-color, var(--app-border)) 90%, transparent);
+    border-radius: 10px;
+    background: var(--bg-primary, var(--app-surface-strong));
+  }
+  .wb-table {
+    width: 100%;
+    border: 0;
+    border-radius: 0;
+    border-collapse: separate;
+    border-spacing: 0;
+    background: transparent;
+  }
+  .wb-table th,
+  .wb-table td {
+    padding: 9px 12px;
+    vertical-align: middle;
+    border-bottom: 1px solid var(--border-color, var(--app-border));
+  }
+  .wb-table thead th {
+    background: var(--surface-subtle-strong, var(--app-surface-muted));
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary, var(--app-text-muted));
+  }
+  .wb-table tbody tr:last-child td {
+    border-bottom: 0;
+  }
+  .wb-table th:last-child,
+  .wb-table td:last-child {
+    text-align: right;
+  }
+  .wb-table td .cpamp-btn {
+    padding: 4px 10px;
+    font-size: 12px;
   }
   .wb-cell-note {
     margin-top: 2px;
@@ -835,11 +890,17 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     </div>
   </section>
 
-  <section class="cpamp-drawer-section" id="wb-growth-section" aria-labelledby="wb-growth-heading" hidden>
+  <section class="cpamp-drawer-section" id="wb-growth-section" aria-labelledby="wb-growth-heading">
     <div class="wb-section-head">
-      <h2 class="wb-section-title" id="wb-growth-heading" data-i18n="section.growth">Growth &amp; Buddy Travel</h2>
+      <h2 class="wb-section-title" id="wb-growth-heading" data-i18n="section.growth">Activity &amp; Growth</h2>
+      <span class="cpamp-badge" id="wb-growth-scope" hidden data-i18n="growth.scope.global">Global scope</span>
+      <span class="wb-growth-actions" id="wb-growth-actions">
+        <button type="button" class="cpamp-btn cpamp-btn-secondary cpamp-btn-sm" id="wb-btn-growth-refresh" data-i18n="action.refreshGrowth" disabled>Refresh Status</button>
+        <button type="button" class="cpamp-btn cpamp-btn-secondary cpamp-btn-sm" id="wb-btn-growth-run" data-i18n="action.runActivity" disabled>Run Activity</button>
+      </span>
     </div>
-    <div class="wb-notice wb-notice-muted" id="wb-growth-enterprise" hidden data-i18n="growth.enterprise">Enterprise accounts do not have personal daily check-in or buddy travel.</div>
+    <div class="wb-notice wb-notice-muted" id="wb-growth-enterprise" hidden data-i18n="growth.enterprise">Enterprise accounts do not have personal daily check-in, buddy travel, or growth-center tasks.</div>
+    <div class="wb-notice wb-notice-muted" id="wb-growth-global-note" hidden data-i18n="growth.globalNote">Global only supports balance sync, token keepalive, and activity heartbeat; CN-only daily check-in, buddy travel, and growth-center tasks do not apply.</div>
     <div class="wb-kv-list" id="wb-growth-kv"></div>
   </section>
 
@@ -849,7 +910,7 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
       <span class="cpamp-badge cpamp-badge-info" id="wb-scheduler-badge"></span>
     </div>
     <div class="wb-table-wrap">
-      <table class="cpamp-table">
+      <table class="cpamp-table wb-table">
         <thead>
           <tr>
             <th data-i18n="col.task">Task</th>
@@ -870,7 +931,7 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
       <span class="cpamp-badge" id="wb-history-count" hidden></span>
     </div>
     <div class="wb-table-wrap" id="wb-history-wrap" hidden>
-      <table class="cpamp-table">
+      <table class="cpamp-table wb-table">
         <thead>
           <tr>
             <th data-i18n="col.task">Task</th>
@@ -900,6 +961,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
   var pendingSkipAuth = "";
   var runningTask = null;
   var runningTaskAuth = "";
+  var growthRefreshingAuth = "";
   var pluginRoutesReady = false;
   var pluginRouteMap = {};
   var hostHasRequestCap = false;
@@ -911,7 +973,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     "en": {
       "doc.title": "WorkBuddy Account",
       "section.account": "Account & Session",
-      "section.growth": "Growth & Buddy Travel",
+      "section.growth": "Activity & Growth",
       "section.maintenance": "Maintenance Tasks",
       "section.history": "Recent Runs",
       "field.uid": "Masked UID",
@@ -939,24 +1001,46 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "action.reportActivity": "Report Activity",
       "action.buddyTravel": "Buddy Travel",
       "action.runExperimental": "Run Experimental",
+      "action.refreshGrowth": "Refresh Status",
+      "action.runActivity": "Run Activity",
+      "action.claimGrowth": "Claim Now",
       "action.running": "Running...",
       "runtime.notice": "Runtime-only session; not persisted as a local auth file.",
       "banner.expiring": "{n} credits expiring within 7d (earliest {date})",
       "banner.expiringNoDate": "{n} credits expiring within 7d",
       "skip.label": "Skip Auto Maintenance",
       "skip.hint": "When on, scheduled check-in, activity and travel are skipped; keepalive and inference still run.",
+      "skip.hint.global": "When on, scheduled balance sync and activity heartbeat are skipped; keepalive and inference still run.",
+      "skip.hint.cn": "When on, scheduled check-in, activity and travel are skipped; keepalive and inference still run.",
       "skip.disabledTooltip": "Unavailable for runtime-only, disabled, or bridge-less sessions.",
       "skip.savedOn": "Auto maintenance tasks are now skipped.",
       "skip.savedOff": "Auto maintenance tasks are resumed.",
       "skip.failed": "Failed to update skip setting.",
-      "growth.enterprise": "Enterprise accounts do not have personal daily check-in or buddy travel.",
+      "growth.enterprise": "Enterprise accounts do not have personal daily check-in, buddy travel, or growth-center tasks.",
+      "growth.globalNote": "Global only supports balance sync, token keepalive, and activity heartbeat; CN-only daily check-in, buddy travel, and growth-center tasks do not apply.",
+      "growth.scope.global": "Global scope",
       "growth.checkin": "Daily Check-in",
       "growth.streak": "Streak",
       "growth.travel": "Buddy Travel",
       "growth.rewards": "Activity Rewards",
+      "growth.tasks": "Growth Tasks",
+      "growth.probed": "Last Probed",
+      "growth.tasksClaimable": "Claimable {claimable} / {total} tasks",
+      "growth.experimentalOn": "Experimental on",
+      "growth.experimentalOff": "Experimental off",
       "growth.checkedIn": "Checked in today",
       "growth.notCheckedIn": "Not checked in",
       "growth.notSynced": "Not synced",
+      "growth.notProbed": "Not probed",
+      "growth.activeHeartbeat": "Activity Heartbeat",
+      "growth.balanceSync": "Balance Sync",
+      "growth.heartbeatValue": "last {time} · {status}",
+      "growth.balanceValue": "last {time} · {status}",
+      "growth.pendingSchedule": "Pending schedule",
+      "growth.notCheckedInToday": "Not checked in today",
+      "growth.balanceSynced": "Balance synced",
+      "growth.refreshed": "Growth status refreshed.",
+      "growth.refreshFailed": "Failed to refresh growth status.",
       "growth.streakDays": "{n} days",
       "growth.streakDaysOne": "1 day",
       "growth.makeupCards": "makeup cards {n}",
@@ -987,12 +1071,14 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "sched.accountDisabled": "Skipped (disabled)",
       "sched.runtimeOnly": "Skipped (runtime only)",
       "sched.optOut": "Skipped (opt-out)",
+      "sched.disabled": "Disabled",
+      "sched.enableInSettings": "Enable in plugin settings",
       "task.checkin": "Daily Check-in",
       "task.balanceSync": "Balance Sync",
       "task.keepalive": "Token Keepalive",
       "task.activity": "Activity Heartbeat",
       "task.travel": "Buddy Travel",
-      "task.experimental": "Experimental",
+      "task.experimental": "Growth Events",
       "task.other": "Other Task",
       "trigger.schedule": "Scheduled",
       "trigger.manual": "Manual",
@@ -1004,6 +1090,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "outcome.reported": "Reported",
       "outcome.skipped": "Skipped",
       "outcome.skipped_global": "Skipped (Global)",
+      "outcome.skipped_global_checkin": "Balance synced",
       "outcome.skipped_disabled": "Skipped (disabled)",
       "outcome.skipped_tasks_disabled": "Skipped (opt-out)",
       "outcome.skipped_not_due": "Not due",
@@ -1061,12 +1148,24 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "status.skipped_first_buddy_precondition": "Precondition not met",
       "status.skipped_disabled_probe_failed": "Probe failed",
       "status.skipped_disabled_probe_cooldown": "Probe cooldown",
-      "status.ok": "OK"
+      "status.ok": "OK",
+      "status.skipped_global_checkin": "Balance synced",
+      "detail.balanceSyncedGlobal": "Read-only balance synced on Global",
+      "detail.buddyTravelCNOnly": "Buddy travel is CN-only",
+      "detail.experimentalCNOnly": "Growth events are CN-only",
+      "detail.tokenFresh": "Token still fresh",
+      "detail.alreadyCheckedIn": "Already checked in",
+      "detail.adoptedFirstBuddy": "Adopted first CN buddy",
+      "detail.firstBuddyPrecondition": "First-chat task not completed yet",
+      "detail.skippedGlobal": "Not applicable on Global",
+      "detail.skippedDisabled": "Skipped (account disabled)",
+      "detail.skippedTasksDisabled": "Skipped (auto maintenance disabled)",
+      "detail.checkinGlobalReadOnly": "Daily check-in is CN-only; read-only balance fetched on Global"
     },
     "zh-CN": {
       "doc.title": "WorkBuddy 账号",
       "section.account": "账号与会话",
-      "section.growth": "成长与伙伴漫游",
+      "section.growth": "活动与成长",
       "section.maintenance": "维护任务",
       "section.history": "近期执行记录",
       "field.uid": "脱敏 UID",
@@ -1094,24 +1193,46 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "action.reportActivity": "立即上报活跃",
       "action.buddyTravel": "立即漫游",
       "action.runExperimental": "立即执行实验",
+      "action.refreshGrowth": "刷新状态",
+      "action.runActivity": "执行活动",
+      "action.claimGrowth": "立即领取",
       "action.running": "执行中...",
       "runtime.notice": "仅运行时会话，未作为本地凭据文件持久化。",
       "banner.expiring": "7 天内有 {n} 积分即将到期（最早 {date}）",
       "banner.expiringNoDate": "7 天内有 {n} 积分即将到期",
       "skip.label": "跳过自动维护任务",
       "skip.hint": "开启后跳过签到、活跃与漫游，保留令牌保活与正常推理",
+      "skip.hint.global": "开启后跳过余额同步与活跃心跳，保留令牌保活与正常推理",
+      "skip.hint.cn": "开启后跳过签到、活跃与漫游，保留令牌保活与正常推理",
       "skip.disabledTooltip": "仅运行时、已停用或未接入宿主桥接时不可操作。",
       "skip.savedOn": "已开启跳过自动维护任务。",
       "skip.savedOff": "已恢复自动维护任务。",
       "skip.failed": "更新跳过设置失败。",
-      "growth.enterprise": "企业账号不适用个人每日签到与伙伴漫游。",
+      "growth.enterprise": "企业账号不适用个人每日签到、伙伴漫游与成长中心活动。",
+      "growth.globalNote": "国际版仅支持余额同步、令牌保活与活跃心跳；国内版专属每日签到、伙伴漫游与成长中心活动不适用。",
+      "growth.scope.global": "国际版范围",
       "growth.checkin": "每日签到",
       "growth.streak": "连续登录",
       "growth.travel": "伙伴漫游",
       "growth.rewards": "活动领奖",
+      "growth.tasks": "成长活动任务",
+      "growth.probed": "最近探测",
+      "growth.tasksClaimable": "可领取 {claimable} / 共 {total}",
+      "growth.experimentalOn": "实验开关已开启",
+      "growth.experimentalOff": "实验开关未开启",
       "growth.checkedIn": "今日已签",
       "growth.notCheckedIn": "今日未签",
-      "growth.notSynced": "待同步",
+      "growth.notSynced": "未查询",
+      "growth.notProbed": "未探测",
+      "growth.activeHeartbeat": "活跃心跳",
+      "growth.balanceSync": "余额同步",
+      "growth.heartbeatValue": "{time} · {status}",
+      "growth.balanceValue": "{time} · {status}",
+      "growth.pendingSchedule": "待调度",
+      "growth.notCheckedInToday": "今日未签",
+      "growth.balanceSynced": "已同步余额",
+      "growth.refreshed": "成长状态已刷新。",
+      "growth.refreshFailed": "刷新成长状态失败。",
       "growth.streakDays": "{n} 天",
       "growth.streakDaysOne": "1 天",
       "growth.makeupCards": "补签卡 {n}",
@@ -1142,12 +1263,14 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "sched.accountDisabled": "已跳过（账号禁用）",
       "sched.runtimeOnly": "已跳过（仅运行时）",
       "sched.optOut": "已跳过（配置关闭）",
+      "sched.disabled": "未启用",
+      "sched.enableInSettings": "可在插件配置中开启",
       "task.checkin": "每日签到",
       "task.balanceSync": "余额同步",
       "task.keepalive": "令牌保活",
       "task.activity": "活跃心跳",
       "task.travel": "伙伴漫游",
-      "task.experimental": "实验任务",
+      "task.experimental": "成长活动任务",
       "task.other": "其他任务",
       "trigger.schedule": "定时",
       "trigger.manual": "手动",
@@ -1159,6 +1282,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "outcome.reported": "已上报",
       "outcome.skipped": "已跳过",
       "outcome.skipped_global": "国际版跳过",
+      "outcome.skipped_global_checkin": "已同步余额",
       "outcome.skipped_disabled": "禁用跳过",
       "outcome.skipped_tasks_disabled": "已关闭任务",
       "outcome.skipped_not_due": "未到期",
@@ -1216,12 +1340,24 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "status.skipped_first_buddy_precondition": "前置条件未满足",
       "status.skipped_disabled_probe_failed": "探测失败",
       "status.skipped_disabled_probe_cooldown": "探测冷却中",
-      "status.ok": "正常"
+      "status.ok": "正常",
+      "status.skipped_global_checkin": "已同步余额",
+      "detail.balanceSyncedGlobal": "国际版已完成只读余额同步",
+      "detail.buddyTravelCNOnly": "伙伴漫游仅限国内版",
+      "detail.experimentalCNOnly": "成长活动任务仅限国内版",
+      "detail.tokenFresh": "令牌仍在有效期内",
+      "detail.alreadyCheckedIn": "今日已签到",
+      "detail.adoptedFirstBuddy": "已领养首个国内版伙伴",
+      "detail.firstBuddyPrecondition": "首次对话任务尚未完成",
+      "detail.skippedGlobal": "国际版不适用",
+      "detail.skippedDisabled": "已跳过（账号已禁用）",
+      "detail.skippedTasksDisabled": "已跳过（已关闭自动维护）",
+      "detail.checkinGlobalReadOnly": "每日签到仅限国内版；国际版已完成只读余额同步"
     },
     "zh-TW": {
       "doc.title": "WorkBuddy 帳號",
       "section.account": "帳號與工作階段",
-      "section.growth": "成長與夥伴漫遊",
+      "section.growth": "活動與成長",
       "section.maintenance": "維護任務",
       "section.history": "近期執行紀錄",
       "field.uid": "遮罩 UID",
@@ -1249,24 +1385,46 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "action.reportActivity": "立即上報活躍",
       "action.buddyTravel": "立即漫遊",
       "action.runExperimental": "立即執行實驗",
+      "action.refreshGrowth": "重新整理狀態",
+      "action.runActivity": "執行活動",
+      "action.claimGrowth": "立即領取",
       "action.running": "執行中...",
       "runtime.notice": "僅執行階段工作階段，未以本機憑證檔持久化。",
       "banner.expiring": "7 天內有 {n} 積分即將到期（最早 {date}）",
       "banner.expiringNoDate": "7 天內有 {n} 積分即將到期",
       "skip.label": "略過自動維護任務",
       "skip.hint": "開啟後略過簽到、活躍與漫遊，保留權杖保活與正常推論",
+      "skip.hint.global": "開啟後跳過餘額同步與活躍心跳，保留權杖保活與正常推論",
+      "skip.hint.cn": "開啟後跳過簽到、活躍與漫遊，保留權杖保活與正常推論",
       "skip.disabledTooltip": "僅執行階段、已停用或未連接主機橋接時無法操作。",
       "skip.savedOn": "已開啟略過自動維護任務。",
       "skip.savedOff": "已恢復自動維護任務。",
       "skip.failed": "更新略過設定失敗。",
-      "growth.enterprise": "企業帳號不適用個人每日簽到與夥伴漫遊。",
+      "growth.enterprise": "企業帳號不適用個人每日簽到、夥伴漫遊與成長中心活動。",
+      "growth.globalNote": "國際版僅支援餘額同步、權杖保活與活躍心跳；國內版專屬每日簽到、夥伴漫遊與成長中心活動不適用。",
+      "growth.scope.global": "國際版範圍",
       "growth.checkin": "每日簽到",
       "growth.streak": "連續登入",
       "growth.travel": "夥伴漫遊",
       "growth.rewards": "活動領獎",
+      "growth.tasks": "成長活動任務",
+      "growth.probed": "最近探測",
+      "growth.tasksClaimable": "可領取 {claimable} / 共 {total}",
+      "growth.experimentalOn": "實驗開關已開啟",
+      "growth.experimentalOff": "實驗開關未開啟",
       "growth.checkedIn": "今日已簽",
       "growth.notCheckedIn": "今日未簽",
-      "growth.notSynced": "待同步",
+      "growth.notSynced": "未查詢",
+      "growth.notProbed": "未探測",
+      "growth.activeHeartbeat": "活躍心跳",
+      "growth.balanceSync": "餘額同步",
+      "growth.heartbeatValue": "{time} · {status}",
+      "growth.balanceValue": "{time} · {status}",
+      "growth.pendingSchedule": "待排程",
+      "growth.notCheckedInToday": "今日未簽",
+      "growth.balanceSynced": "已同步餘額",
+      "growth.refreshed": "成長狀態已刷新。",
+      "growth.refreshFailed": "重新整理成長狀態失敗。",
       "growth.streakDays": "{n} 天",
       "growth.streakDaysOne": "1 天",
       "growth.makeupCards": "補簽卡 {n}",
@@ -1297,12 +1455,14 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "sched.accountDisabled": "已略過（帳號停用）",
       "sched.runtimeOnly": "已略過（僅執行階段）",
       "sched.optOut": "已略過（設定關閉）",
+      "sched.disabled": "未啟用",
+      "sched.enableInSettings": "可於外掛設定中開啟",
       "task.checkin": "每日簽到",
       "task.balanceSync": "餘額同步",
       "task.keepalive": "權杖保活",
       "task.activity": "活躍心跳",
       "task.travel": "夥伴漫遊",
-      "task.experimental": "實驗任務",
+      "task.experimental": "成長活動任務",
       "task.other": "其他任務",
       "trigger.schedule": "排程",
       "trigger.manual": "手動",
@@ -1314,6 +1474,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "outcome.reported": "已回報",
       "outcome.skipped": "已略過",
       "outcome.skipped_global": "國際版略過",
+      "outcome.skipped_global_checkin": "餘額已同步",
       "outcome.skipped_disabled": "停用略過",
       "outcome.skipped_tasks_disabled": "已關閉任務",
       "outcome.skipped_not_due": "尚未到期",
@@ -1371,7 +1532,19 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "status.skipped_first_buddy_precondition": "前置條件未滿足",
       "status.skipped_disabled_probe_failed": "探測失敗",
       "status.skipped_disabled_probe_cooldown": "探測冷卻中",
-      "status.ok": "正常"
+      "status.ok": "正常",
+      "status.skipped_global_checkin": "餘額已同步",
+      "detail.balanceSyncedGlobal": "國際版已完成唯讀餘額同步",
+      "detail.buddyTravelCNOnly": "夥伴漫遊僅限國內版",
+      "detail.experimentalCNOnly": "成長活動任務僅限國內版",
+      "detail.tokenFresh": "權杖仍在有效期內",
+      "detail.alreadyCheckedIn": "今日已簽到",
+      "detail.adoptedFirstBuddy": "已領養首個國內版夥伴",
+      "detail.firstBuddyPrecondition": "首次對話任務尚未完成",
+      "detail.skippedGlobal": "國際版不適用",
+      "detail.skippedDisabled": "已略過（帳號已停用）",
+      "detail.skippedTasksDisabled": "已略過（已關閉自動維護）",
+      "detail.checkinGlobalReadOnly": "每日簽到僅限國內版；國際版已完成唯讀餘額同步"
     }
   };
 
@@ -1715,6 +1888,69 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     return translated === key ? t("outcome.other") : translated;
   }
 
+  // isGlobalCheckinSync reports whether this (task, outcome) pair is the
+  // Global read-only balance sync that the backend records as checkin +
+  // skipped_global. It renders as a green "Balance synced" success, never as
+  // a muted skip.
+  function isGlobalCheckinSync(task, outcome) {
+    var tk = normTask(task);
+    var oc = typeof outcome === "string" ? outcome.trim().toLowerCase() : "";
+    return tk === "checkin" && oc === "skipped_global";
+  }
+
+  function taskOutcomeLabel(task, outcome) {
+    if (isGlobalCheckinSync(task, outcome)) return t("outcome.skipped_global_checkin");
+    return outcomeLabel(outcome);
+  }
+
+  function taskOutcomeVariant(task, outcome) {
+    if (isGlobalCheckinSync(task, outcome)) return "ok";
+    return outcomeVariant(outcome);
+  }
+
+  function taskStatusText(task, status) {
+    if (isGlobalCheckinSync(task, status)) return t("outcome.skipped_global_checkin");
+    return taskStatusLabel(status);
+  }
+
+  // localizeOutcomeDetail maps known backend English detail strings to the
+  // active locale. Genuinely dynamic / unknown error text falls through to
+  // rawDetail unchanged.
+  function localizeOutcomeDetail(task, outcome, rawDetail) {
+    if (typeof rawDetail !== "string" || !rawDetail.trim()) return "";
+    var detail = rawDetail.trim();
+    var lower = detail.toLowerCase();
+    var taskKey = normTask(task);
+    var outcomeKey = typeof outcome === "string" ? outcome.trim().toLowerCase() : "";
+
+    // Global checkin read-only balance sync: prefer the localized Global
+    // check-in detail whenever the outcome is the Global sync.
+    if (taskKey === "checkin" && outcomeKey === "skipped_global") {
+      return t("detail.balanceSyncedGlobal");
+    }
+    if (lower.indexOf("daily check-in not supported on global region") >= 0 ||
+        lower.indexOf("fetched read-only balance") >= 0) {
+      return t("detail.checkinGlobalReadOnly");
+    }
+    if (lower.indexOf("buddy travel is cn-only") >= 0) return t("detail.buddyTravelCNOnly");
+    if (lower.indexOf("experimental seasonal tasks are cn-only") >= 0 ||
+        lower.indexOf("growth events are cn-only") >= 0) {
+      return t("detail.experimentalCNOnly");
+    }
+    if (lower === "token still fresh" || lower.indexOf("token still fresh") >= 0) return t("detail.tokenFresh");
+    if (lower.indexOf("already checked in") >= 0) return t("detail.alreadyCheckedIn");
+    if (lower.indexOf("adopted first cn buddy") >= 0) return t("detail.adoptedFirstBuddy");
+    if (lower.indexOf("first_buddy task not completed") >= 0 ||
+        lower.indexOf("first-chat task not completed") >= 0) {
+      return t("detail.firstBuddyPrecondition");
+    }
+    // Skip reasons with no structured backend message.
+    if (outcomeKey === "skipped_global") return t("detail.skippedGlobal");
+    if (outcomeKey === "skipped_disabled") return t("detail.skippedDisabled");
+    if (outcomeKey === "skipped_tasks_disabled") return t("detail.skippedTasksDisabled");
+    return rawDetail;
+  }
+
   function normTask(raw) {
     return typeof raw === "string" ? raw.trim().toLowerCase() : "";
   }
@@ -1739,7 +1975,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     if (s === "keepalive") return t("action.refreshToken");
     if (s === "activity") return t("action.reportActivity");
     if (s === "travel") return t("action.buddyTravel");
-    if (s === "experimental") return t("action.runExperimental");
+    if (s === "experimental") return t("action.claimGrowth");
     return t("action.runNow");
   }
 
@@ -1837,7 +2073,8 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       pluginRouteMap = map;
       pluginRoutesReady = routeDeclared("GET", declaredRoutePath("/account/snapshot")) &&
         routeDeclared("POST", declaredRoutePath("/account/skip-tasks")) &&
-        routeDeclared("POST", declaredRoutePath("/account/task"));
+        routeDeclared("POST", declaredRoutePath("/account/task")) &&
+        routeDeclared("POST", declaredRoutePath("/account/growth/refresh"));
     }
     return pluginRoutesReady;
   }
@@ -2204,35 +2441,80 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     }
   }
 
-  function renderGrowth(acct, isGlobal) {
+  // updateSkipHint updates the Skip Auto Maintenance hint to the active
+  // region's copy so Global never mentions CN-only check-in/travel.
+  function updateSkipHint(isGlobal) {
+    var hint = document.querySelector('[data-i18n="skip.hint"]');
+    if (!hint) return;
+    hint.textContent = t(isGlobal ? "skip.hint.global" : "skip.hint.cn");
+  }
+
+  function renderGrowth(acct, hostAcct, isGlobal, isEnterprise, isRuntimeOnly, isDisabled, skipTasks, bridge) {
     var section = document.getElementById("wb-growth-section");
     var enterpriseEl = document.getElementById("wb-growth-enterprise");
+    var globalNoteEl = document.getElementById("wb-growth-global-note");
+    var scopeBadge = document.getElementById("wb-growth-scope");
+    var actionsEl = document.getElementById("wb-growth-actions");
+    var refreshBtn = document.getElementById("wb-btn-growth-refresh");
+    var runBtn = document.getElementById("wb-btn-growth-run");
     var kv = document.getElementById("wb-growth-kv");
     clearChildren(kv);
-    if (isGlobal) {
-      section.hidden = true;
-      enterpriseEl.hidden = true;
-      return;
-    }
+    if (!section) return;
+    // The section is always visible: CN personal shows live growth state,
+    // CN enterprise shows a concise not-applicable note, and Global shows
+    // the balance-sync / heartbeat summary with the Global scope badge.
     section.hidden = false;
-    var isEnterprise = !!(acct && acct.is_enterprise);
-    enterpriseEl.hidden = !isEnterprise;
-    if (isEnterprise) {
+    enterpriseEl.hidden = true;
+    globalNoteEl.hidden = true;
+    scopeBadge.hidden = !isGlobal;
+    actionsEl.hidden = isGlobal || isEnterprise;
+
+    var currentAuth = resolveAuthIndex(acct, hostAcct);
+    var canProbe = pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly, isDisabled);
+    var skipBlocks = skipTasks || isDisabled || isRuntimeOnly;
+    if (refreshBtn) {
+      refreshBtn.disabled = !(canProbe && routeDeclared("POST", declaredRoutePath("/account/growth/refresh")));
+      refreshBtn.textContent = growthRefreshingAuth === currentAuth ? t("action.running") : t("action.refreshGrowth");
+    }
+    if (runBtn) {
+      var isRunningThis = runningTask === "activity" && runningTaskAuth === currentAuth;
+      runBtn.disabled = !(canProbe && !skipBlocks && !runningTask);
+      runBtn.textContent = isRunningThis ? t("action.running") : t("action.runActivity");
+    }
+
+    if (isGlobal) {
+      // Global scope: clean 2-row summary driven by the last activity and
+      // checkin (read-only balance sync) runs, no CN-only growth fields.
+      var lastTaskAt = (acct && acct.last_task_at && typeof acct.last_task_at === "object") ? acct.last_task_at : {};
+      var lastTaskStatus = (acct && acct.last_task_status && typeof acct.last_task_status === "object") ? acct.last_task_status : {};
+
+      var heartbeatRow = makeRow("growth.activeHeartbeat");
+      heartbeatRow.val.appendChild(makeGlobalScopeValue(lastTaskAt.activity, lastTaskStatus.activity, true));
+      kv.appendChild(heartbeatRow.row);
+
+      var balanceRow = makeRow("growth.balanceSync");
+      balanceRow.val.appendChild(makeGlobalScopeValue(lastTaskAt.checkin, lastTaskStatus.checkin, false));
+      kv.appendChild(balanceRow.row);
+
+      globalNoteEl.hidden = false;
       return;
     }
+
+    if (isEnterprise) {
+      enterpriseEl.hidden = false;
+      return;
+    }
+
     var g = (acct && acct.growth && typeof acct.growth === "object") ? acct.growth : null;
+    var experimentalEnabled = !!(WB_SNAPSHOT && WB_SNAPSHOT.experimental_enabled);
 
     var checkinRow = makeRow("growth.checkin");
     var checkinWrap = document.createElement("span");
     checkinWrap.className = "wb-kv-val-inline";
-    if (g) {
-      if (g.checked_in_today) {
-        checkinWrap.appendChild(makeBadge(t("growth.checkedIn"), "ok"));
-      } else if (g.checked_in_date) {
-        checkinWrap.appendChild(makeBadge(t("growth.notCheckedIn"), "muted"));
-      } else {
-        checkinWrap.appendChild(makeBadge(t("growth.notSynced"), "muted"));
-      }
+    if (g && g.checked_in_today) {
+      checkinWrap.appendChild(makeBadge(t("growth.checkedIn"), "ok"));
+    } else if (g && g.checked_in_date) {
+      checkinWrap.appendChild(makeBadge(t("growth.notCheckedIn"), "warn"));
     } else {
       checkinWrap.appendChild(makeBadge(t("growth.notSynced"), "muted"));
     }
@@ -2298,11 +2580,72 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     travelRow.val.appendChild(travelWrap);
     kv.appendChild(travelRow.row);
 
+    // Growth tasks: claimable/total when probed, plus the global experimental
+    // switch pill so a disabled switch is visible without entering settings.
+    var tasksRow = makeRow("growth.tasks");
+    var tasksWrap = document.createElement("span");
+    tasksWrap.className = "wb-kv-val-inline";
+    var hasClaimable = !!(g && typeof g.growth_tasks_claimable === "number" && isFinite(g.growth_tasks_claimable));
+    var hasTotal = !!(g && typeof g.growth_tasks_total === "number" && isFinite(g.growth_tasks_total));
+    if (hasClaimable && hasTotal) {
+      var tasksEl = document.createElement("span");
+      tasksEl.textContent = tpl("growth.tasksClaimable", { claimable: g.growth_tasks_claimable, total: g.growth_tasks_total });
+      tasksWrap.appendChild(tasksEl);
+    } else {
+      tasksWrap.appendChild(makeBadge(t("growth.notProbed"), "muted"));
+    }
+    tasksWrap.appendChild(makeBadge(
+      experimentalEnabled ? t("growth.experimentalOn") : t("growth.experimentalOff"),
+      experimentalEnabled ? "ok" : "muted"
+    ));
+    tasksRow.val.appendChild(tasksWrap);
+    kv.appendChild(tasksRow.row);
+
     if (g && typeof g.reward_summary === "string" && g.reward_summary) {
       var rewardRow = makeRow("growth.rewards");
       rewardRow.val.textContent = g.reward_summary;
       kv.appendChild(rewardRow.row);
     }
+
+    if (g && typeof g.updated_at === "string" && g.updated_at) {
+      var probedRow = makeRow("growth.probed");
+      var probedVal = document.createElement("span");
+      probedVal.className = "mono";
+      setRFC3339Time(probedVal, g.updated_at, false);
+      probedRow.val.appendChild(probedVal);
+      kv.appendChild(probedRow.row);
+    }
+  }
+
+  // makeGlobalScopeValue renders the Global summary value for the last
+  // activity heartbeat or read-only balance sync.
+  function makeGlobalScopeValue(atRaw, statusRaw, isHeartbeat) {
+    var wrap = document.createElement("span");
+    wrap.className = "wb-kv-val-inline";
+    var at = parseRFC3339(atRaw);
+    if (!at) {
+      wrap.appendChild(makeBadge(t("growth.pendingSchedule"), "muted"));
+      return wrap;
+    }
+    var timeEl = document.createElement("span");
+    timeEl.className = "mono";
+    setRFC3339Time(timeEl, atRaw, false);
+    wrap.appendChild(timeEl);
+    if (isHeartbeat) {
+      var st = typeof statusRaw === "string" ? statusRaw.trim().toLowerCase() : "";
+      var v = st ? taskOutcomeVariant("activity", st) : "muted";
+      wrap.appendChild(makeBadge(taskStatusText("activity", st || ""), v));
+    } else {
+      // Global balance sync (checkin) is always reported as a green success
+      // when it ran; an explicit failure keeps its error tone.
+      var syncStatus = typeof statusRaw === "string" ? statusRaw.trim().toLowerCase() : "";
+      var failed = syncStatus === "failed" || syncStatus === "auth_failed" || syncStatus === "auto_disabled" || syncStatus === "cancelled";
+      wrap.appendChild(makeBadge(
+        failed ? taskOutcomeLabel("checkin", syncStatus) : t("growth.balanceSynced"),
+        failed ? taskOutcomeVariant("checkin", syncStatus) : "ok"
+      ));
+    }
+    return wrap;
   }
 
   function lastRunStatusVariant(status) {
@@ -2333,17 +2676,15 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       }
     }
     var experimentalEnabled = !!(WB_SNAPSHOT && WB_SNAPSHOT.experimental_enabled);
-    var hasExperimentalNext = Object.prototype.hasOwnProperty.call(canonicalNextRuns, "experimental");
     if (!isGlobal) {
       taskOrder.push("travel");
-      if (experimentalEnabled || hasExperimentalNext) {
-        taskOrder.push("experimental");
-      }
+      // CN accounts always list the experimental growth-tasks row, even when
+      // the plugin toggle is off, so its disabled state is visible.
+      taskOrder.push("experimental");
     }
     for (var extra = 0; extra < nextRunKeys.length; extra++) {
       var ek = normTask(nextRunKeys[extra]);
       if (!ek || taskOrder.indexOf(ek) !== -1 || (isGlobal && taskHiddenForGlobal(ek))) continue;
-      if (ek === "experimental" && !experimentalEnabled && !hasExperimentalNext) continue;
       taskOrder.push(ek);
     }
 
@@ -2353,12 +2694,24 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     for (var ti = 0; ti < taskOrder.length; ti++) {
       var taskName = taskOrder[ti];
       if (isGlobal && taskHiddenForGlobal(taskName)) continue;
+      var experimentalGated = taskName === "experimental" && !experimentalEnabled;
       var nextIso = canonicalNextRuns[taskName];
       var taskSkipped = isDisabled || isRuntimeOnly || (skipTasks && taskName !== "keepalive");
 
       var tr = document.createElement("tr");
       var tdTask = document.createElement("td");
-      tdTask.textContent = taskLabel(taskName, isGlobal);
+      var tdTaskStack = document.createElement("span");
+      tdTaskStack.className = "wb-cell-stack";
+      var tdTaskName = document.createElement("span");
+      tdTaskName.textContent = taskLabel(taskName, isGlobal);
+      tdTaskStack.appendChild(tdTaskName);
+      if (experimentalGated) {
+        var gateNote = document.createElement("span");
+        gateNote.className = "wb-cell-note";
+        gateNote.textContent = t("sched.enableInSettings");
+        tdTaskStack.appendChild(gateNote);
+      }
+      tdTask.appendChild(tdTaskStack);
 
       var tdLast = document.createElement("td");
       var lastAtRaw = lastTaskAt[taskName];
@@ -2375,11 +2728,11 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
           var dotLine = document.createElement("span");
           dotLine.className = "wb-dot-line";
           var dot = document.createElement("span");
-          var dv = lastRunStatusVariant(statusText);
+          var dv = taskOutcomeVariant(taskName, statusText);
           dot.className = "wb-dot" + (dv === "ok" ? " wb-dot-ok" : dv === "err" ? " wb-dot-err" : dv === "warn" ? " wb-dot-warn" : "");
           var statusLabel = document.createElement("span");
           statusLabel.className = "wb-cell-note";
-          statusLabel.textContent = taskStatusLabel(statusText);
+          statusLabel.textContent = taskStatusText(taskName, statusText);
           dotLine.appendChild(dot);
           dotLine.appendChild(statusLabel);
           stack.appendChild(dotLine);
@@ -2391,7 +2744,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
 
       var tdNext = document.createElement("td");
       tdNext.className = "mono";
-      if (taskSkipped || !nextIso) {
+      if (experimentalGated || taskSkipped || !nextIso) {
         tdNext.textContent = "—";
         tdNext.removeAttribute("title");
       } else {
@@ -2403,7 +2756,10 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       var tdStatus = document.createElement("td");
       var badgeText;
       var badgeVariant;
-      if (isDisabled) {
+      if (experimentalGated) {
+        badgeText = t("sched.disabled");
+        badgeVariant = "muted";
+      } else if (isDisabled) {
         badgeText = t("sched.accountDisabled");
         badgeVariant = "muted";
       } else if (isRuntimeOnly) {
@@ -2431,8 +2787,12 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       btn.setAttribute("data-task", taskName);
       var isRunningThis = runningTask === taskName && runningTaskAuth === currentAuth;
       var anyRunning = !!runningTask;
-      var canRun = pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly, isDisabled) && !(skipTasks && taskName !== "keepalive") && !anyRunning;
+      var canRun = pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly, isDisabled) &&
+        !(skipTasks && taskName !== "keepalive") && !anyRunning && !experimentalGated;
       btn.disabled = !canRun;
+      if (experimentalGated) {
+        btn.setAttribute("title", t("sched.enableInSettings"));
+      }
       btn.textContent = isRunningThis ? t("action.running") : taskActionLabel(taskName, isGlobal);
       (function (name) {
         btn.addEventListener("click", function () {
@@ -2485,10 +2845,10 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
         }).catch(function () {});
       }
       var run = resp && resp.run ? resp.run : null;
-      var summary = runResultSummary(run);
       var label = taskLabel(taskName, isGlobal);
       var firstStatus = firstResultStatus(run);
-      var statusVariant = outcomeVariant(firstStatus);
+      var summary = firstStatus ? taskOutcomeLabel(taskName, firstStatus) : runResultSummary(run);
+      var statusVariant = taskOutcomeVariant(taskName, firstStatus);
       var hasFailure = run && typeof run.failed === "number" && run.failed > 0 && !(run.succeeded > 0);
       var hasSkip = run && typeof run.skipped === "number" && run.skipped > 0 && !(run.succeeded > 0);
       if (summary) {
@@ -2500,6 +2860,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
           var results = runResults(run);
           if (results.length > 0 && results[0] && typeof results[0].message === "string") failMsg = results[0].message;
           var errText = (run && typeof run.error === "string" && run.error) ? run.error : (failMsg || summary);
+          errText = localizeOutcomeDetail(taskName, firstStatus, errText);
           notifyToast(level, tpl(key, { task: label, message: errText }));
         } else {
           notifyToast(level, tpl(key, { task: label, result: summary }));
@@ -2562,12 +2923,13 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
           hTrigger.textContent = triggerLabel(run.trigger);
 
           var hOutcome = document.createElement("td");
-          hOutcome.appendChild(makeBadge(outcomeLabel(res.status), outcomeVariant(res.status)));
+          hOutcome.appendChild(makeBadge(taskOutcomeLabel(runTask, res.status), taskOutcomeVariant(runTask, res.status)));
           var detailMsg = res.message || "";
           if (!detailMsg && res.reward_credit) {
             detailMsg = "+" + formatCredits(Number(res.reward_credit)) + " credits";
           }
           if (!detailMsg) detailMsg = run.error || "";
+          detailMsg = localizeOutcomeDetail(runTask, res.status, detailMsg);
           if (detailMsg) {
             var hMsg = document.createElement("div");
             hMsg.className = "wb-cell-note";
@@ -2690,8 +3052,10 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     }
 
     renderSkipToggle(snapAcct, hostAcct, isRuntimeOnly, isDisabled, bridge);
+    updateSkipHint(isGlobal);
     renderBanner(snapAcct, isGlobal, bridge);
-    renderGrowth(snapAcct, isGlobal);
+    var isEnterprise = !!(snapAcct && snapAcct.is_enterprise);
+    renderGrowth(snapAcct, hostAcct, isGlobal, isEnterprise, isRuntimeOnly, isDisabled, skipTasks, bridge);
 
     var schedBadge = document.getElementById("wb-scheduler-badge");
     if (WB_SNAPSHOT && WB_SNAPSHOT.scheduler_running) {
@@ -2755,6 +3119,53 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       scheduleResize(true);
     });
   });
+
+  // refreshAccountGrowth runs the read-only CN live growth probe and applies
+  // the returned snapshot in place.
+  function refreshAccountGrowth() {
+    if (growthRefreshingAuth) return;
+    detectPluginBridge();
+    var hostAcct = (hostContext && hostContext.account && typeof hostContext.account === "object") ? hostContext.account : null;
+    var snapAcct = matchSnapshotAccount(hostAcct);
+    var authIndex = resolveAuthIndex(snapAcct, hostAcct);
+    if (!authIndex || !pluginRoutesReady) {
+      notifyToast("error", t("toast.unknownError"));
+      return;
+    }
+    growthRefreshingAuth = authIndex;
+    render();
+    callPluginRoute("POST", "/account/growth/refresh", { auth_index: authIndex }).then(function (resp) {
+      growthRefreshingAuth = "";
+      if (resp && resp.snapshot) {
+        setSnapshot(resp.snapshot);
+      } else {
+        render();
+        callPluginRoute("GET", "/account/snapshot").then(function (fresh) {
+          if (fresh) setSnapshot(fresh);
+        }).catch(function () {});
+      }
+      notifyToast("success", t("growth.refreshed"));
+      scheduleResize(true);
+    }).catch(function (err) {
+      growthRefreshingAuth = "";
+      render();
+      notifyToast("error", t("growth.refreshFailed") + " " + describeError(err));
+      scheduleResize(true);
+    });
+  }
+
+  var growthRefreshBtn = document.getElementById("wb-btn-growth-refresh");
+  if (growthRefreshBtn) {
+    growthRefreshBtn.addEventListener("click", function () {
+      refreshAccountGrowth();
+    });
+  }
+  var growthRunBtn = document.getElementById("wb-btn-growth-run");
+  if (growthRunBtn) {
+    growthRunBtn.addEventListener("click", function () {
+      runAccountTask("activity", false);
+    });
+  }
 
   var initialLang = normLocale(root.getAttribute("lang") || "") || "en";
   if (root.getAttribute("data-explicit-lang") !== "1") {

@@ -39,6 +39,11 @@ type fakeBackend struct {
 	triggerAccountTask  string
 	triggerAccountErr   error
 	triggerAccountItem  *TaskHistoryItem
+
+	growthRefreshCalls int
+	growthRefreshAuth  string
+	growthRefreshErr   error
+	growthRefreshAcct  *AccountView
 }
 
 func (f *fakeBackend) Status(context.Context) StatusView { return f.status }
@@ -111,6 +116,29 @@ func (f *fakeBackend) TriggerAccountTask(_ context.Context, authIndex string, ta
 		Succeeded:      1,
 		AccountResults: []AccountTaskResult{{AuthIndex: authIndex, Status: "succeeded"}},
 	}, nil
+}
+
+func (f *fakeBackend) RefreshAccountGrowth(_ context.Context, authIndex string) (AccountView, error) {
+	f.growthRefreshCalls++
+	f.growthRefreshAuth = authIndex
+	if f.growthRefreshErr != nil {
+		return AccountView{}, f.growthRefreshErr
+	}
+	if f.growthRefreshAcct != nil {
+		acct := *f.growthRefreshAcct
+		for i := range f.accounts {
+			if f.accounts[i].AuthIndex == authIndex {
+				f.accounts[i].Growth = acct.Growth
+			}
+		}
+		return acct, nil
+	}
+	for i := range f.accounts {
+		if f.accounts[i].AuthIndex == authIndex {
+			return f.accounts[i], nil
+		}
+	}
+	return AccountView{}, ErrAccountNotFound
 }
 
 func intPtr(v int) *int { return &v }
@@ -243,6 +271,7 @@ func TestRegisterManagementCustomPluginID(t *testing.T) {
 		"GET /workbuddy-custom/account/snapshot":                 false,
 		"POST /workbuddy-custom/account/skip-tasks":              false,
 		"POST /workbuddy-custom/account/task":                    false,
+		"POST /workbuddy-custom/account/growth/refresh":          false,
 		"GET /v0/management/cpamp-ext/workbuddy-custom/manifest": false,
 	}
 	if len(resp.Routes) != len(wantRoutes) {
@@ -849,6 +878,105 @@ func TestHandleManagementAccountTask(t *testing.T) {
 	}
 }
 
+func TestHandleManagementAccountGrowthRefresh(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		h, backend := newTestHandler()
+		registerCustom(t, h)
+		now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+		probed := backend.accounts[0]
+		probed.Growth = &AccountGrowthView{
+			CheckedInToday:       true,
+			CheckedInDate:        "2026-12-16",
+			StreakDays:           intPtr(12),
+			MakeupCards:          intPtr(3),
+			TravelStatus:         "traveling",
+			TravelLocation:       "4",
+			GrowthTasksClaimable: intPtr(2),
+			GrowthTasksTotal:     intPtr(6),
+			UpdatedAt:            &now,
+		}
+		backend.growthRefreshAcct = &probed
+
+		resp := handleJSON(t, h, http.MethodPost, "/v0/management/workbuddy-custom/account/growth/refresh",
+			[]byte(`{"auth_index":"idx-cn"}`))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, resp.Body)
+		}
+		if backend.growthRefreshCalls != 1 || backend.growthRefreshAuth != "idx-cn" {
+			t.Fatalf("backend call = (%d, %q)", backend.growthRefreshCalls, backend.growthRefreshAuth)
+		}
+		var out struct {
+			OK       bool               `json:"ok"`
+			Account  AccountView        `json:"account"`
+			Snapshot accountTabSnapshot `json:"snapshot"`
+		}
+		if err := json.Unmarshal(resp.Body, &out); err != nil {
+			t.Fatalf("Unmarshal response: %v", err)
+		}
+		if !out.OK || out.Account.AuthIndex != "idx-cn" || out.Account.Growth == nil {
+			t.Fatalf("unexpected response account: %+v", out)
+		}
+		if out.Account.Growth.GrowthTasksClaimable == nil || *out.Account.Growth.GrowthTasksClaimable != 2 ||
+			out.Account.Growth.GrowthTasksTotal == nil || *out.Account.Growth.GrowthTasksTotal != 6 {
+			t.Fatalf("growth task counts missing: %+v", out.Account.Growth)
+		}
+		if len(out.Snapshot.Accounts) != 2 || out.Snapshot.Accounts[0].Growth == nil {
+			t.Fatalf("unexpected response snapshot: %+v", out.Snapshot)
+		}
+		if out.Snapshot.Accounts[0].Growth.GrowthTasksClaimable == nil || *out.Snapshot.Accounts[0].Growth.GrowthTasksClaimable != 2 ||
+			out.Snapshot.Accounts[0].Growth.GrowthTasksTotal == nil || *out.Snapshot.Accounts[0].Growth.GrowthTasksTotal != 6 {
+			t.Fatalf("snapshot growth task counts missing: %+v", out.Snapshot.Accounts[0].Growth)
+		}
+	})
+
+	errorCases := []struct {
+		name       string
+		body       string
+		err        error
+		wantStatus int
+	}{
+		{"invalid_json", `{"auth_index":`, nil, http.StatusBadRequest},
+		{"empty_body", ``, nil, http.StatusBadRequest},
+		{"array_body", `[]`, nil, http.StatusBadRequest},
+		{"trailing_data", `{"auth_index":"idx-cn"} {}`, nil, http.StatusBadRequest},
+		{"trailing_brace", `{"auth_index":"idx-cn"}}`, nil, http.StatusBadRequest},
+		{"oversized", `{"auth_index":"idx-cn","pad":"` + strings.Repeat("x", maxAccountActionBodyBytes) + `"}`, nil, http.StatusBadRequest},
+		{"empty_auth_index", `{"auth_index":"  "}`, nil, http.StatusBadRequest},
+		{"missing_auth_index", `{}`, nil, http.StatusBadRequest},
+		{"not_found", `{"auth_index":"missing"}`, ErrAccountNotFound, http.StatusNotFound},
+		{"scheduler_stopped", `{"auth_index":"idx-cn"}`, ErrSchedulerStopped, http.StatusServiceUnavailable},
+		{"internal", `{"auth_index":"idx-cn"}`, errors.New("boom"), http.StatusInternalServerError},
+	}
+	for _, tc := range errorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, backend := newTestHandler()
+			registerCustom(t, h)
+			backend.growthRefreshErr = tc.err
+			resp := handleJSON(t, h, http.MethodPost, "/v0/management/workbuddy-custom/account/growth/refresh", []byte(tc.body))
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body=%s", resp.StatusCode, tc.wantStatus, resp.Body)
+			}
+			if ct := resp.Headers.Get("Content-Type"); ct != "application/json; charset=utf-8" {
+				t.Fatalf("Content-Type = %q", ct)
+			}
+			if tc.err == nil && backend.growthRefreshCalls != 0 {
+				t.Fatalf("backend called %d times for invalid input", backend.growthRefreshCalls)
+			}
+		})
+	}
+
+	t.Run("wrapped_sentinel_maps_to_404", func(t *testing.T) {
+		h, backend := newTestHandler()
+		registerCustom(t, h)
+		backend.growthRefreshErr = fmt.Errorf("wrapped: %w", ErrAccountNotFound)
+		resp := handleJSON(t, h, http.MethodPost, "/v0/management/workbuddy-custom/account/growth/refresh",
+			[]byte(`{"auth_index":"missing"}`))
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404; body=%s", resp.StatusCode, resp.Body)
+		}
+	})
+}
+
 func TestHandleManagementAccountRoutesMethodAndBackend(t *testing.T) {
 	h, _ := newTestHandler()
 	registerCustom(t, h)
@@ -861,6 +989,7 @@ func TestHandleManagementAccountRoutesMethodAndBackend(t *testing.T) {
 		{"post_snapshot", http.MethodPost, "/v0/management/workbuddy-custom/account/snapshot"},
 		{"get_skip_tasks", http.MethodGet, "/v0/management/workbuddy-custom/account/skip-tasks"},
 		{"get_account_task", http.MethodGet, "/v0/management/workbuddy-custom/account/task"},
+		{"get_growth_refresh", http.MethodGet, "/v0/management/workbuddy-custom/account/growth/refresh"},
 		{"put_skip_tasks", http.MethodPut, "/v0/management/workbuddy-custom/account/skip-tasks"},
 		{"delete_account_task", http.MethodDelete, "/v0/management/workbuddy-custom/account/task"},
 	}
@@ -883,6 +1012,7 @@ func TestHandleManagementAccountRoutesMethodAndBackend(t *testing.T) {
 		{http.MethodGet, "/v0/management/workbuddy/account/snapshot", nil},
 		{http.MethodPost, "/v0/management/workbuddy/account/skip-tasks", []byte(`{"auth_index":"idx-cn"}`)},
 		{http.MethodPost, "/v0/management/workbuddy/account/task", []byte(`{"auth_index":"idx-cn","task":"checkin"}`)},
+		{http.MethodPost, "/v0/management/workbuddy/account/growth/refresh", []byte(`{"auth_index":"idx-cn"}`)},
 	} {
 		resp := handleJSON(t, nilHandler, tc.method, tc.path, tc.body)
 		if resp.StatusCode != http.StatusServiceUnavailable {
@@ -1418,6 +1548,11 @@ func TestAccountTabResourcePage(t *testing.T) {
 		`id="wb-growth-section"`,
 		`id="wb-growth-enterprise"`,
 		`id="wb-growth-kv"`,
+		`id="wb-growth-actions"`,
+		`id="wb-btn-growth-refresh"`,
+		`id="wb-btn-growth-run"`,
+		`id="wb-growth-scope"`,
+		`id="wb-growth-global-note"`,
 		`id="wb-scheduler-badge"`,
 		`id="wb-schedule-body"`,
 		`id="wb-history-body"`,
@@ -1426,6 +1561,7 @@ func TestAccountTabResourcePage(t *testing.T) {
 		`"/account/snapshot"`,
 		`"/account/skip-tasks"`,
 		`"/account/task"`,
+		`"/account/growth/refresh"`,
 		`getBridgeContext`,
 		`__CPAMP_PLUGIN_HOST__`,
 		`plugin-routes`,
@@ -1437,8 +1573,18 @@ func TestAccountTabResourcePage(t *testing.T) {
 		`"task.keepalive": "令牌保活"`,
 		`"task.activity": "活跃心跳"`,
 		`"task.travel": "伙伴漫游"`,
+		`"task.experimental": "成长活动任务"`,
 		`"time.today": "今天"`,
 		`"time.tomorrow": "明天"`,
+		`"skip.hint.global": "开启后跳过余额同步与活跃心跳，保留令牌保活与正常推理"`,
+		`"skip.hint.cn": "开启后跳过签到、活跃与漫游，保留令牌保活与正常推理"`,
+		`"outcome.skipped_global_checkin": "已同步余额"`,
+		`"detail.balanceSyncedGlobal": "国际版已完成只读余额同步"`,
+		`"growth.scope.global": "国际版范围"`,
+		`--primary-contrast, #ffffff`,
+		`.wb-kv-list > .cpamp-drawer-kv:last-child`,
+		`border-radius: 10px`,
+		`cpamp-table wb-table`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("account tab missing required UI contract token %q", want)

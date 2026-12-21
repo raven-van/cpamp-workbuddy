@@ -87,6 +87,27 @@ func (h *abiHostState) handle(method string, payload []byte) []byte {
 				Body:       []byte(`{"code":0,"msg":"ok","data":{"Response":{"Data":{"TotalDosage":500,"Accounts":[{"PackageName":"Starter","CycleEndTime":"2026-12-31 23:59:59","CapacitySize":500,"CapacityRemain":420,"CapacityUsed":80,"CapacityUnit":"credits"}]}}}}`),
 			})
 		}
+		if strings.HasSuffix(req.URL, "/activity/growth/streak") {
+			return okJSON(pluginapi.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Headers:    http.Header{"Content-Type": []string{"application/json"}},
+				Body:       []byte(`{"code":0,"data":{"days":11,"checked_in_today":true,"makeup_cards":{"balance":2,"max":5}}}`),
+			})
+		}
+		if strings.HasSuffix(req.URL, "/activity/growth/buddy/travel/status") {
+			return okJSON(pluginapi.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Headers:    http.Header{"Content-Type": []string{"application/json"}},
+				Body:       []byte(`{"code":0,"data":{"status":"completed","reward_credit":15,"location_id":4}}`),
+			})
+		}
+		if strings.HasSuffix(req.URL, "/v2/activity/growth/tasks") {
+			return okJSON(pluginapi.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Headers:    http.Header{"Content-Type": []string{"application/json"}},
+				Body:       []byte(`{"code":0,"data":{"tasks":[{"code":"daily_chat","status":"claimable"},{"code":"pending_task","status":"in_progress"},{"code":"done_task","status":"completed","claimed":true}]}}`),
+			})
+		}
 		return okJSON(pluginapi.HTTPResponse{
 			StatusCode: http.StatusOK,
 			Headers:    http.Header{"Content-Type": []string{"application/json"}},
@@ -313,6 +334,25 @@ func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 	if !mRegEnv.OK {
 		t.Fatalf("management.register failed: %+v", mRegEnv.Error)
 	}
+	var mgmtReg struct {
+		Routes    []pluginapi.ManagementRoute `json:"routes"`
+		Resources []pluginapi.ResourceRoute   `json:"resources"`
+	}
+	if err := json.Unmarshal(mRegEnv.Result, &mgmtReg); err != nil {
+		t.Fatalf("decode management.register: %v", err)
+	}
+	if len(mgmtReg.Routes) != 13 || len(mgmtReg.Resources) != 2 {
+		t.Fatalf("unexpected management.register: routes=%d resources=%d", len(mgmtReg.Routes), len(mgmtReg.Resources))
+	}
+	var hasGrowthRefresh bool
+	for _, r := range mgmtReg.Routes {
+		if r.Method == http.MethodPost && r.Path == "/workbuddy/account/growth/refresh" {
+			hasGrowthRefresh = true
+		}
+	}
+	if !hasGrowthRefresh {
+		t.Fatalf("management.register missing growth refresh route: %+v", mgmtReg.Routes)
+	}
 	htmlEnv := callLoadedPlugin(t, loaded, pluginabi.MethodManagementHandle, map[string]any{
 		"Method": http.MethodGet,
 		"Path":   "/v0/resource/plugins/workbuddy/status",
@@ -376,6 +416,64 @@ func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 	}
 	if strings.Contains(tabBody, "at-cn-abi-test") {
 		t.Fatal("account-tab HTML leaked raw access token across C-ABI")
+	}
+
+	// CPAMP v2 account growth refresh route across the C-ABI boundary: readonly
+	// probe returns updated growth in both account and snapshot.
+	refreshEnv := callLoadedPlugin(t, loaded, pluginabi.MethodManagementHandle, map[string]any{
+		"Method": http.MethodPost,
+		"Path":   "/v0/management/workbuddy/account/growth/refresh",
+		"Body":   []byte(`{"auth_index":"abi-idx-1"}`),
+	})
+	if !refreshEnv.OK {
+		t.Fatalf("management.handle account/growth/refresh failed: %+v", refreshEnv.Error)
+	}
+	var refreshResp pluginapi.ManagementResponse
+	if err := json.Unmarshal(refreshEnv.Result, &refreshResp); err != nil {
+		t.Fatalf("decode growth refresh response: %v", err)
+	}
+	if refreshResp.StatusCode != http.StatusOK {
+		t.Fatalf("growth refresh status = %d, want 200; body=%s", refreshResp.StatusCode, string(refreshResp.Body))
+	}
+	var refreshOut struct {
+		OK      bool `json:"ok"`
+		Account struct {
+			AuthIndex string `json:"auth_index"`
+			Growth    *struct {
+				CheckedInToday       bool `json:"checked_in_today"`
+				StreakDays           *int `json:"streak_days"`
+				MakeupCards          *int `json:"makeup_cards"`
+				GrowthTasksClaimable *int `json:"growth_tasks_claimable"`
+				GrowthTasksTotal     *int `json:"growth_tasks_total"`
+			} `json:"growth"`
+		} `json:"account"`
+		Snapshot struct {
+			Accounts []struct {
+				AuthIndex string `json:"auth_index"`
+				Growth    *struct {
+					GrowthTasksClaimable *int `json:"growth_tasks_claimable"`
+					GrowthTasksTotal     *int `json:"growth_tasks_total"`
+				} `json:"growth"`
+			} `json:"accounts"`
+		} `json:"snapshot"`
+	}
+	if err := json.Unmarshal(refreshResp.Body, &refreshOut); err != nil {
+		t.Fatalf("decode growth refresh body: %v body=%s", err, string(refreshResp.Body))
+	}
+	if !refreshOut.OK || refreshOut.Account.AuthIndex != "abi-idx-1" || refreshOut.Account.Growth == nil {
+		t.Fatalf("unexpected growth refresh response: %+v", refreshOut)
+	}
+	rg := refreshOut.Account.Growth
+	if !rg.CheckedInToday || rg.StreakDays == nil || *rg.StreakDays != 11 ||
+		rg.MakeupCards == nil || *rg.MakeupCards != 2 ||
+		rg.GrowthTasksClaimable == nil || *rg.GrowthTasksClaimable != 1 ||
+		rg.GrowthTasksTotal == nil || *rg.GrowthTasksTotal != 3 {
+		t.Fatalf("unexpected growth refresh account growth: %+v", rg)
+	}
+	if len(refreshOut.Snapshot.Accounts) != 1 || refreshOut.Snapshot.Accounts[0].Growth == nil ||
+		refreshOut.Snapshot.Accounts[0].Growth.GrowthTasksClaimable == nil ||
+		*refreshOut.Snapshot.Accounts[0].Growth.GrowthTasksClaimable != 1 {
+		t.Fatalf("unexpected growth refresh snapshot: %+v", refreshOut.Snapshot)
 	}
 
 	// 7. plugin.quiesce

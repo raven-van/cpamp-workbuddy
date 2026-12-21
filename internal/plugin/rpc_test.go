@@ -486,7 +486,7 @@ func TestRPCIdentifiersModelsExecutorQuotaManagement(t *testing.T) {
 	if abiErr != nil {
 		t.Fatalf("management.register failed: %+v", abiErr)
 	}
-	if len(mgmtReg.Routes) != 12 || len(mgmtReg.Resources) != 2 {
+	if len(mgmtReg.Routes) != 13 || len(mgmtReg.Resources) != 2 {
 		t.Fatalf("unexpected management.register: routes=%d resources=%d", len(mgmtReg.Routes), len(mgmtReg.Resources))
 	}
 	foundManifestRoute := false
@@ -504,6 +504,7 @@ func TestRPCIdentifiersModelsExecutorQuotaManagement(t *testing.T) {
 		"GET /wb-custom/account/snapshot",
 		"POST /wb-custom/account/skip-tasks",
 		"POST /wb-custom/account/task",
+		"POST /wb-custom/account/growth/refresh",
 	} {
 		if !seenRoute[want] {
 			t.Fatalf("management.register missing route %q: %+v", want, mgmtReg.Routes)
@@ -1220,5 +1221,177 @@ func TestRPCAccountSnapshotSkipTasksAndAccountTaskEndpoints(t *testing.T) {
 	}
 	if resp := post("/v0/management/workbuddy/account/task", `{"auth_index":"idx-cn-acct","task":"checkin"}`); resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("stopped account/task status = %d, want 503 (body=%s)", resp.StatusCode, string(resp.Body))
+	}
+}
+
+func TestRPCAccountGrowthRefreshRoute(t *testing.T) {
+	host := newFakeHost()
+	now := time.Now()
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	cnPersonal := authstore.Credential{
+		Type:        region.ProviderCN,
+		Realm:       string(region.RegionCN),
+		AccessToken: "at-cn-growth",
+		UID:         "uid-cn-growth-rpc",
+		Nickname:    "CN-Growth",
+		ExpiresAt:   farExpiry,
+	}
+	glCred := authstore.Credential{
+		Type:        region.ProviderGlobal,
+		Realm:       string(region.RegionGlobal),
+		AccessToken: "at-gl-growth",
+		UID:         "uid-gl-growth-rpc",
+		Nickname:    "GL-Growth",
+		ExpiresAt:   farExpiry,
+	}
+	cnRaw, _ := authstore.Marshal(cnPersonal)
+	glRaw, _ := authstore.Marshal(glCred)
+	host.authFiles = []pluginapi.HostAuthFileEntry{
+		{ID: cnPersonal.FileName(), AuthIndex: "idx-cn-rpc", Name: cnPersonal.FileName(), Provider: region.ProviderCN, Type: region.ProviderCN},
+		{ID: glCred.FileName(), AuthIndex: "idx-gl-rpc", Name: glCred.FileName(), Provider: region.ProviderGlobal, Type: region.ProviderGlobal},
+	}
+	host.authPayloads["idx-cn-rpc"] = cnRaw
+	host.authPayloads["idx-gl-rpc"] = glRaw
+
+	var mu sync.Mutex
+	var globalCalls []string
+	httpOK := func(body string) (int, http.Header, []byte) {
+		return http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, []byte(body)
+	}
+	host.httpHandler = func(method, rawURL string, headers http.Header, body []byte) (int, http.Header, []byte) {
+		// Growth probes for the Global account must never happen; record any
+		// attempted /activity/growth/ call for the Global UID or Global host.
+		if strings.Contains(rawURL, "/activity/growth/") &&
+			(headers.Get("X-User-Id") == "uid-gl-growth-rpc" || strings.Contains(rawURL, "workbuddy.ai")) {
+			mu.Lock()
+			globalCalls = append(globalCalls, method+" "+rawURL)
+			mu.Unlock()
+			return http.StatusInternalServerError, http.Header{}, []byte(`{}`)
+		}
+		if strings.Contains(rawURL, "workbuddy.ai") {
+			return http.StatusInternalServerError, http.Header{}, []byte(`{}`)
+		}
+		switch {
+		case strings.Contains(rawURL, "get-user-resource"):
+			return httpOK(`{"code":0,"msg":"ok","data":{"Response":{"Data":{"TotalDosage":100,"Accounts":[]}}}}`)
+		case strings.HasSuffix(rawURL, "/activity/growth/streak"):
+			return httpOK(`{"code":0,"data":{"days":9,"checked_in_today":true,"makeup_cards":{"balance":2,"max":5}}}`)
+		case strings.HasSuffix(rawURL, "/activity/growth/buddy/travel/status"):
+			return httpOK(`{"code":0,"data":{"status":"completed","reward_credit":20,"location_id":4}}`)
+		case strings.HasSuffix(rawURL, "/v2/activity/growth/tasks"):
+			return httpOK(`{"code":0,"data":{"tasks":[{"code":"daily_chat","status":"claimable"},{"code":"pending_task","status":"in_progress"},{"code":"done_task","status":"completed","claimed":true}]}}`)
+		default:
+			return http.StatusNotFound, http.Header{}, []byte(`{"code":404,"msg":"not found"}`)
+		}
+	}
+
+	rt := wbplugin.New(hostclient.New(host))
+	defer rt.Shutdown()
+	if _, abiErr := callRPC[map[string]any](t, rt, pluginabi.MethodPluginRegister, map[string]any{
+		"config_yaml": []byte("enabled: true\nscheduler_enabled: false\n"),
+	}); abiErr != nil {
+		t.Fatalf("register failed: %+v", abiErr)
+	}
+
+	type growthOut struct {
+		CheckedInToday       bool       `json:"checked_in_today"`
+		CheckedInDate        string     `json:"checked_in_date"`
+		StreakDays           *int       `json:"streak_days"`
+		MakeupCards          *int       `json:"makeup_cards"`
+		TravelStatus         string     `json:"travel_status"`
+		TravelReward         *float64   `json:"travel_reward"`
+		TravelLocation       string     `json:"travel_location"`
+		GrowthTasksClaimable *int       `json:"growth_tasks_claimable"`
+		GrowthTasksTotal     *int       `json:"growth_tasks_total"`
+		UpdatedAt            *time.Time `json:"updated_at"`
+	}
+	type snapshotAccount struct {
+		AuthIndex string     `json:"auth_index"`
+		Region    string     `json:"region"`
+		Growth    *growthOut `json:"growth"`
+	}
+	type snapshotResp struct {
+		Accounts []snapshotAccount `json:"accounts"`
+	}
+
+	post := func(path, body string) pluginapi.ManagementResponse {
+		t.Helper()
+		resp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
+			"Method": http.MethodPost,
+			"Path":   path,
+			"Body":   []byte(body),
+		})
+		if abiErr != nil {
+			t.Fatalf("management.handle %s failed: %+v", path, abiErr)
+		}
+		return resp
+	}
+
+	// 1. 200 with refreshed CN growth in both account and snapshot.
+	resp := post("/v0/management/workbuddy/account/growth/refresh", `{"auth_index":"idx-cn-rpc"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("growth refresh status = %d, want 200; body=%s", resp.StatusCode, string(resp.Body))
+	}
+	var out struct {
+		OK       bool            `json:"ok"`
+		Account  snapshotAccount `json:"account"`
+		Snapshot snapshotResp    `json:"snapshot"`
+	}
+	if err := json.Unmarshal(resp.Body, &out); err != nil {
+		t.Fatalf("decode growth refresh: %v body=%s", err, string(resp.Body))
+	}
+	if !out.OK || out.Account.AuthIndex != "idx-cn-rpc" || out.Account.Growth == nil {
+		t.Fatalf("unexpected growth refresh response: %+v", out)
+	}
+	g := out.Account.Growth
+	if !g.CheckedInToday || g.CheckedInDate == "" || g.StreakDays == nil || *g.StreakDays != 9 ||
+		g.MakeupCards == nil || *g.MakeupCards != 2 || g.TravelStatus != "claimed" ||
+		g.TravelReward == nil || *g.TravelReward != 20 || g.TravelLocation != "4" ||
+		g.GrowthTasksClaimable == nil || *g.GrowthTasksClaimable != 1 ||
+		g.GrowthTasksTotal == nil || *g.GrowthTasksTotal != 3 || g.UpdatedAt == nil {
+		t.Fatalf("unexpected refreshed growth: %+v", g)
+	}
+	if len(out.Snapshot.Accounts) != 2 {
+		t.Fatalf("snapshot accounts = %d, want 2", len(out.Snapshot.Accounts))
+	}
+	for _, a := range out.Snapshot.Accounts {
+		if a.AuthIndex == "idx-cn-rpc" && (a.Growth == nil || a.Growth.GrowthTasksClaimable == nil || *a.Growth.GrowthTasksClaimable != 1) {
+			t.Fatalf("snapshot CN growth missing task counts: %+v", a.Growth)
+		}
+		if a.AuthIndex == "idx-gl-rpc" && a.Growth != nil {
+			t.Fatalf("snapshot global growth must be omitted: %+v", a.Growth)
+		}
+	}
+
+	// 2. Global account refresh: 200 and zero upstream calls.
+	resp = post("/v0/management/workbuddy/account/growth/refresh", `{"auth_index":"idx-gl-rpc"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("global growth refresh status = %d, want 200; body=%s", resp.StatusCode, string(resp.Body))
+	}
+	mu.Lock()
+	if len(globalCalls) != 0 {
+		t.Fatalf("global refresh made upstream calls: %v", globalCalls)
+	}
+	mu.Unlock()
+
+	// 3. 400 on bad JSON / empty auth_index, 404 on unknown account.
+	if resp := post("/v0/management/workbuddy/account/growth/refresh", `{"auth_index":`); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad JSON status = %d, want 400", resp.StatusCode)
+	}
+	if resp := post("/v0/management/workbuddy/account/growth/refresh", `{"auth_index":"  "}`); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty auth_index status = %d, want 400", resp.StatusCode)
+	}
+	if resp := post("/v0/management/workbuddy/account/growth/refresh", `{"auth_index":"idx-cn-rpc"}}`); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("trailing brace status = %d, want 400", resp.StatusCode)
+	}
+	if resp := post("/v0/management/workbuddy/account/growth/refresh", `{"auth_index":"idx-nope"}`); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown account status = %d, want 404", resp.StatusCode)
+	}
+
+	// 4. 503 after shutdown.
+	rt.Shutdown()
+	if resp := post("/v0/management/workbuddy/account/growth/refresh", `{"auth_index":"idx-cn-rpc"}`); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("stopped growth refresh status = %d, want 503 (body=%s)", resp.StatusCode, string(resp.Body))
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -1117,6 +1118,211 @@ func findAccountByAuthIndex(accounts []loadedAccount, authIndex string) (loadedA
 	return loadedAccount{}, false
 }
 
+// RefreshAccountGrowth performs a strictly read-only live probe of the CN
+// growth endpoints for one account and caches the observed state into its
+// AccountSnapshot.Growth. It only issues HTTP GET requests: it never mutates
+// check-in, buddy adoption, travel depart/claim, lottery, or task claims.
+//
+// Global and CN enterprise accounts make zero upstream growth calls and simply
+// return their current snapshot. Disabled accounts return their current
+// snapshot without calling upstream. An unknown auth_index yields
+// ErrAccountNotFound; a quiesced or shut down scheduler yields
+// ErrSchedulerStopped.
+func (s *Scheduler) RefreshAccountGrowth(ctx context.Context, authIndex string) (AccountSnapshot, error) {
+	authIndex = strings.TrimSpace(authIndex)
+	if authIndex == "" {
+		return AccountSnapshot{}, ErrAccountNotFound
+	}
+	if s == nil {
+		return AccountSnapshot{}, ErrAccountNotFound
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	if s.shutDown || s.quiesced {
+		s.mu.Unlock()
+		return AccountSnapshot{}, ErrSchedulerStopped
+	}
+	s.beginActiveTaskLocked()
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.endActiveTaskLocked()
+		s.mu.Unlock()
+	}()
+
+	accounts, err := s.enumerateAccounts(ctx)
+	if err != nil {
+		return AccountSnapshot{}, err
+	}
+	acct, found := findAccountByAuthIndex(accounts, authIndex)
+	if !found {
+		return AccountSnapshot{}, ErrAccountNotFound
+	}
+
+	// Global and CN enterprise accounts have no personal growth surface:
+	// zero upstream calls, just the current snapshot.
+	if acct.Region != region.RegionCN || strings.TrimSpace(acct.Cred.EnterpriseID) != "" {
+		return s.buildAccountSnapshot(acct), nil
+	}
+	if acct.Disabled || s.httpClient == nil {
+		return s.buildAccountSnapshot(acct), nil
+	}
+
+	unlock := s.lockAccount(firstNonEmpty(acct.AuthIndex, acct.FileName, acct.Key))
+	defer unlock()
+
+	cfg := s.snapshotConfig()
+	ep := cfg.Endpoints(acct.Region)
+	headers := region.BillingHeaders(acct.Region, ep, cfg.HeaderOptions(), acct.Cred.AccountContext())
+
+	probed := 0
+	lastErr := ""
+	get := func(url string) (pluginapi.HTTPResponse, bool) {
+		resp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
+			Method:  http.MethodGet,
+			URL:     url,
+			Headers: headers,
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				lastErr = ctx.Err().Error()
+			} else {
+				lastErr = err.Error()
+			}
+			return pluginapi.HTTPResponse{}, false
+		}
+		// Never auto-disable or mutate credentials on a read-only probe:
+		// 401/403 just counts as a failed probe.
+		code, msg := parseAPICodeMessage(resp.Body)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 || code != 0 {
+			lastErr = fmt.Sprintf("status=%d code=%d msg=%s", resp.StatusCode, code, msg)
+			return pluginapi.HTTPResponse{}, false
+		}
+		return resp, true
+	}
+
+	now := s.now()
+	g := &AccountGrowthSnapshot{}
+	changed := false
+
+	// Probe 1: streak + makeup cards (+ today's checked-in marker when present).
+	if resp, ok := get(ep.ChatBase + "/activity/growth/streak"); ok {
+		st := parseStreakRewardState(resp.Body)
+		probed++
+		details := map[string]any{"streak_days": st.Days}
+		if st.MakeupCardsBalance > 0 {
+			details["makeup_cards_balance"] = st.MakeupCardsBalance
+		}
+		if updateActivityGrowth(g, AccountTaskResult{Status: "probed", Details: details}, now) {
+			changed = true
+		}
+		if st.CheckedInToday {
+			g.CheckedInDate = cstDay(now)
+			changed = true
+		}
+	}
+
+	// Probe 2: buddy travel status (normalized like the travel task).
+	if resp, ok := get(ep.ChatBase + "/activity/growth/buddy/travel/status"); ok {
+		ts := parseTravelStatus(resp.Body)
+		probed++
+		details := map[string]any{}
+		if ts.RewardCredit > 0 {
+			details["reward_credit"] = ts.RewardCredit
+		}
+		if ts.LocationID != "" {
+			details["location_id"] = ts.LocationID
+		}
+		probeStatus := deriveTravelProbeStatus(ts)
+		if updateTravelGrowth(g, AccountTaskResult{Status: probeStatus, Details: details}, details) {
+			changed = true
+		}
+	}
+
+	// Probe 3: growth tasks (claimable/total counts only; never claims).
+	if resp, ok := get(ep.ChatBase + "/v2/activity/growth/tasks"); ok {
+		total, claimable, _, observed := summarizeGrowthTasks(resp.Body)
+		probed++
+		if observed {
+			g.GrowthTasksClaimable = new(claimable)
+			g.GrowthTasksTotal = new(total)
+			changed = true
+		}
+	}
+	if probed == 0 {
+		if lastErr == "" {
+			lastErr = "growth probe failed"
+		}
+		return AccountSnapshot{}, fmt.Errorf("growth probe failed: %s", lastErr)
+	}
+
+	if changed {
+		g.UpdatedAt = now
+		s.mu.Lock()
+		meta := s.accountMeta[acct.Key]
+		if meta == nil {
+			meta = &accountRuntimeMeta{
+				lastTaskAt:     make(map[TaskKind]time.Time),
+				lastTaskStatus: make(map[TaskKind]string),
+			}
+			s.accountMeta[acct.Key] = meta
+		}
+		merged := cloneAccountGrowthSnapshot(meta.growth)
+		if merged == nil {
+			merged = &AccountGrowthSnapshot{}
+		}
+		mergeGrowthSnapshot(merged, g)
+		merged.UpdatedAt = now
+		meta.growth = merged
+		s.mu.Unlock()
+	}
+	return s.buildAccountSnapshot(acct), nil
+}
+
+func (s *Scheduler) snapshotConfig() config.Config {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneConfig(s.cfg)
+}
+
+// mergeGrowthSnapshot overlays probed fields onto the cached growth summary.
+// Fields the probe did not observe are preserved.
+func mergeGrowthSnapshot(dst, src *AccountGrowthSnapshot) {
+	if dst == nil || src == nil {
+		return
+	}
+	if src.CheckedInDate != "" {
+		dst.CheckedInDate = src.CheckedInDate
+	}
+	if src.StreakDays != nil {
+		dst.StreakDays = new(*src.StreakDays)
+	}
+	if src.MakeupCards != nil {
+		dst.MakeupCards = new(*src.MakeupCards)
+	}
+	if src.TravelStatus != "" {
+		dst.TravelStatus = src.TravelStatus
+		if src.TravelReward != nil {
+			v := *src.TravelReward
+			dst.TravelReward = &v
+		} else {
+			dst.TravelReward = nil
+		}
+		dst.TravelLocation = src.TravelLocation
+	}
+	if src.GrowthTasksClaimable != nil {
+		dst.GrowthTasksClaimable = new(*src.GrowthTasksClaimable)
+	}
+	if src.GrowthTasksTotal != nil {
+		dst.GrowthTasksTotal = new(*src.GrowthTasksTotal)
+	}
+	if src.RewardSummary != "" {
+		dst.RewardSummary = src.RewardSummary
+	}
+}
+
 // entryAuthIndex resolves the runtime auth_index for a listed host entry using
 // the same fallback chain as enumerateAccounts.
 func entryAuthIndex(entry pluginapi.HostAuthFileEntry) string {
@@ -1897,7 +2103,18 @@ func (s *Scheduler) recordAccountGrowth(acct loadedAccount, kind TaskKind, res A
 	case TaskActivity:
 		changed = updateActivityGrowth(g, res, at)
 	case TaskTravel:
-		changed = updateTravelGrowth(g, res)
+		changed = updateTravelGrowth(g, res, res.Details)
+	case TaskExperimental:
+		if res.Details != nil {
+			if v, ok := anyToInt(res.Details["growth_tasks_claimable"]); ok {
+				g.GrowthTasksClaimable = new(v)
+				changed = true
+			}
+			if v, ok := anyToInt(res.Details["growth_tasks_total"]); ok {
+				g.GrowthTasksTotal = new(v)
+				changed = true
+			}
+		}
 	}
 	if !changed {
 		return
@@ -1923,26 +2140,33 @@ func updateActivityGrowth(g *AccountGrowthSnapshot, res AccountTaskResult, at ti
 			changed = true
 		}
 	}
-	// A new CST day's activity run replaces the previous day's reward summary.
-	if res.Status == "reported" && g.RewardSummary != "" && !g.UpdatedAt.IsZero() && cstDay(g.UpdatedAt) != cstDay(at) {
+	// A run on a new CST day replaces the previous day's reward summary.
+	// completed is true for a full activity report and for a read-only probe.
+	completed := res.Status == "reported" || res.Status == "probed"
+	if completed && g.RewardSummary != "" && !g.UpdatedAt.IsZero() && cstDay(g.UpdatedAt) != cstDay(at) {
 		g.RewardSummary = ""
 		changed = true
 	}
 	return changed
 }
 
-func updateTravelGrowth(g *AccountGrowthSnapshot, res AccountTaskResult) bool {
+func updateTravelGrowth(g *AccountGrowthSnapshot, res AccountTaskResult, details map[string]any) bool {
 	status := normalizeTravelStatus(res.Status)
 	if status == "" {
 		return false
+	}
+	if details == nil {
+		details = res.Details
 	}
 	g.TravelStatus = status
 	// Reward and location belong to the run that produced them: clear them on
 	// transitions that do not carry a fresh value.
 	var reward float64
-	if res.Details != nil {
-		if v, ok := anyToInt64(res.Details["reward_credit"]); ok && v > 0 {
+	if details != nil {
+		if v, ok := anyToInt64(details["reward_credit"]); ok && v > 0 {
 			reward = float64(v)
+		} else if v, ok := anyToFloat64(details["reward_credit"]); ok && v > 0 {
+			reward = v
 		}
 	}
 	if reward > 0 {
@@ -1951,12 +2175,36 @@ func updateTravelGrowth(g *AccountGrowthSnapshot, res AccountTaskResult) bool {
 		g.TravelReward = nil
 	}
 	g.TravelLocation = ""
-	if res.Details != nil {
-		if v, ok := anyToInt64(res.Details["location_id"]); ok && v > 0 {
+	if details != nil {
+		if s, ok := details["location_id"].(string); ok && strings.TrimSpace(s) != "" {
+			g.TravelLocation = strings.TrimSpace(s)
+		} else if v, ok := anyToInt64(details["location_id"]); ok && v > 0 {
 			g.TravelLocation = fmt.Sprintf("%d", v)
 		}
 	}
 	return true
+}
+
+// deriveTravelProbeStatus maps a parsed travel status payload to the compact
+// growth_status vocabulary without mutating anything (probe path). It mirrors
+// runTravelAccount's claim/depart/traveling/idle decision tree.
+func deriveTravelProbeStatus(ts parsedTravelStatus) string {
+	if ts.Completed {
+		return "claimed"
+	}
+	if ts.NoBuddy {
+		return "no_active_buddy"
+	}
+	if ts.Status == "traveling" {
+		return "traveling"
+	}
+	if ts.Idle {
+		return "idle"
+	}
+	if ts.Status != "" {
+		return normalizeTravelStatus(ts.Status)
+	}
+	return "idle"
 }
 
 func intPtr(v int) *int { return &v }
