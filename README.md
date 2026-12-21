@@ -1,6 +1,8 @@
 # cpamp-workbuddy
 
-Native **CLIProxyAPI v8** (`ABIVersion=1`, `SchemaVersion=15`) + **CPAMP v2** C-ABI plugin integrating **WorkBuddy CN** (`workbuddy-cn`) and **WorkBuddy Global** (`workbuddy-global`) into a single shared library (`.so`), built for CLIProxyAPI `v8.1.29+` while degrading gracefully on older CPA builds and Tier 1 CPAMP hosts.
+English | [简体中文](README_CN.md) | [Changelog](CHANGELOG.md)
+
+Native **CLIProxyAPI v8** (`ABIVersion=1`, `SchemaVersion=15`) + **CPAMP v2** C-ABI plugin integrating **WorkBuddy CN** (`workbuddy-cn`) and **WorkBuddy Global** (`workbuddy-global`) into a single shared library (`.so` / `.dylib` / `.dll`), built for CLIProxyAPI `v8.1.29+` while degrading gracefully on older CPA builds and Tier 1 CPAMP hosts.
 
 ## Capabilities
 
@@ -27,10 +29,10 @@ Native **CLIProxyAPI v8** (`ABIVersion=1`, `SchemaVersion=15`) + **CPAMP v2** C-
   - Deterministic daily random delay window (`random_delay_minutes`) and per-account stagger (`account_delay_min_seconds` / `account_delay_max_seconds`).
   - Seasonal/promotional activity tasks isolated behind `experimental_activity_tasks_enabled: false`.
 - **CPAMP v2 Visual Config, Tier 2 Open-Access Extension & Embedded Views**
-  - Native `Metadata.ConfigFields` schema rendered in CPAMP v2's plugin config drawer.
+  - Native `Metadata.ConfigFields` schema with Chinese field descriptions rendered in CPAMP v2's plugin config drawer.
   - **Tier 2 Extension Manifest v1** at `GET /v0/management/cpamp-ext/<pluginID>/manifest`: opts into the native UI kit, declares localized provider branding (`WorkBuddy CN` / `WorkBuddy Global`), unified OAuth metadata (browser flow, `supportsCallback: false`), logo assets, and the `account-detail` drawer tab named `WorkBuddy`. Older CPAMP hosts that do not fetch the manifest continue working unchanged.
   - Authenticated `/v0/management/<pluginID>/*` JSON endpoints for status, accounts, task history, and manual triggers.
-  - **Account detail drawer tab** at `/v0/resource/plugins/<pluginID>/account-tab.html`: CPAMP-native drawer cards with a conditional 7-day expiring-credits warning banner, account/session summary (masked UID, personal/enterprise type, expiry + relative hint, last refresh, auth failures, disabled state, re-authenticate), interactive **Skip Auto Maintenance** switch, per-task **Run Now** buttons, **Re-authenticate** and **View Quota** shortcuts, an always-visible **Activity & Growth** section (CN personal: read-only live probe via **Refresh Status** plus **Run Activity**, streak/makeup cards, buddy travel, growth task claimable/total, experimental switch pill; CN enterprise: not-applicable note; Global: balance-sync and activity-heartbeat summary), maintenance task schedule table (CN always lists the `experimental` growth-events row, marked disabled when the plugin switch is off), and up to 8 recent runs for the account. Controls call the exact declared plugin routes (`/<pluginID>/account/snapshot`, `/<pluginID>/account/skip-tasks`, `/<pluginID>/account/task`, `/<pluginID>/account/growth/refresh`) through `window.parent.__CPAMP_PLUGIN_HOST__` after verifying the `plugin-routes` capability and declared routes, refresh the snapshot in place, emit channel-token-gated `cpamp:plugin-action` notifications (`notify`, `open-tab`, and `refresh-account` after check-in / keepalive / travel runs, plus `start-reauth`), and keep zero cookies/`localStorage`/management fetches with live light/dark + `zh-CN`/`zh-TW`/`en` host sync.
+  - **Account detail drawer tab** at `/v0/resource/plugins/<pluginID>/account-tab.html`: CPAMP-native drawer cards with a conditional 7-day expiring-credits warning banner, account/session summary (masked UID, personal/enterprise type, expiry + relative hint, last refresh, auth failures, disabled state, re-authenticate), interactive **Skip Auto Maintenance** switch, per-task **Run Now** buttons, **Re-authenticate** and **View Quota** shortcuts, an always-visible **Activity & Growth** section (CN personal: read-only live probe via **Refresh Status** plus **Run Activity**, streak/makeup cards, buddy travel, growth task claimable/total, and an in-drawer global toggle for `experimental_activity_tasks_enabled` via CPAMP's `target: "config"` bridge; CN enterprise: not-applicable note; Global: balance-sync and activity-heartbeat summary), maintenance task schedule table (CN always lists the `experimental` growth-events row), and up to 8 recent runs for the account. Controls use CPAMP's host bridge (`window.parent.__CPAMP_PLUGIN_HOST__` / `cpamp:plugin-request`) for declared routes and plugin config patches, refresh in place, emit gated `cpamp:plugin-action` notifications, and keep zero cookies/`localStorage`/management fetches with live light/dark + `zh-CN`/`zh-TW`/`en` host sync.
 
 ## Requirements
 
@@ -51,11 +53,27 @@ make build PLUGIN_ID=workbuddy VERSION=0.1.0
 make test
 ```
 
-## Installing into CLIProxyAPI v8
+## Installing into CLIProxyAPI v8 / CPAMP v2
 
-Copy the compiled shared library into CPA's platform plugin directory:
+### Option 1: GitHub Release (CPAMP Plugin Store or Prebuilt Archive)
+
+Each GitHub Release publishes CPA `pluginstore`-compatible archives named `workbuddy_<version>_<goos>_<goarch>.zip` alongside `checksums.txt`:
+- `linux/amd64` and `linux/arm64` (built on Debian 12 Bookworm, `GLIBC <= 2.36` for broad Docker/NAS compatibility)
+- `darwin/arm64` and `darwin/amd64`
+- `windows/amd64`
+
+You can install directly via CPAMP v2's Plugin Store (`github-release`) or download the matching `.zip`, verify it against `checksums.txt`, extract the library (`workbuddy-v<version>.so` / `.dylib` / `.dll`), and place it in:
+
+```text
+<cpa-dir>/plugins/<goos>/<goarch>/workbuddy-v<version>.<ext>
+```
+
+### Option 2: Build from Source
+
+Copy the compiled shared library into CPA's platform plugin directory and restart/reload `cli-proxy-api`:
 
 ```bash
+make all
 mkdir -p <cpa-dir>/plugins/$(go env GOOS)/$(go env GOARCH)
 cp dist/$(go env GOOS)/$(go env GOARCH)/workbuddy-v0.1.0.so \
    <cpa-dir>/plugins/$(go env GOOS)/$(go env GOARCH)/
@@ -172,6 +190,11 @@ Authenticated ManagementAPI endpoints (replace `<pluginID>` with the `.so` basen
 CPAMP v2 embedded plugin resources (zero external assets, zero cookies/`localStorage`/management fetches):
 - `/v0/resource/plugins/<pluginID>/logo.svg` — embedded WorkBuddy SVG logo referenced by the manifest.
 - `/v0/resource/plugins/<pluginID>/account-tab.html` — Tier 2 account detail drawer tab named `WorkBuddy`, with account/session card (re-authenticate, skip auto maintenance switch), conditional 7-day expiring-credits banner with View Quota shortcut, always-visible Activity & Growth section (CN live read-only probe, CN enterprise note, Global balance-sync/heartbeat summary), maintenance task table with per-task Run Now buttons (CN includes the gated `experimental` row), recent runs, and gated `cpamp:plugin-action` notifications; live in-place refresh via `/account/snapshot` and `/account/growth/refresh` with `cpamp:plugin-host-context` / `cpamp:plugin-theme` / `cpamp:plugin-locale` sync.
+
+## Known Limitations
+
+- **Credential-list quota localization**: CPA's `QuotaFetchRequest` ABI does not pass a UI locale and CPAMP `v2.0.0-rc.1` renders generic plugin quota labels verbatim; known plan/package names and units therefore default to concise Simplified Chinese in the credential list, while the `WorkBuddy` account drawer tab dynamically syncs `zh-CN` / `zh-TW` / `en`.
+- **CN growth event tasks (`experimental`)**: Disabled by default (`experimental_activity_tasks_enabled: false`) and toggleable directly from the CN `WorkBuddy` account drawer (global plugin setting). Only scans and claims already-completed rewards; it does not simulate upstream prerequisite events.
 
 ## Architecture
 

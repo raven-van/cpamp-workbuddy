@@ -1,7 +1,7 @@
 package main
 
 /*
-#cgo LDFLAGS: -lpthread
+#cgo !windows LDFLAGS: -lpthread
 #include <stdlib.h>
 #include "host_bridge.h"
 

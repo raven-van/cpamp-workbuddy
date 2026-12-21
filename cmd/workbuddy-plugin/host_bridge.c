@@ -1,16 +1,30 @@
 #include "host_bridge.h"
 
-#include <pthread.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 extern int cliproxyPluginCall(char*, uint8_t*, size_t, cliproxy_buffer*);
 
+#ifdef _WIN32
+static SRWLOCK wb_host_mu = SRWLOCK_INIT;
+#define WB_LOCK()   AcquireSRWLockExclusive(&wb_host_mu)
+#define WB_UNLOCK() ReleaseSRWLockExclusive(&wb_host_mu)
+#else
 static pthread_mutex_t wb_host_mu = PTHREAD_MUTEX_INITIALIZER;
+#define WB_LOCK()   pthread_mutex_lock(&wb_host_mu)
+#define WB_UNLOCK() pthread_mutex_unlock(&wb_host_mu)
+#endif
+
 static cliproxy_host_api wb_host_copy;
 static int wb_host_present = 0;
 
 void wb_store_host_api(const cliproxy_host_api* host) {
-    pthread_mutex_lock(&wb_host_mu);
+    WB_LOCK();
     if (host != NULL) {
         wb_host_copy = *host;
         wb_host_present = 1;
@@ -18,14 +32,14 @@ void wb_store_host_api(const cliproxy_host_api* host) {
         memset(&wb_host_copy, 0, sizeof(wb_host_copy));
         wb_host_present = 0;
     }
-    pthread_mutex_unlock(&wb_host_mu);
+    WB_UNLOCK();
 }
 
 void wb_clear_host_api(void) {
-    pthread_mutex_lock(&wb_host_mu);
+    WB_LOCK();
     memset(&wb_host_copy, 0, sizeof(wb_host_copy));
     wb_host_present = 0;
-    pthread_mutex_unlock(&wb_host_mu);
+    WB_UNLOCK();
 }
 
 int wb_call_host_api(const char* method, const uint8_t* request, size_t request_len, cliproxy_buffer* response, cliproxy_host_free_fn* out_free) {
@@ -36,13 +50,12 @@ int wb_call_host_api(const char* method, const uint8_t* request, size_t request_
         *out_free = NULL;
     }
 
-    pthread_mutex_lock(&wb_host_mu);
+    WB_LOCK();
     if (wb_host_present && wb_host_copy.call != NULL) {
         snapshot = wb_host_copy;
         ok = 1;
     }
-    pthread_mutex_unlock(&wb_host_mu);
-
+    WB_UNLOCK();
     if (!ok) {
         return 1;
     }
