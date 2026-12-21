@@ -18,7 +18,7 @@ internal/
   executor/                    ProviderExecutor (payload normalization, DeepSeek thinking, SSE/non-stream, error mapping)
   quota/                       QuotaProvider (credits, active packages, CPAMP v2 generic quota payload)
   scheduler/                   Lifecycle-managed background scheduler (checkin, keepalive, activity, travel, experimental)
-  management/                  Authenticated ManagementAPI routes + sandboxed SSR HTML status page
+  management/                  Authenticated ManagementAPI routes + embedded account drawer tab
   plugin/                      Central CPA v8 RPC router, lifecycle orchestration, panic boundary
 ```
 
@@ -169,7 +169,7 @@ Core invariants:
 
 ---
 
-## 8. CPAMP v2 Config UI, ManagementAPI & Sandboxed Status Page
+## 8. CPAMP v2 Config UI, ManagementAPI & Account Detail Drawer Tab
 
 - **`Metadata.ConfigFields`**: Uses strictly CPAMP-supported types (`boolean`, `integer`, `string`, `enum`, `array`, `object`) with explicit defaults and concise descriptions for region endpoints, model prefix/mapping, inference options, scheduler toggles/hours/delays, and experimental task gate.
 - **Authenticated ManagementAPI routes** (`/v0/management/<pluginID>/*`):
@@ -181,8 +181,13 @@ Core invariants:
   - `POST /v0/management/<pluginID>/tasks/activity` — trigger manual activity reporting
   - `POST /v0/management/<pluginID>/tasks/travel` — trigger manual CN travel patrol
   - `POST /v0/management/<pluginID>/tasks/experimental` — trigger manual experimental tasks (returns 403 unless `experimental_activity_tasks_enabled` is true)
-- **Sandboxed SSR HTML Status Page** (`/v0/resource/plugins/<pluginID>/status`):
-  - Registered as a `ResourceRoute` with `Menu: "WorkBuddy"` so CPAMP v2 mounts it in `/plugin-pages/<pluginID>/0` with `sandbox="allow-scripts allow-forms"`.
-  - Pure server-rendered read-only HTML showing live account overview (CN & Global separated, masked UIDs, expiry, cached credit balances), scheduler state, and recent run history.
-  - Strictly compatible with opaque origin (`Origin: null`): zero `localStorage`/`sessionStorage`/`document.cookie`, zero `fetch()` calls to `/v0/management/*`, zero external CDN links.
-  - Includes a minimal inline `<script>` listener for `window.addEventListener("message", ...)` consuming `type === "cpamp:plugin-theme"` (`version === 1`) to apply `theme`, `themeAttribute`, `hostAttribute`, and CSS `variables` cleanly for light/dark theme sync.
+  - `GET /v0/management/<pluginID>/account/snapshot` — sanitized account-drawer snapshot JSON (same schema as the embedded `WB_SNAPSHOT`)
+  - `POST /v0/management/<pluginID>/account/skip-tasks` — body `{"auth_index":"…","skip_tasks":bool}`; persist the per-account Skip Auto Maintenance flag and return `{"ok":true,"account":…,"snapshot":…}`
+  - `POST /v0/management/<pluginID>/account/task` — body `{"auth_index":"…","task":"checkin|keepalive|activity|travel|experimental"}`; run one task for one account (`Trigger: "manual_account"`) and return `{"ok":true,"run":…,"snapshot":…}`
+  - Enriched non-secret account fields on `/accounts` and the drawer snapshot: `is_enterprise`, `disabled_by`, `last_refresh_at`, `expiring_soon`, `earliest_expiry`, `unlimited`, `last_task_at`, `last_task_status`, and CN-only `growth` (daily check-in date/today, streak days, makeup cards, reward summary, buddy travel status/reward/location). `GET /account/snapshot` and `/account-tab.html` share one builder; Global accounts never emit `growth`.
+- **Account Detail Drawer Tab** (`/v0/resource/plugins/<pluginID>/account-tab.html`):
+  - Registered as a `ResourceRoute` (no standalone status page) and declared in the Tier 2 manifest `drawerTabs` for `account-detail` on both `workbuddy-cn` and `workbuddy-global`.
+  - Native CPAMP drawer cards (`@layer cpamp-fallback, cpamp-base` fallback kit): conditional 7-day expiring-credits banner (with a View Quota `open-tab` shortcut), account/session card (masked UID, personal/enterprise, expiry + relative hint, last refresh, auth failures, disabled provenance, re-authenticate), Skip Auto Maintenance switch, CN-only growth/buddy-travel summary (hidden for Global and replaced by an enterprise note for CN enterprise accounts), maintenance task table with per-task Run Now buttons, and up to 8 recent runs for the account.
+  - Controls call the fixed declared plugin routes (`/<pluginID>/account/snapshot`, `/<pluginID>/account/skip-tasks`, `/<pluginID>/account/task`) through `window.parent.__CPAMP_PLUGIN_HOST__.request` only after verifying the `plugin-routes` capability and declared routes via `getBridgeContext(window)`; mutations refresh the drawer snapshot in place and emit channel-token-gated `cpamp:plugin-action` notifications.
+  - Strictly compatible with opaque origin (`Origin: null`): zero `localStorage`/`sessionStorage`/`document.cookie`, zero `fetch()`/XHR, zero external CDN links, `textContent`-only rendering of snapshot data.
+  - Consumes `cpamp:plugin-host-context` / `cpamp:plugin-theme` / `cpamp:plugin-locale` (`version === 1`) for light/dark `theme`, `themeAttribute`, `hostAttribute`, CSS `variables`, direction, locale (`zh-CN`/`zh-TW`/`en`), and channel-token-gated resize/action messages.

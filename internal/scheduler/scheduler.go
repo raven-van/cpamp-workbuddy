@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sort"
@@ -43,6 +44,7 @@ type StatusSnapshot struct {
 type accountRuntimeMeta struct {
 	lastTaskAt     map[TaskKind]time.Time
 	lastTaskStatus map[TaskKind]string
+	growth         *AccountGrowthSnapshot
 }
 
 // Scheduler orchestrates periodic and manual background tasks for WorkBuddy CN and Global accounts.
@@ -76,6 +78,10 @@ type Scheduler struct {
 	activeTasks    int
 	tasksIdleCh    chan struct{}
 	runningTasks   map[TaskKind]bool
+	// runningAccountTasks tracks per-account single-account runs keyed by
+	// accountKey + ":" + taskKind, so a manual account run does not overlap
+	// with another run of the same kind on the same account.
+	runningAccountTasks map[string]bool
 
 	// Schedule tracking, caches, and bounded history.
 	lastFired        map[TaskKind]map[string]struct{}
@@ -162,6 +168,7 @@ func New(
 		taskBaseCancel:      taskCancel,
 		reconfigCh:          make(chan struct{}, 1),
 		runningTasks:        make(map[TaskKind]bool),
+		runningAccountTasks: make(map[string]bool),
 		lastFired:           make(map[TaskKind]map[string]struct{}),
 		lastRuns:            make(map[TaskKind]RunRecord),
 		history:             make([]RunRecord, 0, 32),
@@ -858,7 +865,8 @@ func (s *Scheduler) runLoop(loopCtx context.Context, done chan struct{}) {
 			taskBaseCtx := s.taskBaseCtx
 			go func() {
 				defer s.releaseTask(taskKind)
-				s.executeTask(taskBaseCtx, taskCfg, taskKind, true, taskSlot)
+				accounts, err := s.enumerateAccounts(taskBaseCtx)
+				s.finishTask(taskBaseCtx, taskCfg, taskKind, true, taskSlot, accounts, err)
 			}()
 		}
 		s.mu.Unlock()
@@ -987,17 +995,260 @@ func (s *Scheduler) TriggerNow(ctx context.Context, kind TaskKind) (RunRecord, e
 	return rec, nil
 }
 
+// SetAccountSkipTasks persists the per-account skip_tasks toggle and returns the
+// refreshed account snapshot. It never touches Global-only or runtime-only
+// credentials: an unknown auth_index yields ErrAccountNotFound, and a credential
+// without a writable file yields ErrAccountReadOnly.
+func (s *Scheduler) SetAccountSkipTasks(ctx context.Context, authIndex string, skipTasks bool) (AccountSnapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	authIndex = strings.TrimSpace(authIndex)
+	if authIndex == "" {
+		return AccountSnapshot{}, ErrAccountNotFound
+	}
+	if s == nil {
+		return AccountSnapshot{}, ErrAccountNotFound
+	}
+	s.mu.Lock()
+	stopped := s.shutDown || s.quiesced
+	s.mu.Unlock()
+	if stopped {
+		return AccountSnapshot{}, ErrSchedulerStopped
+	}
+	if s.authHost == nil {
+		return AccountSnapshot{}, ErrAccountNotFound
+	}
+
+	accounts, err := s.enumerateAccounts(ctx)
+	if err != nil {
+		return AccountSnapshot{}, err
+	}
+	acct, found := findAccountByAuthIndex(accounts, authIndex)
+	if !found {
+		// The account may be listed but never enumerated: a runtime-only entry
+		// has no AuthGet payload, and a listed WorkBuddy credential whose
+		// payload is missing or unparseable cannot be persisted to, so both are
+		// read-only rather than missing.
+		entries, listErr := s.authHost.AuthList(ctx)
+		if listErr != nil {
+			return AccountSnapshot{}, fmt.Errorf("list host auth files: %w", listErr)
+		}
+		for _, entry := range entries {
+			if entryAuthIndex(entry) != authIndex {
+				continue
+			}
+			if _, ok := isWorkBuddyEntry(entry); !ok {
+				break
+			}
+			if entry.RuntimeOnly {
+				return AccountSnapshot{}, ErrAccountReadOnly
+			}
+			resp, getErr := s.authHost.AuthGet(ctx, authIndex)
+			if getErr != nil {
+				if ctx.Err() != nil {
+					return AccountSnapshot{}, ctx.Err()
+				}
+				return AccountSnapshot{}, ErrAccountReadOnly
+			}
+			if len(bytes.TrimSpace(resp.JSON)) == 0 {
+				return AccountSnapshot{}, ErrAccountReadOnly
+			}
+			_, handled, parseErr := authstore.Parse(resp.JSON, firstNonEmpty(entry.Provider, entry.Type))
+			if parseErr != nil || !handled {
+				return AccountSnapshot{}, ErrAccountReadOnly
+			}
+			break
+		}
+		return AccountSnapshot{}, ErrAccountNotFound
+	}
+	if acct.RuntimeEntry.RuntimeOnly {
+		return AccountSnapshot{}, ErrAccountReadOnly
+	}
+
+	unlock := s.lockAccount(firstNonEmpty(acct.AuthIndex, acct.FileName, acct.Key))
+	resp, err := s.authHost.AuthGet(ctx, acct.AuthIndex)
+	if err != nil {
+		unlock()
+		if ctx.Err() != nil {
+			return AccountSnapshot{}, ctx.Err()
+		}
+		return AccountSnapshot{}, ErrAccountNotFound
+	}
+	if len(bytes.TrimSpace(resp.JSON)) == 0 {
+		// Runtime-only credential: no persisted JSON payload to edit.
+		unlock()
+		return AccountSnapshot{}, ErrAccountReadOnly
+	}
+	cred, handled, parseErr := authstore.Parse(resp.JSON, acct.Provider)
+	if parseErr != nil || !handled {
+		unlock()
+		return AccountSnapshot{}, ErrAccountReadOnly
+	}
+	// Never fall back to cred.FileName(): that would synthesize a new physical
+	// auth file for a credential that had no backing file name.
+	fileName := firstNonEmpty(resp.Name, acct.FileName)
+	if strings.TrimSpace(fileName) == "" {
+		unlock()
+		return AccountSnapshot{}, ErrAccountReadOnly
+	}
+	cred.SkipTasks = skipTasks
+	saveErr := s.persistCredential(ctx, fileName, cred)
+	unlock()
+	if saveErr != nil {
+		return AccountSnapshot{}, saveErr
+	}
+
+	// Reflect the freshly reloaded credential (concurrent token rotation,
+	// disable state, failures) in the returned snapshot.
+	acct.Cred = cred
+	acct.FileName = fileName
+	acct.Disabled = cred.Disabled || acct.RuntimeEntry.Disabled
+	return s.buildAccountSnapshot(acct), nil
+}
+
+// findAccountByAuthIndex locates one enumerated account by its runtime auth_index.
+func findAccountByAuthIndex(accounts []loadedAccount, authIndex string) (loadedAccount, bool) {
+	for _, acct := range accounts {
+		if acct.AuthIndex == authIndex {
+			return acct, true
+		}
+	}
+	return loadedAccount{}, false
+}
+
+// entryAuthIndex resolves the runtime auth_index for a listed host entry using
+// the same fallback chain as enumerateAccounts.
+func entryAuthIndex(entry pluginapi.HostAuthFileEntry) string {
+	if idx := strings.TrimSpace(entry.AuthIndex); idx != "" {
+		return idx
+	}
+	if idx := strings.TrimSpace(entry.ID); idx != "" {
+		return idx
+	}
+	return strings.TrimSpace(entry.Name)
+}
+
+// TriggerAccountTask runs kind immediately against a single account identified
+// by its runtime auth_index. It returns ErrAccountNotFound for unknown indices,
+// ErrUnknownTask for unrecognized kinds, ErrExperimentalDisabled when the
+// experimental toggle is off, ErrTaskBusy when an overlapping run is active,
+// and ErrSchedulerStopped once the scheduler is quiescing or shut down.
+func (s *Scheduler) TriggerAccountTask(ctx context.Context, authIndex string, kind TaskKind) (RunRecord, error) {
+	if !ValidTaskKind(kind) {
+		return RunRecord{}, fmt.Errorf("%w: %q", ErrUnknownTask, string(kind))
+	}
+	authIndex = strings.TrimSpace(authIndex)
+	if authIndex == "" {
+		return RunRecord{}, ErrAccountNotFound
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.mu.Lock()
+	if s.shutDown || s.quiesced {
+		s.mu.Unlock()
+		return RunRecord{}, ErrSchedulerStopped
+	}
+	cfg := cloneConfig(s.cfg)
+	if kind == TaskExperimental && !cfg.ExperimentalActivityTasksEnabled {
+		s.mu.Unlock()
+		return RunRecord{}, ErrExperimentalDisabled
+	}
+	if s.runningTasks[kind] {
+		s.mu.Unlock()
+		return RunRecord{}, fmt.Errorf("%w: %s", ErrTaskBusy, string(kind))
+	}
+	taskBaseCtx := s.taskBaseCtx
+	s.mu.Unlock()
+
+	accounts, err := s.enumerateAccounts(ctx)
+	if err != nil {
+		return RunRecord{}, err
+	}
+	acct, found := findAccountByAuthIndex(accounts, authIndex)
+	if !found {
+		return RunRecord{}, ErrAccountNotFound
+	}
+	acctKey := accountRunKey(acct.Key, kind)
+
+	s.mu.Lock()
+	if s.shutDown || s.quiesced {
+		s.mu.Unlock()
+		return RunRecord{}, ErrSchedulerStopped
+	}
+	// Re-clone after enumeration: a concurrent Reconfigure may have toggled
+	// the experimental gate or scheduling options while we awaited the host.
+	cfg = cloneConfig(s.cfg)
+	if kind == TaskExperimental && !cfg.ExperimentalActivityTasksEnabled {
+		s.mu.Unlock()
+		return RunRecord{}, ErrExperimentalDisabled
+	}
+	if s.runningTasks[kind] || s.runningAccountTasks[acctKey] {
+		s.mu.Unlock()
+		return RunRecord{}, fmt.Errorf("%w: %s", ErrTaskBusy, string(kind))
+	}
+	s.acquireAccountTaskLocked(kind, acctKey)
+	s.mu.Unlock()
+
+	defer s.releaseAccountTask(kind, acctKey)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	stopCancelBridge := context.AfterFunc(taskBaseCtx, cancel)
+	defer func() {
+		stopCancelBridge()
+		cancel()
+	}()
+
+	rec := s.finishSingleAccountTask(runCtx, cfg, kind, acct)
+	if runCtx.Err() != nil && rec.Error == "" {
+		return rec, runCtx.Err()
+	}
+	return rec, nil
+}
+
+func accountRunKey(key string, kind TaskKind) string {
+	return key + ":" + string(kind)
+}
+
 func (s *Scheduler) acquireTaskLocked(kind TaskKind) {
 	s.runningTasks[kind] = true
+	s.beginActiveTaskLocked()
+}
+
+func (s *Scheduler) releaseTask(kind TaskKind) {
+	s.mu.Lock()
+	delete(s.runningTasks, kind)
+	s.endActiveTaskLocked()
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) acquireAccountTaskLocked(kind TaskKind, acctKey string) {
+	if s.runningAccountTasks == nil {
+		s.runningAccountTasks = make(map[string]bool)
+	}
+	s.runningAccountTasks[acctKey] = true
+	s.runningTasks[kind] = true
+	s.beginActiveTaskLocked()
+}
+
+func (s *Scheduler) releaseAccountTask(kind TaskKind, acctKey string) {
+	s.mu.Lock()
+	delete(s.runningAccountTasks, acctKey)
+	delete(s.runningTasks, kind)
+	s.endActiveTaskLocked()
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) beginActiveTaskLocked() {
 	if s.activeTasks == 0 {
 		s.tasksIdleCh = make(chan struct{})
 	}
 	s.activeTasks++
 }
 
-func (s *Scheduler) releaseTask(kind TaskKind) {
-	s.mu.Lock()
-	delete(s.runningTasks, kind)
+func (s *Scheduler) endActiveTaskLocked() {
 	s.activeTasks--
 	if s.activeTasks <= 0 {
 		s.activeTasks = 0
@@ -1006,15 +1257,75 @@ func (s *Scheduler) releaseTask(kind TaskKind) {
 			s.tasksIdleCh = nil
 		}
 	}
-	s.mu.Unlock()
 }
 
+func (s *Scheduler) runAccountTask(
+	ctx context.Context,
+	cfg config.Config,
+	kind TaskKind,
+	acct loadedAccount,
+	pacer *AccountPacer,
+) AccountTaskResult {
+	switch kind {
+	case TaskCheckin:
+		return s.runCheckinAccount(ctx, cfg, acct, pacer)
+	case TaskKeepalive:
+		return s.runKeepaliveAccount(ctx, cfg, acct, pacer)
+	case TaskActivity:
+		return s.runActivityAccount(ctx, cfg, acct, pacer)
+	case TaskTravel:
+		return s.runTravelAccount(ctx, cfg, acct, pacer)
+	case TaskExperimental:
+		return s.runExperimentalAccount(ctx, cfg, acct, pacer)
+	default:
+		acctRes := newAccountResult(acct)
+		acctRes.Status = "failed"
+		acctRes.Error = ErrUnknownTask.Error()
+		return acctRes
+	}
+}
+
+// executeTask enumerates accounts and completes a multi-account run record.
+// It is the direct entry point used by tests and by TriggerNow.
 func (s *Scheduler) executeTask(
 	ctx context.Context,
 	cfg config.Config,
 	kind TaskKind,
 	scheduled bool,
 	slotKey string,
+) RunRecord {
+	startedAt := s.now()
+	if kind == TaskExperimental && !cfg.ExperimentalActivityTasksEnabled {
+		trigger := "manual"
+		if scheduled {
+			trigger = "scheduled"
+		}
+		rec := RunRecord{
+			ID:        fmt.Sprintf("%s-%d-%d", string(kind), startedAt.Unix(), s.runSeq.Add(1)),
+			Task:      kind,
+			Trigger:   trigger,
+			SlotKey:   slotKey,
+			StartedAt: startedAt,
+		}
+		rec.FinishedAt = s.now()
+		rec.DurationMs = nonNegativeMs(rec.FinishedAt.Sub(startedAt))
+		rec.Error = ErrExperimentalDisabled.Error()
+		s.recordRun(rec)
+		return rec
+	}
+	accounts, err := s.enumerateAccounts(ctx)
+	return s.finishTask(ctx, cfg, kind, scheduled, slotKey, accounts, err)
+}
+
+// finishTask completes a multi-account run record after accounts have been enumerated.
+func (s *Scheduler) finishTask(
+	ctx context.Context,
+	cfg config.Config,
+	kind TaskKind,
+	scheduled bool,
+	slotKey string,
+	accounts []loadedAccount,
+	enumErr error,
 ) RunRecord {
 	startedAt := s.now()
 	trigger := "manual"
@@ -1037,12 +1348,10 @@ func (s *Scheduler) executeTask(
 		s.recordRun(rec)
 		return rec
 	}
-
-	accounts, err := s.enumerateAccounts(ctx)
-	if err != nil {
+	if enumErr != nil {
 		rec.FinishedAt = s.now()
 		rec.DurationMs = nonNegativeMs(rec.FinishedAt.Sub(startedAt))
-		rec.Error = err.Error()
+		rec.Error = enumErr.Error()
 		s.recordRun(rec)
 		return rec
 	}
@@ -1059,41 +1368,69 @@ func (s *Scheduler) executeTask(
 			break
 		}
 
-		var acctRes AccountTaskResult
-		switch kind {
-		case TaskCheckin:
-			acctRes = s.runCheckinAccount(ctx, cfg, acct, pacer)
-		case TaskKeepalive:
-			acctRes = s.runKeepaliveAccount(ctx, cfg, acct, pacer)
-		case TaskActivity:
-			acctRes = s.runActivityAccount(ctx, cfg, acct, pacer)
-		case TaskTravel:
-			acctRes = s.runTravelAccount(ctx, cfg, acct, pacer)
-		case TaskExperimental:
-			acctRes = s.runExperimentalAccount(ctx, cfg, acct, pacer)
-		default:
-			acctRes = newAccountResult(acct)
-			acctRes.Status = "failed"
-			acctRes.Error = ErrUnknownTask.Error()
-		}
-
+		acctRes := s.runAccountTask(ctx, cfg, kind, acct, pacer)
 		rec.Results = append(rec.Results, acctRes)
-		switch {
-		case isSkippedStatus(acctRes.Status):
-			rec.Skipped++
-		case acctRes.Status == "failed" || acctRes.Status == "auth_failed" || acctRes.Status == "auto_disabled" || acctRes.Status == "cancelled":
-			rec.Failed++
-		default:
-			rec.Succeeded++
-		}
+		countTaskResult(&rec, acctRes.Status)
 
-		s.recordAccountTaskOutcome(acct.Key, kind, s.now(), acctRes.Status)
+		now := s.now()
+		s.recordAccountTaskOutcome(acct.Key, kind, now, acctRes.Status)
+		s.recordAccountGrowth(acct, kind, acctRes, now)
 	}
 
 	rec.FinishedAt = s.now()
 	rec.DurationMs = nonNegativeMs(rec.FinishedAt.Sub(startedAt))
 	s.recordRun(rec)
 	return rec
+}
+
+// finishSingleAccountTask runs kind for one account and records the result.
+func (s *Scheduler) finishSingleAccountTask(
+	ctx context.Context,
+	cfg config.Config,
+	kind TaskKind,
+	acct loadedAccount,
+) RunRecord {
+	startedAt := s.now()
+	rec := RunRecord{
+		ID:        fmt.Sprintf("%s-%d-%d", string(kind), startedAt.Unix(), s.runSeq.Add(1)),
+		Task:      kind,
+		Trigger:   "manual_account",
+		StartedAt: startedAt,
+	}
+
+	if kind == TaskExperimental && !cfg.ExperimentalActivityTasksEnabled {
+		rec.FinishedAt = s.now()
+		rec.DurationMs = nonNegativeMs(rec.FinishedAt.Sub(startedAt))
+		rec.Error = ErrExperimentalDisabled.Error()
+		s.recordRun(rec)
+		return rec
+	}
+
+	pacer := s.newAccountPacer(false, cfg)
+	rec.TotalAccounts = 1
+	acctRes := s.runAccountTask(ctx, cfg, kind, acct, pacer)
+	rec.Results = []AccountTaskResult{acctRes}
+	countTaskResult(&rec, acctRes.Status)
+
+	now := s.now()
+	s.recordAccountTaskOutcome(acct.Key, kind, now, acctRes.Status)
+	s.recordAccountGrowth(acct, kind, acctRes, now)
+
+	rec.FinishedAt = s.now()
+	rec.DurationMs = nonNegativeMs(rec.FinishedAt.Sub(startedAt))
+	s.recordRun(rec)
+	return rec
+}
+
+func countTaskResult(rec *RunRecord, status string) {
+	switch {
+	case isSkippedStatus(status):
+		rec.Skipped++
+	case status == "failed" || status == "auth_failed" || status == "auto_disabled" || status == "cancelled":
+		rec.Failed++
+	default:
+		rec.Succeeded++
+	}
 }
 
 // --- Observability ---
@@ -1171,48 +1508,59 @@ func (s *Scheduler) Accounts(ctx context.Context) []AccountSnapshot {
 
 	s.updateAccountCounts(accounts)
 
+	out := make([]AccountSnapshot, 0, len(accounts))
+	for _, acct := range accounts {
+		out = append(out, s.buildAccountSnapshot(acct))
+	}
+	return out
+}
+
+// buildAccountSnapshot overlays cached runtime metadata (balance, last task
+// outcomes, growth) onto an enumerated account without exposing secrets.
+func (s *Scheduler) buildAccountSnapshot(acct loadedAccount) AccountSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	out := make([]AccountSnapshot, 0, len(accounts))
-	for _, acct := range accounts {
-		snap := AccountSnapshot{
-			AccountKey:              acct.Key,
-			AuthIndex:               acct.AuthIndex,
-			FileName:                acct.FileName,
-			Region:                  acct.Region,
-			Provider:                acct.Provider,
-			MaskedUID:               acct.Cred.MaskedUID(),
-			Label:                   acct.Cred.Label(),
-			Nickname:                acct.Cred.Nickname,
-			ExpiresAt:               acct.Cred.ExpiresAt,
-			LastRefreshAt:           acct.Cred.LastRefreshAt,
-			Disabled:                acct.Disabled,
-			DisabledReason:          acct.Cred.DisabledReason,
-			SkipTasks:               acct.Cred.SkipTasks,
-			ConsecutiveAuthFailures: acct.Cred.ConsecutiveAuthFailures,
-		}
-		if bal, ok := s.balanceCache[acct.Key]; ok {
-			balCopy := bal
-			snap.Balance = &balCopy
-		}
-		if meta, ok := s.accountMeta[acct.Key]; ok && meta != nil {
-			if len(meta.lastTaskAt) > 0 {
-				snap.LastTaskAt = make(map[TaskKind]time.Time, len(meta.lastTaskAt))
-				for k, v := range meta.lastTaskAt {
-					snap.LastTaskAt[k] = v
-				}
-			}
-			if len(meta.lastTaskStatus) > 0 {
-				snap.LastTaskStatus = make(map[TaskKind]string, len(meta.lastTaskStatus))
-				for k, v := range meta.lastTaskStatus {
-					snap.LastTaskStatus[k] = v
-				}
-			}
-		}
-		out = append(out, snap)
+	snap := AccountSnapshot{
+		AccountKey:              acct.Key,
+		AuthIndex:               acct.AuthIndex,
+		FileName:                acct.FileName,
+		Region:                  acct.Region,
+		Provider:                acct.Provider,
+		MaskedUID:               acct.Cred.MaskedUID(),
+		Label:                   acct.Cred.Label(),
+		Nickname:                acct.Cred.Nickname,
+		ExpiresAt:               acct.Cred.ExpiresAt,
+		LastRefreshAt:           acct.Cred.LastRefreshAt,
+		Disabled:                acct.Disabled,
+		DisabledReason:          acct.Cred.DisabledReason,
+		DisabledBy:              acct.Cred.DisabledBy,
+		IsEnterprise:            strings.TrimSpace(acct.Cred.EnterpriseID) != "",
+		SkipTasks:               acct.Cred.SkipTasks,
+		ConsecutiveAuthFailures: acct.Cred.ConsecutiveAuthFailures,
 	}
-	return out
+	if bal, ok := s.balanceCache[acct.Key]; ok {
+		balCopy := bal
+		snap.Balance = &balCopy
+	}
+	if meta, ok := s.accountMeta[acct.Key]; ok && meta != nil {
+		if len(meta.lastTaskAt) > 0 {
+			snap.LastTaskAt = make(map[TaskKind]time.Time, len(meta.lastTaskAt))
+			for k, v := range meta.lastTaskAt {
+				snap.LastTaskAt[k] = v
+			}
+		}
+		if len(meta.lastTaskStatus) > 0 {
+			snap.LastTaskStatus = make(map[TaskKind]string, len(meta.lastTaskStatus))
+			for k, v := range meta.lastTaskStatus {
+				snap.LastTaskStatus[k] = v
+			}
+		}
+		if acct.Region == region.RegionCN {
+			snap.Growth = cloneAccountGrowthSnapshot(meta.growth)
+		}
+	}
+	return snap
 }
 
 // --- Internal helpers ---
@@ -1469,6 +1817,149 @@ func (s *Scheduler) WarmMissingBalances(ctx context.Context) {
 	}
 	wg.Wait()
 }
+
+// normalizeTravelStatus maps raw task/status values to the compact travel_status vocabulary.
+// Unrecognized values (including failure/cancellation statuses) return "" so a
+// transient failed run never clobbers a previously observed travel state.
+func normalizeTravelStatus(raw string) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "adopted", "traveling", "claimed", "departed", "no_active_buddy", "idle":
+		return v
+	case "no_buddy", "unadopted", "skipped_no_active_buddy", "skipped_first_buddy_precondition":
+		return "no_active_buddy"
+	case "skipped_traveling":
+		return "traveling"
+	case "", "ready", "free", "none":
+		return "idle"
+	case "completed", "complete", "finished", "claimable", "can_claim", "arrived", "reward_pending":
+		return "claimed"
+	case "depart", "departing", "on_trip", "on_the_way":
+		return "traveling"
+	default:
+		return ""
+	}
+}
+
+// summarizeGrowthRewards builds a short human-readable reward summary from
+// activity task details. Returns "" when no reward detail is available.
+func summarizeGrowthRewards(details map[string]any) string {
+	if len(details) == 0 {
+		return ""
+	}
+	var parts []string
+	if v, ok := anyToInt64(details["gift_credit"]); ok && v > 0 {
+		parts = append(parts, fmt.Sprintf("gift +%d", v))
+	}
+	if v, ok := anyToInt64(details["compensation_credit"]); ok && v > 0 {
+		parts = append(parts, fmt.Sprintf("compensation +%d", v))
+	}
+	if v, ok := details["redeem_tier"].(string); ok && v != "" {
+		parts = append(parts, "redeem "+v)
+	}
+	if v, ok := details["lottery_drawn"].(bool); ok && v {
+		parts = append(parts, "lottery")
+	}
+	return strings.Join(parts, ", ")
+}
+
+// recordAccountGrowth updates the CN-only cached growth/travel runtime summary
+// after a task completes. Global accounts are ignored, and the growth object is
+// only allocated once a field actually changes.
+func (s *Scheduler) recordAccountGrowth(acct loadedAccount, kind TaskKind, res AccountTaskResult, at time.Time) {
+	if acct.Region != region.RegionCN {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	meta := s.accountMeta[acct.Key]
+	if meta == nil {
+		meta = &accountRuntimeMeta{
+			lastTaskAt:     make(map[TaskKind]time.Time),
+			lastTaskStatus: make(map[TaskKind]string),
+		}
+		s.accountMeta[acct.Key] = meta
+	}
+	// Clone-then-commit: a failed or no-op run must leave the cached growth
+	// summary untouched, including never materializing an empty object.
+	g := cloneAccountGrowthSnapshot(meta.growth)
+	if g == nil {
+		g = &AccountGrowthSnapshot{}
+	}
+	changed := false
+
+	switch kind {
+	case TaskCheckin:
+		if res.Status == "checked_in" || res.Status == "already_checked_in" {
+			g.CheckedInDate = cstDay(at)
+			changed = true
+		}
+	case TaskActivity:
+		changed = updateActivityGrowth(g, res, at)
+	case TaskTravel:
+		changed = updateTravelGrowth(g, res)
+	}
+	if !changed {
+		return
+	}
+	g.UpdatedAt = at
+	meta.growth = g
+}
+
+func updateActivityGrowth(g *AccountGrowthSnapshot, res AccountTaskResult, at time.Time) bool {
+	changed := false
+	details := res.Details
+	if len(details) > 0 {
+		if v, ok := anyToInt(details["streak_days"]); ok {
+			g.StreakDays = intPtr(v)
+			changed = true
+		}
+		if v, ok := anyToInt(details["makeup_cards_balance"]); ok {
+			g.MakeupCards = intPtr(v)
+			changed = true
+		}
+		if summary := summarizeGrowthRewards(details); summary != "" {
+			g.RewardSummary = summary
+			changed = true
+		}
+	}
+	// A new CST day's activity run replaces the previous day's reward summary.
+	if res.Status == "reported" && g.RewardSummary != "" && !g.UpdatedAt.IsZero() && cstDay(g.UpdatedAt) != cstDay(at) {
+		g.RewardSummary = ""
+		changed = true
+	}
+	return changed
+}
+
+func updateTravelGrowth(g *AccountGrowthSnapshot, res AccountTaskResult) bool {
+	status := normalizeTravelStatus(res.Status)
+	if status == "" {
+		return false
+	}
+	g.TravelStatus = status
+	// Reward and location belong to the run that produced them: clear them on
+	// transitions that do not carry a fresh value.
+	var reward float64
+	if res.Details != nil {
+		if v, ok := anyToInt64(res.Details["reward_credit"]); ok && v > 0 {
+			reward = float64(v)
+		}
+	}
+	if reward > 0 {
+		g.TravelReward = &reward
+	} else {
+		g.TravelReward = nil
+	}
+	g.TravelLocation = ""
+	if res.Details != nil {
+		if v, ok := anyToInt64(res.Details["location_id"]); ok && v > 0 {
+			g.TravelLocation = fmt.Sprintf("%d", v)
+		}
+	}
+	return true
+}
+
+func intPtr(v int) *int { return &v }
 
 func (s *Scheduler) recordAccountTaskOutcome(key string, kind TaskKind, at time.Time, status string) {
 	s.mu.Lock()

@@ -30,7 +30,7 @@ Native **CLIProxyAPI v8** (`ABIVersion=1`, `SchemaVersion=15`) + **CPAMP v2** C-
   - Native `Metadata.ConfigFields` schema rendered in CPAMP v2's plugin config drawer.
   - **Tier 2 Extension Manifest v1** at `GET /v0/management/cpamp-ext/<pluginID>/manifest`: opts into the native UI kit, declares localized provider branding (`WorkBuddy CN` / `WorkBuddy Global`), unified OAuth metadata (browser flow, `supportsCallback: false`), logo assets, and the `account-detail` drawer tab named `WorkBuddy`. Older CPAMP hosts that do not fetch the manifest continue working unchanged.
   - Authenticated `/v0/management/<pluginID>/*` JSON endpoints for status, accounts, task history, and manual triggers.
-  - **Account detail drawer tab** at `/v0/resource/plugins/<pluginID>/account-tab.html`: compact native CPAMP drawer sections showing masked UID, token expiry, localized credits, maintenance schedule, recent task outcomes, and channel-token-gated `cpamp:plugin-action` controls (`refresh-account`, `start-reauth`) with zero cookies/`localStorage`/management fetches and live light/dark + `zh-CN`/`zh-TW`/`en` host sync.
+  - **Account detail drawer tab** at `/v0/resource/plugins/<pluginID>/account-tab.html`: CPAMP-native drawer cards with a conditional 7-day expiring-credits warning banner, account/session summary (masked UID, personal/enterprise type, expiry + relative hint, last refresh, auth failures, disabled state, re-authenticate), interactive **Skip Auto Maintenance** switch, per-task **Run Now** buttons, **Re-authenticate** and **View Quota** shortcuts, CN-only growth/buddy-travel summary, maintenance task schedule table, and up to 8 recent runs for the account. Controls call the exact declared plugin routes (`/<pluginID>/account/snapshot`, `/<pluginID>/account/skip-tasks`, `/<pluginID>/account/task`) through `window.parent.__CPAMP_PLUGIN_HOST__` after verifying the `plugin-routes` capability and declared routes, refresh the snapshot in place, emit channel-token-gated `cpamp:plugin-action` notifications (`notify`, `open-tab`, and `refresh-account` after check-in / keepalive / travel runs, plus `start-reauth`), and keep zero cookies/`localStorage`/management fetches with live light/dark + `zh-CN`/`zh-TW`/`en` host sync.
 
 ## Requirements
 
@@ -163,11 +163,14 @@ Authenticated ManagementAPI endpoints (replace `<pluginID>` with the `.so` basen
 | `POST` | `/v0/management/<pluginID>/tasks/activity` | Run activity reporting (+ CN streak rewards) |
 | `POST` | `/v0/management/<pluginID>/tasks/travel` | Run CN buddy travel patrol (skips Global) |
 | `POST` | `/v0/management/<pluginID>/tasks/experimental` | Run gated seasonal tasks (`403` unless `experimental_activity_tasks_enabled: true`) |
+| `GET` | `/v0/management/<pluginID>/account/snapshot` | Sanitized account-drawer snapshot JSON (same schema as embedded `WB_SNAPSHOT`; enriched account fields, CN-only growth/travel summary, no secrets) |
+| `POST` | `/v0/management/<pluginID>/account/skip-tasks` | Body `{"auth_index":"…","skip_tasks":bool}` — persist per-account Skip Auto Maintenance; returns `{"ok":true,"account":…,"snapshot":…}` (`400` invalid body/empty `auth_index`/missing `skip_tasks`/read-only runtime-only account, `404` not found, `503` scheduler stopped) |
+| `POST` | `/v0/management/<pluginID>/account/task` | Body `{"auth_index":"…","task":"checkin\|keepalive\|activity\|travel\|experimental"}` — run one task for one account; returns `{"ok":true,"run":…,"snapshot":…}` (`400` unknown/empty, `403` gated, `404` not found, `409` busy, `503` scheduler stopped) |
 | `GET` | `/v0/management/cpamp-ext/<pluginID>/manifest` | Tier 2 Extension Manifest v1: native UI kit opt-in, localized branding, unified OAuth metadata, account drawer tab declaration |
 
 CPAMP v2 embedded plugin resources (zero external assets, zero cookies/`localStorage`/management fetches):
 - `/v0/resource/plugins/<pluginID>/logo.svg` — embedded WorkBuddy SVG logo referenced by the manifest.
-- `/v0/resource/plugins/<pluginID>/account-tab.html` — Tier 2 account detail drawer tab named `WorkBuddy`, with masked UID, expiry, credits, localized maintenance schedule/history, and gated `cpamp:plugin-action` controls (`cpamp:plugin-host-context` / `cpamp:plugin-theme` / `cpamp:plugin-locale` sync).
+- `/v0/resource/plugins/<pluginID>/account-tab.html` — Tier 2 account detail drawer tab named `WorkBuddy`, with account/session card (re-authenticate, skip auto maintenance switch), conditional 7-day expiring-credits banner with View Quota shortcut, CN-only growth/buddy-travel summary, maintenance task table with per-task Run Now buttons, recent runs, and gated `cpamp:plugin-action` notifications; live in-place refresh via `/account/snapshot` with `cpamp:plugin-host-context` / `cpamp:plugin-theme` / `cpamp:plugin-locale` sync.
 
 ## Architecture
 

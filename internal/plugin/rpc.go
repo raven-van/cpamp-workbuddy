@@ -195,6 +195,7 @@ func New(hostClient *hostclient.Client) *Runtime {
 			Total:          summary.Total,
 			ActivePackages: summary.ActivePackages,
 			ExpiringSoon:   summary.ExpiringSoon,
+			EarliestExpiry: earliestActiveExpiry(summary),
 			Unlimited:      summary.Unlimited,
 			FetchedAt:      summary.FetchedAt,
 		})
@@ -644,9 +645,32 @@ func (a balanceFetcherAdapter) FetchBalance(ctx context.Context, cred authstore.
 		Total:          summary.Total,
 		ActivePackages: summary.ActivePackages,
 		ExpiringSoon:   summary.ExpiringSoon,
+		EarliestExpiry: earliestActiveExpiry(summary),
 		Unlimited:      summary.Unlimited,
 		FetchedAt:      summary.FetchedAt,
 	}, nil
+}
+
+// earliestActiveExpiry returns the earliest non-zero CycleEndTime among active
+// packages (remaining credit or unlimited). Packages that already expired at
+// FetchedAt are excluded, mirroring quota.isExpiringSoon. Zero time when none apply.
+func earliestActiveExpiry(summary quota.BalanceSummary) time.Time {
+	var earliest time.Time
+	for _, pkg := range summary.Packages {
+		if !(pkg.Remaining > 0 || pkg.Unlimited) {
+			continue
+		}
+		if pkg.CycleEndTime.IsZero() {
+			continue
+		}
+		if !summary.FetchedAt.IsZero() && pkg.CycleEndTime.Before(summary.FetchedAt) {
+			continue
+		}
+		if earliest.IsZero() || pkg.CycleEndTime.Before(earliest) {
+			earliest = pkg.CycleEndTime
+		}
+	}
+	return earliest
 }
 
 func classifyOAuthRefreshError(err error) scheduler.RefreshErrorKind {
@@ -721,33 +745,115 @@ func (b *managementBackendAdapter) Accounts(ctx context.Context) []management.Ac
 	snaps := b.rt.scheduler.Accounts(ctx)
 	out := make([]management.AccountView, 0, len(snaps))
 	for _, s := range snaps {
-		view := management.AccountView{
-			AuthIndex:               s.AuthIndex,
-			FileName:                s.FileName,
-			Provider:                s.Provider,
-			Region:                  string(s.Region),
-			MaskedUID:               s.MaskedUID,
-			Label:                   s.Label,
-			Disabled:                s.Disabled,
-			DisabledReason:          s.DisabledReason,
-			SkipTasks:               s.SkipTasks,
-			ExpiresAt:               s.ExpiresAt,
-			ConsecutiveAuthFailures: s.ConsecutiveAuthFailures,
-		}
-		if s.Balance != nil {
-			rem := s.Balance.Remaining
-			tot := s.Balance.Total
-			view.CreditsRemaining = &rem
-			view.CreditsTotal = &tot
-			view.ActivePackages = s.Balance.ActivePackages
-			if !s.Balance.FetchedAt.IsZero() {
-				ts := s.Balance.FetchedAt
-				view.BalanceUpdatedAt = &ts
-			}
-		}
-		out = append(out, view)
+		out = append(out, toManagementAccountView(s))
 	}
 	return out
+}
+
+func (b *managementBackendAdapter) SetAccountSkipTasks(ctx context.Context, authIndex string, skipTasks bool) (management.AccountView, error) {
+	snap, err := b.rt.scheduler.SetAccountSkipTasks(ctx, authIndex, skipTasks)
+	if err != nil {
+		switch {
+		case errors.Is(err, scheduler.ErrAccountNotFound):
+			return management.AccountView{}, fmt.Errorf("%w: %v", management.ErrAccountNotFound, err)
+		case errors.Is(err, scheduler.ErrAccountReadOnly):
+			return management.AccountView{}, fmt.Errorf("%w: %v", management.ErrAccountReadOnly, err)
+		case errors.Is(err, scheduler.ErrSchedulerStopped):
+			return management.AccountView{}, fmt.Errorf("%w: %v", management.ErrSchedulerStopped, err)
+		default:
+			return management.AccountView{}, err
+		}
+	}
+	return toManagementAccountView(snap), nil
+}
+
+func (b *managementBackendAdapter) TriggerAccountTask(ctx context.Context, authIndex string, task string) (management.TaskHistoryItem, error) {
+	rec, err := b.rt.scheduler.TriggerAccountTask(ctx, authIndex, scheduler.TaskKind(strings.TrimSpace(task)))
+	if err != nil {
+		switch {
+		case errors.Is(err, scheduler.ErrExperimentalDisabled):
+			return management.TaskHistoryItem{}, fmt.Errorf("%w: %v", management.ErrTaskForbidden, err)
+		case errors.Is(err, scheduler.ErrTaskBusy):
+			return management.TaskHistoryItem{}, fmt.Errorf("%w: %v", management.ErrTaskBusy, err)
+		case errors.Is(err, scheduler.ErrSchedulerStopped):
+			return management.TaskHistoryItem{}, fmt.Errorf("%w: %v", management.ErrSchedulerStopped, err)
+		case errors.Is(err, scheduler.ErrUnknownTask):
+			return management.TaskHistoryItem{}, fmt.Errorf("%w: %v", management.ErrUnknownTask, err)
+		case errors.Is(err, scheduler.ErrAccountNotFound):
+			return management.TaskHistoryItem{}, fmt.Errorf("%w: %v", management.ErrAccountNotFound, err)
+		default:
+			return management.TaskHistoryItem{}, err
+		}
+	}
+	return convertRunRecord(rec), nil
+}
+
+var cstZone = time.FixedZone("CST", 8*60*60)
+
+func toManagementAccountView(s scheduler.AccountSnapshot) management.AccountView {
+	view := management.AccountView{
+		AuthIndex:               s.AuthIndex,
+		FileName:                s.FileName,
+		Provider:                s.Provider,
+		Region:                  string(s.Region),
+		MaskedUID:               s.MaskedUID,
+		Label:                   s.Label,
+		Disabled:                s.Disabled,
+		DisabledReason:          s.DisabledReason,
+		DisabledBy:              s.DisabledBy,
+		IsEnterprise:            s.IsEnterprise,
+		SkipTasks:               s.SkipTasks,
+		ExpiresAt:               s.ExpiresAt,
+		LastRefreshAt:           s.LastRefreshAt,
+		ConsecutiveAuthFailures: s.ConsecutiveAuthFailures,
+	}
+	if s.Balance != nil {
+		rem := s.Balance.Remaining
+		tot := s.Balance.Total
+		view.CreditsRemaining = &rem
+		view.CreditsTotal = &tot
+		view.ActivePackages = s.Balance.ActivePackages
+		view.ExpiringSoon = s.Balance.ExpiringSoon
+		view.Unlimited = s.Balance.Unlimited
+		if !s.Balance.FetchedAt.IsZero() {
+			ts := s.Balance.FetchedAt
+			view.BalanceUpdatedAt = &ts
+		}
+		if !s.Balance.EarliestExpiry.IsZero() {
+			ts := s.Balance.EarliestExpiry
+			view.EarliestExpiry = &ts
+		}
+	}
+	if len(s.LastTaskAt) > 0 {
+		view.LastTaskAt = make(map[string]time.Time, len(s.LastTaskAt))
+		for k, v := range s.LastTaskAt {
+			view.LastTaskAt[string(k)] = v
+		}
+	}
+	if len(s.LastTaskStatus) > 0 {
+		view.LastTaskStatus = make(map[string]string, len(s.LastTaskStatus))
+		for k, v := range s.LastTaskStatus {
+			view.LastTaskStatus[string(k)] = v
+		}
+	}
+	if s.Region != region.RegionGlobal && s.Growth != nil {
+		today := time.Now().In(cstZone).Format("2006-01-02")
+		g := &management.AccountGrowthView{
+			CheckedInDate:  s.Growth.CheckedInDate,
+			CheckedInToday: s.Growth.CheckedInDate == today,
+			StreakDays:     s.Growth.StreakDays,
+			MakeupCards:    s.Growth.MakeupCards,
+			RewardSummary:  s.Growth.RewardSummary,
+			TravelStatus:   s.Growth.TravelStatus,
+			TravelReward:   s.Growth.TravelReward,
+			TravelLocation: s.Growth.TravelLocation,
+		}
+		if !s.Growth.UpdatedAt.IsZero() {
+			g.UpdatedAt = &s.Growth.UpdatedAt
+		}
+		view.Growth = g
+	}
+	return view
 }
 
 func (b *managementBackendAdapter) History(limit int) []management.TaskHistoryItem {
@@ -778,13 +884,85 @@ func (b *managementBackendAdapter) TriggerTask(ctx context.Context, task string)
 	return convertRunRecord(rec), nil
 }
 
+// deriveResultSummary builds a short, non-secret summary from a result's
+// structured Details when the scheduler did not set an explicit Message.
+func deriveResultSummary(r scheduler.AccountTaskResult) string {
+	d := r.Details
+	if len(d) == 0 {
+		return ""
+	}
+	intVal := func(key string) (int64, bool) {
+		switch v := d[key].(type) {
+		case int:
+			return int64(v), true
+		case int64:
+			return v, true
+		case float64:
+			return int64(v), true
+		}
+		return 0, false
+	}
+	var parts []string
+	if v, ok := intVal("reward_credit"); ok && v > 0 {
+		parts = append(parts, fmt.Sprintf("reward +%d", v))
+	}
+	if v, ok := intVal("streak_days"); ok && v > 0 {
+		parts = append(parts, fmt.Sprintf("streak %dd", v))
+	}
+	sent, sentOK := intVal("reports_sent")
+	req, reqOK := intVal("reports_requested")
+	if sentOK && reqOK {
+		parts = append(parts, fmt.Sprintf("reports %d/%d", sent, req))
+	}
+	if v, ok := intVal("gift_credit"); ok && v > 0 {
+		parts = append(parts, fmt.Sprintf("gift +%d", v))
+	}
+	if v, ok := intVal("compensation_credit"); ok && v > 0 {
+		parts = append(parts, fmt.Sprintf("comp +%d", v))
+	}
+	if v, ok := d["redeem_tier"].(string); ok && v != "" {
+		parts = append(parts, "redeem "+v)
+	}
+	if drawn, _ := d["lottery_drawn"].(bool); drawn {
+		parts = append(parts, "lottery")
+	}
+	if v, ok := intVal("location_id"); ok && v > 0 {
+		parts = append(parts, fmt.Sprintf("location %d", v))
+	}
+	if gc, ok := intVal("growth_claimed"); ok {
+		parts = append(parts, fmt.Sprintf("growth %d", gc))
+	}
+	if sc, ok := intVal("school_claimed"); ok {
+		parts = append(parts, fmt.Sprintf("school %d", sc))
+	}
+	if reason, ok := d["reason"].(string); ok && reason != "" {
+		parts = append(parts, reason)
+	}
+	if status, ok := d["adopt_status"].(string); ok && status != "" {
+		parts = append(parts, status)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	msg := strings.Join(parts, " ")
+	if len(msg) > 120 {
+		msg = msg[:120]
+	}
+	return msg
+}
+
 func convertRunRecord(rec scheduler.RunRecord) management.TaskHistoryItem {
 	results := make([]management.AccountTaskResult, 0, len(rec.Results))
 	disabledCount := 0
 	for _, r := range rec.Results {
+		// A failure must surface its actual error; structured details only
+		// summarize runs that did not report an error.
 		msg := r.Message
-		if msg == "" {
+		if msg == "" && r.Error != "" {
 			msg = r.Error
+		}
+		if msg == "" {
+			msg = deriveResultSummary(r)
 		}
 		if r.Status == "disabled" || r.Status == "auto_disabled" {
 			disabledCount++

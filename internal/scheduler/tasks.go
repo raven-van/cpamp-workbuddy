@@ -40,6 +40,10 @@ var (
 	ErrUnknownTask = errors.New("unknown scheduler task")
 	// ErrSchedulerStopped is returned when an operation cannot run because the scheduler is shutting down.
 	ErrSchedulerStopped = errors.New("scheduler is stopped")
+	// ErrAccountNotFound is returned when a single-account operation names an unknown auth_index.
+	ErrAccountNotFound = errors.New("scheduler: account not found")
+	// ErrAccountReadOnly is returned when a single-account mutation targets a runtime-only credential.
+	ErrAccountReadOnly = errors.New("scheduler: account is runtime-only")
 )
 
 var defaultCheckinRetryDelays = []time.Duration{
@@ -64,6 +68,7 @@ type BalanceSnapshot struct {
 	Total          float64   `json:"total"`
 	ActivePackages int       `json:"active_packages"`
 	ExpiringSoon   float64   `json:"expiring_soon"`
+	EarliestExpiry time.Time `json:"earliest_expiry,omitempty"`
 	Unlimited      bool      `json:"unlimited,omitempty"`
 	FetchedAt      time.Time `json:"fetched_at"`
 }
@@ -285,6 +290,40 @@ type RunRecord struct {
 	Results       []AccountTaskResult `json:"results,omitempty"`
 }
 
+// AccountGrowthSnapshot is the cached CN-only growth/travel runtime summary.
+// It is never populated for Global accounts and contains no secret material.
+type AccountGrowthSnapshot struct {
+	CheckedInDate  string    `json:"checked_in_date,omitempty"`
+	StreakDays     *int      `json:"streak_days,omitempty"`
+	MakeupCards    *int      `json:"makeup_cards,omitempty"`
+	RewardSummary  string    `json:"reward_summary,omitempty"`
+	TravelStatus   string    `json:"travel_status,omitempty"`
+	TravelReward   *float64  `json:"travel_reward,omitempty"`
+	TravelLocation string    `json:"travel_location,omitempty"`
+	UpdatedAt      time.Time `json:"updated_at,omitempty"`
+}
+
+// cloneAccountGrowthSnapshot returns a deep copy of g (nil-safe).
+func cloneAccountGrowthSnapshot(g *AccountGrowthSnapshot) *AccountGrowthSnapshot {
+	if g == nil {
+		return nil
+	}
+	cp := *g
+	if g.StreakDays != nil {
+		v := *g.StreakDays
+		cp.StreakDays = &v
+	}
+	if g.MakeupCards != nil {
+		v := *g.MakeupCards
+		cp.MakeupCards = &v
+	}
+	if g.TravelReward != nil {
+		v := *g.TravelReward
+		cp.TravelReward = &v
+	}
+	return &cp
+}
+
 // AccountSnapshot is a redacted live account view overlaid with cached balances and task timestamps.
 type AccountSnapshot struct {
 	AccountKey              string                 `json:"account_key"`
@@ -299,9 +338,12 @@ type AccountSnapshot struct {
 	LastRefreshAt           int64                  `json:"last_refresh_at,omitempty"`
 	Disabled                bool                   `json:"disabled"`
 	DisabledReason          string                 `json:"disabled_reason,omitempty"`
+	DisabledBy              string                 `json:"disabled_by,omitempty"`
+	IsEnterprise            bool                   `json:"is_enterprise,omitempty"`
 	SkipTasks               bool                   `json:"skip_tasks"`
 	ConsecutiveAuthFailures int                    `json:"consecutive_auth_failures"`
 	Balance                 *BalanceSnapshot       `json:"balance,omitempty"`
+	Growth                  *AccountGrowthSnapshot `json:"growth,omitempty"`
 	LastTaskAt              map[TaskKind]time.Time `json:"last_task_at,omitempty"`
 	LastTaskStatus          map[TaskKind]string    `json:"last_task_status,omitempty"`
 }
@@ -357,19 +399,18 @@ func (s *Scheduler) enumerateAccounts(ctx context.Context) ([]loadedAccount, err
 		if !ok {
 			continue
 		}
-		authIndex := strings.TrimSpace(entry.AuthIndex)
-		if authIndex == "" {
-			authIndex = strings.TrimSpace(entry.ID)
-		}
-		if authIndex == "" {
-			authIndex = strings.TrimSpace(entry.Name)
-		}
+		authIndex := entryAuthIndex(entry)
 		if authIndex == "" {
 			continue
 		}
 
 		getResp, err := s.authHost.AuthGet(ctx, authIndex)
 		if err != nil {
+			// A cancelled or timed-out enumeration must not masquerade as a
+			// missing account on the caller side.
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			s.log(ctx, "warn", "scheduler failed to read auth payload", map[string]any{
 				"auth_index": authIndex,
 				"provider":   hintProvider,

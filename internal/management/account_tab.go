@@ -22,32 +22,56 @@ const (
 // embedded into the account detail drawer tab page. Credentials, tokens, and
 // raw secrets must never appear here.
 type accountTabSnapshot struct {
-	PluginID         string                 `json:"plugin_id"`
-	Version          string                 `json:"version,omitempty"`
-	GeneratedAt      string                 `json:"generated_at"`
-	SchedulerEnabled bool                   `json:"scheduler_enabled"`
-	SchedulerRunning bool                   `json:"scheduler_running"`
-	Accounts         []accountTabAccount    `json:"accounts"`
-	NextRuns         map[string]string      `json:"next_runs"`
-	History          []accountTabHistoryRun `json:"history"`
+	PluginID            string                 `json:"plugin_id"`
+	Version             string                 `json:"version,omitempty"`
+	GeneratedAt         string                 `json:"generated_at"`
+	SchedulerEnabled    bool                   `json:"scheduler_enabled"`
+	SchedulerRunning    bool                   `json:"scheduler_running"`
+	ExperimentalEnabled bool                   `json:"experimental_enabled"`
+	Accounts            []accountTabAccount    `json:"accounts"`
+	NextRuns            map[string]string      `json:"next_runs"`
+	History             []accountTabHistoryRun `json:"history"`
 }
 
 type accountTabAccount struct {
-	AuthIndex               string   `json:"auth_index"`
-	FileName                string   `json:"file_name"`
-	Provider                string   `json:"provider"`
-	Region                  string   `json:"region"`
-	MaskedUID               string   `json:"masked_uid"`
-	Label                   string   `json:"label"`
-	Disabled                bool     `json:"disabled"`
-	DisabledReason          string   `json:"disabled_reason,omitempty"`
-	SkipTasks               bool     `json:"skip_tasks,omitempty"`
-	ExpiresAt               int64    `json:"expires_at,omitempty"`
-	ConsecutiveAuthFailures int      `json:"consecutive_auth_failures,omitempty"`
-	CreditsRemaining        *float64 `json:"credits_remaining,omitempty"`
-	CreditsTotal            *float64 `json:"credits_total,omitempty"`
-	ActivePackages          int      `json:"active_packages,omitempty"`
-	BalanceUpdatedAt        string   `json:"balance_updated_at,omitempty"`
+	AuthIndex               string            `json:"auth_index"`
+	FileName                string            `json:"file_name"`
+	Provider                string            `json:"provider"`
+	Region                  string            `json:"region"`
+	MaskedUID               string            `json:"masked_uid"`
+	Label                   string            `json:"label"`
+	Disabled                bool              `json:"disabled"`
+	DisabledReason          string            `json:"disabled_reason,omitempty"`
+	DisabledBy              string            `json:"disabled_by,omitempty"`
+	IsEnterprise            bool              `json:"is_enterprise,omitempty"`
+	SkipTasks               bool              `json:"skip_tasks,omitempty"`
+	ExpiresAt               int64             `json:"expires_at,omitempty"`
+	LastRefreshAt           int64             `json:"last_refresh_at,omitempty"`
+	ConsecutiveAuthFailures int               `json:"consecutive_auth_failures,omitempty"`
+	CreditsRemaining        *float64          `json:"credits_remaining,omitempty"`
+	CreditsTotal            *float64          `json:"credits_total,omitempty"`
+	ActivePackages          int               `json:"active_packages,omitempty"`
+	BalanceUpdatedAt        string            `json:"balance_updated_at,omitempty"`
+	ExpiringSoon            float64           `json:"expiring_soon,omitempty"`
+	EarliestExpiry          string            `json:"earliest_expiry,omitempty"`
+	Unlimited               bool              `json:"unlimited,omitempty"`
+	LastTaskAt              map[string]string `json:"last_task_at,omitempty"`
+	LastTaskStatus          map[string]string `json:"last_task_status,omitempty"`
+	Growth                  *accountTabGrowth `json:"growth,omitempty"`
+}
+
+// accountTabGrowth mirrors AccountGrowthView with RFC3339 timestamps. It is
+// emitted only for CN accounts.
+type accountTabGrowth struct {
+	CheckedInToday bool     `json:"checked_in_today,omitempty"`
+	CheckedInDate  string   `json:"checked_in_date,omitempty"`
+	StreakDays     *int     `json:"streak_days,omitempty"`
+	MakeupCards    *int     `json:"makeup_cards,omitempty"`
+	RewardSummary  string   `json:"reward_summary,omitempty"`
+	TravelStatus   string   `json:"travel_status,omitempty"`
+	TravelReward   *float64 `json:"travel_reward,omitempty"`
+	TravelLocation string   `json:"travel_location,omitempty"`
+	UpdatedAt      string   `json:"updated_at,omitempty"`
 }
 
 type accountTabHistoryRun struct {
@@ -79,22 +103,8 @@ func (h *Handler) renderAccountTabPage(ctx context.Context, req pluginapi.Manage
 		return nil, errors.New("management: backend unavailable")
 	}
 
-	status := h.backend.Status(ctx)
-	accounts := h.backend.Accounts(ctx)
-	history := h.backend.History(accountTabMaxHistory)
 	locale, explicit := resolveStatusLocale(req)
-	now := time.Now().UTC()
-
-	pluginID := strings.TrimSpace(status.PluginID)
-	if pluginID == "" {
-		pluginID = h.PluginID()
-	}
-	ver := strings.TrimSpace(status.Version)
-	if ver != "" && !strings.HasPrefix(ver, "v") && !strings.HasPrefix(ver, "V") {
-		ver = "v" + ver
-	}
-
-	snap := buildAccountTabSnapshot(pluginID, ver, now, status, accounts, history)
+	snap := h.buildAccountTabSnapshot(ctx)
 	rawJSON, err := json.Marshal(snap)
 	if err != nil {
 		return nil, err
@@ -145,10 +155,14 @@ func buildAccountTabSnapshot(
 			Label:                   a.Label,
 			Disabled:                a.Disabled,
 			DisabledReason:          a.DisabledReason,
+			DisabledBy:              a.DisabledBy,
+			IsEnterprise:            a.IsEnterprise,
 			SkipTasks:               a.SkipTasks,
 			ExpiresAt:               a.ExpiresAt,
+			LastRefreshAt:           a.LastRefreshAt,
 			ConsecutiveAuthFailures: a.ConsecutiveAuthFailures,
 			ActivePackages:          a.ActivePackages,
+			Unlimited:               a.Unlimited,
 		}
 		if a.CreditsRemaining != nil && !math.IsNaN(*a.CreditsRemaining) && !math.IsInf(*a.CreditsRemaining, 0) {
 			v := *a.CreditsRemaining
@@ -158,8 +172,44 @@ func buildAccountTabSnapshot(
 			v := *a.CreditsTotal
 			rec.CreditsTotal = &v
 		}
+		if !math.IsNaN(a.ExpiringSoon) && !math.IsInf(a.ExpiringSoon, 0) && a.ExpiringSoon > 0 {
+			rec.ExpiringSoon = a.ExpiringSoon
+		}
+		if a.EarliestExpiry != nil && !a.EarliestExpiry.IsZero() {
+			rec.EarliestExpiry = a.EarliestExpiry.UTC().Format(time.RFC3339)
+		}
 		if a.BalanceUpdatedAt != nil && !a.BalanceUpdatedAt.IsZero() {
 			rec.BalanceUpdatedAt = a.BalanceUpdatedAt.UTC().Format(time.RFC3339)
+		}
+		if len(a.LastTaskAt) > 0 {
+			rec.LastTaskAt = make(map[string]string, len(a.LastTaskAt))
+			for task, at := range a.LastTaskAt {
+				name := strings.TrimSpace(task)
+				if name == "" || at.IsZero() {
+					continue
+				}
+				rec.LastTaskAt[name] = at.UTC().Format(time.RFC3339)
+			}
+			if len(rec.LastTaskAt) == 0 {
+				rec.LastTaskAt = nil
+			}
+		}
+		if len(a.LastTaskStatus) > 0 {
+			rec.LastTaskStatus = make(map[string]string, len(a.LastTaskStatus))
+			for task, st := range a.LastTaskStatus {
+				name := strings.TrimSpace(task)
+				if name == "" {
+					continue
+				}
+				rec.LastTaskStatus[name] = st
+			}
+			if len(rec.LastTaskStatus) == 0 {
+				rec.LastTaskStatus = nil
+			}
+		}
+		// Growth is strictly CN-only; Global accounts never emit it.
+		if reg != string(region.RegionGlobal) && a.Growth != nil {
+			rec.Growth = sanitizeAccountTabGrowth(a.Growth)
 		}
 		sanitizedAccounts = append(sanitizedAccounts, rec)
 	}
@@ -209,15 +259,45 @@ func buildAccountTabSnapshot(
 	}
 
 	return accountTabSnapshot{
-		PluginID:         pluginID,
-		Version:          version,
-		GeneratedAt:      now.UTC().Format(time.RFC3339),
-		SchedulerEnabled: status.SchedulerEnabled,
-		SchedulerRunning: status.SchedulerRunning,
-		Accounts:         sanitizedAccounts,
-		NextRuns:         nextRuns,
-		History:          sanitizedHistory,
+		PluginID:            pluginID,
+		Version:             version,
+		GeneratedAt:         now.UTC().Format(time.RFC3339),
+		SchedulerEnabled:    status.SchedulerEnabled,
+		SchedulerRunning:    status.SchedulerRunning,
+		ExperimentalEnabled: status.ExperimentalEnabled,
+		Accounts:            sanitizedAccounts,
+		NextRuns:            nextRuns,
+		History:             sanitizedHistory,
 	}
+}
+
+func sanitizeAccountTabGrowth(g *AccountGrowthView) *accountTabGrowth {
+	if g == nil {
+		return nil
+	}
+	out := &accountTabGrowth{
+		CheckedInToday: g.CheckedInToday,
+		CheckedInDate:  g.CheckedInDate,
+		RewardSummary:  g.RewardSummary,
+		TravelStatus:   g.TravelStatus,
+		TravelLocation: g.TravelLocation,
+	}
+	if g.StreakDays != nil {
+		v := *g.StreakDays
+		out.StreakDays = &v
+	}
+	if g.MakeupCards != nil {
+		v := *g.MakeupCards
+		out.MakeupCards = &v
+	}
+	if g.TravelReward != nil && !math.IsNaN(*g.TravelReward) && !math.IsInf(*g.TravelReward, 0) {
+		v := *g.TravelReward
+		out.TravelReward = &v
+	}
+	if g.UpdatedAt != nil && !g.UpdatedAt.IsZero() {
+		out.UpdatedAt = g.UpdatedAt.UTC().Format(time.RFC3339)
+	}
+	return out
 }
 
 func normalizeAccountRegion(rawRegion, rawProvider string) string {
@@ -248,6 +328,135 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
 })();
 </script>
 <style>
+  @layer cpamp-fallback, cpamp-base;
+  @layer cpamp-fallback {
+    .cpamp-page {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      padding: 0;
+      background: transparent;
+      color: var(--text-primary, var(--app-text-primary));
+    }
+    .cpamp-page.wb-drawer {
+      gap: 12px;
+    }
+    .cpamp-drawer-section {
+      display: block;
+      min-width: 0;
+      padding: 12px 14px;
+      border: 1px solid var(--border-color, var(--app-border));
+      border-radius: var(--app-radius-md, 12px);
+      background: var(--app-surface-strong, rgba(255, 255, 255, 0.98));
+      box-shadow: none;
+    }
+    .cpamp-drawer-kv {
+      display: grid;
+      grid-template-columns: 124px minmax(0, 1fr);
+      align-items: baseline;
+      gap: 4px 12px;
+      min-width: 0;
+      padding: 6px 0;
+      border-bottom: 1px solid var(--border-color, var(--app-border));
+    }
+    .cpamp-table {
+      width: 100%;
+      border-collapse: collapse;
+      background: transparent;
+      font-size: 12px;
+    }
+    .cpamp-table th,
+    .cpamp-table td {
+      padding: 6px 8px 6px 0;
+      border-bottom: 1px solid var(--border-color, var(--app-border));
+      text-align: left;
+      vertical-align: top;
+      white-space: nowrap;
+    }
+    .cpamp-table th {
+      color: var(--text-secondary, var(--app-text-muted));
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .cpamp-table tr:last-child td {
+      border-bottom: 0;
+    }
+    .cpamp-table td .wb-cell-note {
+      white-space: normal;
+    }
+    .cpamp-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border: 1px solid var(--border-color, var(--app-border-strong));
+      border-radius: var(--app-radius-sm, 8px);
+      background: transparent;
+      color: var(--text-primary, var(--app-text-primary));
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1.4;
+      cursor: pointer;
+      transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+    }
+    .cpamp-btn:hover:not(:disabled) {
+      border-color: var(--app-border-strong);
+      background: var(--app-surface-muted);
+    }
+    .cpamp-btn:focus-visible {
+      outline: 2px solid var(--accent-color);
+      outline-offset: 2px;
+    }
+    .cpamp-btn:disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+    }
+    .cpamp-btn-secondary {
+      background: transparent;
+      color: var(--text-primary, var(--app-text-primary));
+    }
+    .cpamp-btn-sm {
+      padding: 4px 8px;
+      font-size: 11px;
+    }
+    .cpamp-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1.4;
+      white-space: nowrap;
+      background: var(--muted-bg);
+      color: var(--muted-fg);
+    }
+    .cpamp-badge-info {
+      background: var(--info-bg);
+      color: var(--info-fg);
+    }
+    .cpamp-badge-success {
+      background: var(--ok-bg);
+      color: var(--ok-fg);
+    }
+    .cpamp-badge-warning {
+      background: var(--warn-bg);
+      color: var(--warn-fg);
+    }
+    .cpamp-badge-danger {
+      background: var(--err-bg);
+      color: var(--err-fg);
+    }
+    .cpamp-empty-state {
+      padding: 4px 0;
+      background: transparent;
+      color: var(--text-secondary, var(--app-text-muted));
+      font-size: 12px;
+      line-height: 1.45;
+    }
+  }
   :root {
     color-scheme: light;
     --app-surface: transparent;
@@ -397,138 +606,18 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     opacity: 1;
     transition: opacity 0.12s ease;
   }
-  .cpamp-drawer-section {
-    display: block;
-    min-width: 0;
-    background: transparent;
-    border: 0;
-    box-shadow: none;
-  }
-  .cpamp-drawer-kv {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 2px 12px;
-    min-width: 0;
-  }
-  .cpamp-table {
-    width: 100%;
-    border-collapse: collapse;
-    background: transparent;
-    font-size: 12px;
-  }
-  .cpamp-table th,
-  .cpamp-table td {
-    padding: 6px 8px 6px 0;
-    border-bottom: 1px solid var(--border-color, var(--app-border));
-    text-align: left;
-    vertical-align: top;
-    white-space: nowrap;
-  }
-  .cpamp-table th {
-    color: var(--text-secondary, var(--app-text-muted));
-    font-size: 11px;
-    font-weight: 600;
-  }
-  .cpamp-table tr:last-child td {
-    border-bottom: 0;
-  }
-  .cpamp-table td .wb-cell-note {
-    white-space: normal;
-  }
-  .cpamp-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    padding: 6px 10px;
-    border: 1px solid var(--border-color, var(--app-border-strong));
-    border-radius: var(--app-radius-sm, 8px);
-    background: transparent;
-    color: var(--text-primary, var(--app-text-primary));
-    font-family: inherit;
-    font-size: 12px;
-    font-weight: 500;
-    line-height: 1.4;
-    cursor: pointer;
-    transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
-  }
-  .cpamp-btn:hover:not(:disabled) {
-    border-color: var(--app-border-strong);
-    background: var(--app-surface-muted);
-  }
-  .cpamp-btn:focus-visible {
-    outline: 2px solid var(--accent-color);
-    outline-offset: 2px;
-  }
-  .cpamp-btn:disabled {
-    opacity: 0.48;
-    cursor: not-allowed;
-  }
-  .cpamp-btn-secondary {
-    background: transparent;
-    color: var(--text-primary, var(--app-text-primary));
-  }
-  .cpamp-btn-sm {
-    padding: 4px 8px;
-    font-size: 11px;
-  }
-  .cpamp-badge {
-    display: inline-flex;
-    align-items: center;
-    padding: 1px 7px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 500;
-    line-height: 1.4;
-    white-space: nowrap;
-    background: var(--muted-bg);
-    color: var(--muted-fg);
-  }
-  .cpamp-badge-info {
-    background: var(--info-bg);
-    color: var(--info-fg);
-  }
-  .cpamp-badge-success {
-    background: var(--ok-bg);
-    color: var(--ok-fg);
-  }
-  .cpamp-badge-warning {
-    background: var(--warn-bg);
-    color: var(--warn-fg);
-  }
-  .cpamp-badge-danger {
-    background: var(--err-bg);
-    color: var(--err-fg);
-  }
-  .cpamp-empty-state {
-    padding: 4px 0;
-    background: transparent;
-    color: var(--text-secondary, var(--app-text-muted));
-    font-size: 12px;
-    line-height: 1.45;
-  }
   .wb-drawer {
     max-width: 720px;
     margin: 0 auto;
     padding: 0;
     display: flex;
     flex-direction: column;
+    gap: 12px;
   }
   html[data-cpamp-plugin-host] .wb-drawer,
   html.wb-embedded .wb-drawer {
     max-width: none;
     padding: 0;
-  }
-  .wb-section {
-    padding: 10px 0;
-  }
-  .wb-section:first-child {
-    padding-top: 2px;
-  }
-  .wb-section + .wb-section {
-    border-top: 1px solid var(--border-color, var(--app-border));
   }
   .wb-section-head {
     display: flex;
@@ -552,14 +641,6 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     display: flex;
     flex-direction: column;
   }
-  .wb-kv-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 2px 12px;
-    padding: 4px 0;
-  }
   .wb-kv-label {
     color: var(--text-secondary, var(--app-text-muted));
     font-size: 11px;
@@ -571,30 +652,31 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     color: var(--text-primary, var(--app-text-primary));
     word-break: break-word;
   }
-  .wb-credit-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 6px 12px;
+  .wb-kv-val-inline {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
   }
-  @media (max-width: 360px) {
-    .wb-credit-grid {
-      grid-template-columns: 1fr;
-      gap: 4px 0;
-    }
+  .wb-kv-hint {
+    color: var(--text-secondary, var(--app-text-muted));
+    font-size: 11px;
+    font-weight: 400;
   }
-  .wb-credit-item {
+  .wb-expiry-banner {
     display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 10px;
+    border-color: var(--warn-fg, var(--app-border-strong));
+    background: var(--warn-bg);
+    color: var(--warn-fg);
   }
-  .wb-credit-val {
-    font-size: 15px;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-    line-height: 1.25;
-    color: var(--text-primary, var(--app-text-primary));
-    word-break: break-word;
+  .wb-expiry-text {
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.45;
   }
   .wb-notice {
     padding: 6px 0 0;
@@ -608,13 +690,79 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
   .wb-notice-warn {
     color: var(--warn-fg);
   }
-  .wb-actions {
+  .wb-notice-muted {
+    color: var(--text-secondary, var(--app-text-muted));
+  }
+  .wb-inline-note {
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--text-secondary, var(--app-text-muted));
+  }
+  .wb-toggle-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 12px;
     margin-top: 8px;
     padding-top: 8px;
     border-top: 1px solid var(--border-color, var(--app-border));
+  }
+  .wb-toggle-text {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+  .wb-toggle-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-primary, var(--app-text-primary));
+  }
+  .wb-toggle-hint {
+    font-size: 11px;
+    color: var(--text-secondary, var(--app-text-muted));
+  }
+  .wb-switch {
+    appearance: none;
+    -webkit-appearance: none;
+    position: relative;
+    flex: none;
+    width: 34px;
+    height: 20px;
+    margin: 0;
+    border-radius: 999px;
+    border: 1px solid var(--app-border-strong, var(--border-color));
+    background: var(--muted-bg);
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+  }
+  .wb-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--text-primary, var(--app-text-primary));
+    transition: transform 0.14s ease;
+  }
+  .wb-switch:checked {
+    background: var(--accent-color);
+    border-color: var(--accent-color);
+  }
+  .wb-switch:checked::after {
+    transform: translateX(14px);
+    background: #ffffff;
+  }
+  .wb-switch:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+  }
+  .wb-switch:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
   }
   .wb-table-wrap {
     overflow-x: auto;
@@ -626,6 +774,33 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     line-height: 1.4;
     white-space: normal;
     word-break: break-word;
+  }
+  .wb-cell-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .wb-dot-line {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .wb-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--muted-fg);
+    flex: none;
+  }
+  .wb-dot-ok { background: var(--ok-fg); }
+  .wb-dot-warn { background: var(--warn-fg); }
+  .wb-dot-err { background: var(--err-fg); }
+  .wb-history-empty {
+    padding: 4px 0;
+    font-size: 12px;
+    color: var(--text-secondary, var(--app-text-muted));
   }
   .mono {
     font-family: var(--font-mono);
@@ -639,65 +814,49 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
 </head>
 <body>
 <main class="cpamp-page wb-drawer" id="wb-root">
-  <section class="cpamp-drawer-section wb-section">
-    <div class="wb-kv-list">
-      <div class="cpamp-drawer-kv wb-kv-row">
-        <span class="wb-kv-label" data-i18n="field.uid">Masked UID</span>
-        <span class="wb-kv-val mono" id="wb-val-uid">—</span>
-      </div>
-      <div class="cpamp-drawer-kv wb-kv-row">
-        <span class="wb-kv-label" data-i18n="field.expiry">Token Expiry</span>
-        <span class="wb-kv-val mono" id="wb-val-expiry">—</span>
-      </div>
-      <div class="cpamp-drawer-kv wb-kv-row" id="wb-fail-row" hidden>
-        <span class="wb-kv-label" data-i18n="field.authFailures">Auth Failures</span>
-        <span class="wb-kv-val mono" id="wb-val-failures">0</span>
-      </div>
-    </div>
+  <section class="cpamp-drawer-section wb-expiry-banner" id="wb-expiring-banner" hidden>
+    <span class="wb-expiry-text" id="wb-expiring-text"></span>
+    <button type="button" class="cpamp-btn cpamp-btn-secondary cpamp-btn-sm" id="wb-btn-quota" disabled data-i18n="action.viewQuota">View Quota</button>
+  </section>
 
-    <div class="wb-notice wb-notice-err" id="wb-disabled-reason" hidden></div>
-    <div class="wb-notice wb-notice-warn" id="wb-runtime-notice" hidden></div>
-
-    <div class="wb-actions" role="group" aria-label="Account actions">
-      <button type="button" class="cpamp-btn cpamp-btn-secondary cpamp-btn-sm" id="wb-btn-refresh" disabled data-i18n="action.refresh">Refresh Account</button>
+  <section class="cpamp-drawer-section" aria-labelledby="wb-account-heading">
+    <div class="wb-section-head">
+      <h2 class="wb-section-title" id="wb-account-heading" data-i18n="section.account">Account &amp; Session</h2>
       <button type="button" class="cpamp-btn cpamp-btn-secondary cpamp-btn-sm" id="wb-btn-reauth" disabled data-i18n="action.reauth">Re-authenticate</button>
     </div>
+    <div class="wb-kv-list" id="wb-account-kv"></div>
+    <div class="wb-inline-note" id="wb-runtime-notice" hidden></div>
+    <div class="wb-toggle-row">
+      <div class="wb-toggle-text">
+        <span class="wb-toggle-label" data-i18n="skip.label">Skip Auto Maintenance</span>
+        <span class="wb-toggle-hint" data-i18n="skip.hint">When on, scheduled check-in, activity and travel are skipped; keepalive and inference still run.</span>
+      </div>
+      <input type="checkbox" class="wb-switch" id="wb-skip-toggle" role="switch" aria-label="Skip Auto Maintenance" disabled>
+    </div>
   </section>
 
-  <section class="cpamp-drawer-section wb-section" aria-labelledby="wb-credits-heading">
+  <section class="cpamp-drawer-section" id="wb-growth-section" aria-labelledby="wb-growth-heading" hidden>
     <div class="wb-section-head">
-      <h2 class="wb-section-title" id="wb-credits-heading" data-i18n="section.credits">Credits</h2>
-      <span class="wb-section-meta"><span data-i18n="credits.updatedPrefix">Updated</span>: <span class="mono" id="wb-balance-updated">—</span></span>
+      <h2 class="wb-section-title" id="wb-growth-heading" data-i18n="section.growth">Growth &amp; Buddy Travel</h2>
     </div>
-    <div class="wb-credit-grid">
-      <div class="cpamp-drawer-kv wb-credit-item">
-        <span class="wb-kv-label" data-i18n="metric.remaining">Credits Remaining</span>
-        <span class="wb-credit-val" id="wb-credits-remaining">—</span>
-      </div>
-      <div class="cpamp-drawer-kv wb-credit-item">
-        <span class="wb-kv-label" data-i18n="metric.total">Credits Total</span>
-        <span class="wb-credit-val" id="wb-credits-total">—</span>
-      </div>
-      <div class="cpamp-drawer-kv wb-credit-item">
-        <span class="wb-kv-label" data-i18n="metric.packages">Active Packages</span>
-        <span class="wb-credit-val" id="wb-active-packages">—</span>
-      </div>
-    </div>
-    <div class="cpamp-empty-state" id="wb-credits-note" hidden></div>
+    <div class="wb-notice wb-notice-muted" id="wb-growth-enterprise" hidden data-i18n="growth.enterprise">Enterprise accounts do not have personal daily check-in or buddy travel.</div>
+    <div class="wb-kv-list" id="wb-growth-kv"></div>
   </section>
 
-  <section class="cpamp-drawer-section wb-section" aria-labelledby="wb-schedule-heading">
+  <section class="cpamp-drawer-section" aria-labelledby="wb-schedule-heading">
     <div class="wb-section-head">
-      <h2 class="wb-section-title" id="wb-schedule-heading" data-i18n="section.maintenance">Maintenance Schedule</h2>
+      <h2 class="wb-section-title" id="wb-schedule-heading" data-i18n="section.maintenance">Maintenance Tasks</h2>
       <span class="cpamp-badge cpamp-badge-info" id="wb-scheduler-badge"></span>
     </div>
     <div class="wb-table-wrap">
       <table class="cpamp-table">
         <thead>
           <tr>
-            <th data-i18n="col.name">Name</th>
-            <th data-i18n="col.next">Next</th>
+            <th data-i18n="col.task">Task</th>
+            <th data-i18n="col.lastRun">Last Run</th>
+            <th data-i18n="col.nextRun">Next Run</th>
             <th data-i18n="col.status">Status</th>
+            <th data-i18n="col.action">Action</th>
           </tr>
         </thead>
         <tbody id="wb-schedule-body"></tbody>
@@ -705,9 +864,10 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
     </div>
   </section>
 
-  <section class="cpamp-drawer-section wb-section" aria-labelledby="wb-history-heading">
+  <section class="cpamp-drawer-section" aria-labelledby="wb-history-heading">
     <div class="wb-section-head">
-      <h2 class="wb-section-title" id="wb-history-heading" data-i18n="section.history">Recent History</h2>
+      <h2 class="wb-section-title" id="wb-history-heading" data-i18n="section.history">Recent Runs</h2>
+      <span class="cpamp-badge" id="wb-history-count" hidden></span>
     </div>
     <div class="wb-table-wrap" id="wb-history-wrap" hidden>
       <table class="cpamp-table">
@@ -715,18 +875,19 @@ var accountTabTmpl = template.Must(template.New("workbuddy_account_tab").Parse(`
           <tr>
             <th data-i18n="col.task">Task</th>
             <th data-i18n="col.trigger">Trigger</th>
-            <th data-i18n="col.outcome">Status</th>
+            <th data-i18n="col.outcome">Outcome</th>
             <th data-i18n="col.time">Time</th>
           </tr>
         </thead>
         <tbody id="wb-history-body"></tbody>
       </table>
     </div>
-    <div class="cpamp-empty-state" id="wb-history-empty" hidden data-i18n="empty.history">No recent task outcomes recorded for this account.</div>
+    <div class="wb-history-empty" id="wb-history-empty" hidden data-i18n="empty.history">No recent task outcomes recorded for this account.</div>
   </section>
 </main>
 <script>
 var WB_SNAPSHOT = {{.SnapshotJS}};
+if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
 (function () {
   var root = document.documentElement;
   var IS_EMBEDDED = !!(window.parent && window.parent !== window);
@@ -736,42 +897,92 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
   var hostContext = null;
   var lastPostedHeight = 0;
   var resizeTimer = null;
+  var pendingSkipAuth = "";
+  var runningTask = null;
+  var runningTaskAuth = "";
+  var pluginRoutesReady = false;
+  var pluginRouteMap = {};
 
   var I18N = {
     "en": {
       "doc.title": "WorkBuddy Account",
+      "section.account": "Account & Session",
+      "section.growth": "Growth & Buddy Travel",
+      "section.maintenance": "Maintenance Tasks",
+      "section.history": "Recent Runs",
       "field.uid": "Masked UID",
+      "field.accountType": "Account Type",
       "field.expiry": "Token Expiry",
+      "field.lastRefreshed": "Last Refreshed",
       "field.authFailures": "Auth Failures",
+      "field.disabledStatus": "Disabled Status",
       "field.disabledReason": "Disabled reason",
-      "action.refresh": "Refresh Account",
+      "accountType.personal": "Personal",
+      "accountType.enterprise": "Enterprise",
+      "expiry.expired": "Expired",
+      "expiry.daysLeft": "{n}d left",
+      "expiry.hoursLeft": "{n}h left",
+      "expiry.minutesLeft": "{n}m left",
+      "disabled.manual": "Manually disabled",
+      "disabled.auto": "Auto-disabled (1h recovery probe)",
+      "disabled.autoHint": "Auto-disabled (1h recovery probe)",
       "action.reauth": "Re-authenticate",
+      "action.viewQuota": "View Quota",
+      "action.runNow": "Run Now",
+      "action.runCheckin": "Run Check-in",
+      "action.syncBalance": "Sync Balance",
+      "action.refreshToken": "Refresh Token",
+      "action.reportActivity": "Report Activity",
+      "action.buddyTravel": "Buddy Travel",
+      "action.runExperimental": "Run Experimental",
+      "action.running": "Running...",
       "runtime.notice": "Runtime-only session; not persisted as a local auth file.",
-      "section.credits": "Credits",
-      "metric.remaining": "Credits Remaining",
-      "metric.total": "Credits Total",
-      "metric.packages": "Active Packages",
-      "credits.updatedPrefix": "Updated",
-      "credits.notCached": "Credit balance has not been cached yet. Refresh the account or wait for the next balance sync.",
-      "credits.runtime": "Credit snapshot is unavailable for runtime-only accounts.",
+      "banner.expiring": "{n} credits expiring within 7d (earliest {date})",
+      "banner.expiringNoDate": "{n} credits expiring within 7d",
+      "skip.label": "Skip Auto Maintenance",
+      "skip.hint": "When on, scheduled check-in, activity and travel are skipped; keepalive and inference still run.",
+      "skip.disabledTooltip": "Unavailable for runtime-only, disabled, or bridge-less sessions.",
+      "skip.savedOn": "Auto maintenance tasks are now skipped.",
+      "skip.savedOff": "Auto maintenance tasks are resumed.",
+      "skip.failed": "Failed to update skip setting.",
+      "growth.enterprise": "Enterprise accounts do not have personal daily check-in or buddy travel.",
+      "growth.checkin": "Daily Check-in",
+      "growth.streak": "Streak",
+      "growth.travel": "Buddy Travel",
+      "growth.rewards": "Activity Rewards",
+      "growth.checkedIn": "Checked in today",
+      "growth.notCheckedIn": "Not checked in",
+      "growth.notSynced": "Not synced",
+      "growth.streakDays": "{n} days",
+      "growth.streakDaysOne": "1 day",
+      "growth.makeupCards": "makeup cards {n}",
+      "growth.travel.traveling": "Traveling",
+      "growth.travel.claimed": "Claimed +{n} credits",
+      "growth.travel.claimedNoAmount": "Claimed",
+      "growth.travel.adopted": "Adopted",
+      "growth.travel.departed": "Departed",
+      "growth.travel.no_active_buddy": "No buddy",
+      "growth.travel.idle": "Idle",
+      "growth.travel.travelingPlain": "Traveling",
+      "growth.travel.unknown": "—",
+      "growth.location": "Location {n}",
       "scheduler.running": "Scheduler running",
       "scheduler.idle": "Scheduler idle",
       "scheduler.disabled": "Scheduler disabled",
-      "section.maintenance": "Maintenance Schedule",
-      "col.name": "Name",
-      "col.next": "Next",
+      "col.task": "Task",
+      "col.lastRun": "Last Run",
+      "col.nextRun": "Next Run",
       "col.status": "Status",
+      "col.action": "Action",
+      "col.trigger": "Trigger",
+      "col.outcome": "Outcome",
+      "col.time": "Time",
       "sched.scheduled": "Scheduled",
       "sched.idle": "Idle",
-      "sched.globalBalanceOnly": "Balance only (Global)",
+      "sched.globalBalanceOnly": "Balance only",
       "sched.accountDisabled": "Skipped (disabled)",
       "sched.runtimeOnly": "Skipped (runtime only)",
       "sched.optOut": "Skipped (opt-out)",
-      "section.history": "Recent History",
-      "col.task": "Task",
-      "col.trigger": "Trigger",
-      "col.outcome": "Status",
-      "col.time": "Time",
       "task.checkin": "Daily Check-in",
       "task.balanceSync": "Balance Sync",
       "task.keepalive": "Token Keepalive",
@@ -813,42 +1024,120 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       "outcome.other": "Unknown",
       "empty.history": "No recent task outcomes recorded for this account.",
       "time.today": "Today",
-      "time.tomorrow": "Tomorrow"
+      "time.tomorrow": "Tomorrow",
+      "toast.task.ok": "{task}: {result}",
+      "toast.task.warn": "{task}: {result}",
+      "toast.task.err": "{task} failed: {message}",
+      "toast.task.noResult": "{task} finished.",
+      "toast.unknownError": "Request failed.",
+      "count.runs": "{n}",
+      "growth.unknown": "—",
+      "status.succeeded": "Succeeded",
+      "status.checked_in": "Checked in",
+      "status.already_checked_in": "Already checked in",
+      "status.refreshed": "Refreshed",
+      "status.reported": "Reported",
+      "status.skipped": "Skipped",
+      "status.skipped_global": "Skipped (Global)",
+      "status.skipped_disabled": "Skipped (disabled)",
+      "status.skipped_tasks_disabled": "Skipped (opt-out)",
+      "status.skipped_not_due": "Not due",
+      "status.skipped_rate_limited": "Rate limited",
+      "status.failed": "Failed",
+      "status.auth_failed": "Auth failed",
+      "status.auto_disabled": "Auto-disabled",
+      "status.recovered_auto_disabled": "Recovered",
+      "status.adopted": "Adopted",
+      "status.claimed": "Claimed",
+      "status.departed": "Departed",
+      "status.idle": "Idle",
+      "status.completed": "Completed",
+      "status.skipped_traveling": "Traveling",
+      "status.skipped_no_active_buddy": "No active buddy",
+      "status.skipped_first_buddy_precondition": "Precondition not met",
+      "status.skipped_disabled_probe_failed": "Probe failed",
+      "status.skipped_disabled_probe_cooldown": "Probe cooldown",
+      "status.ok": "OK"
     },
     "zh-CN": {
       "doc.title": "WorkBuddy 账号",
+      "section.account": "账号与会话",
+      "section.growth": "成长与伙伴漫游",
+      "section.maintenance": "维护任务",
+      "section.history": "近期执行记录",
       "field.uid": "脱敏 UID",
+      "field.accountType": "账号类型",
       "field.expiry": "令牌过期时间",
-      "field.authFailures": "连续鉴权失败",
+      "field.lastRefreshed": "最近续期",
+      "field.authFailures": "连续认证失败",
+      "field.disabledStatus": "停用状态",
       "field.disabledReason": "禁用原因",
-      "action.refresh": "刷新账号",
+      "accountType.personal": "个人账号",
+      "accountType.enterprise": "企业账号",
+      "expiry.expired": "已过期",
+      "expiry.daysLeft": "剩余 {n} 天",
+      "expiry.hoursLeft": "剩余 {n} 小时",
+      "expiry.minutesLeft": "剩余 {n} 分钟",
+      "disabled.manual": "手动停用",
+      "disabled.auto": "自动停用（1h 恢复探针中）",
+      "disabled.autoHint": "自动停用（1h 恢复探针中）",
       "action.reauth": "重新授权",
+      "action.viewQuota": "查看额度",
+      "action.runNow": "立即执行",
+      "action.runCheckin": "立即签到",
+      "action.syncBalance": "立即同步余额",
+      "action.refreshToken": "立即续期",
+      "action.reportActivity": "立即上报活跃",
+      "action.buddyTravel": "立即漫游",
+      "action.runExperimental": "立即执行实验",
+      "action.running": "执行中...",
       "runtime.notice": "仅运行时会话，未作为本地凭据文件持久化。",
-      "section.credits": "积分",
-      "metric.remaining": "剩余积分",
-      "metric.total": "总积分",
-      "metric.packages": "有效套餐包",
-      "credits.updatedPrefix": "更新于",
-      "credits.notCached": "暂未缓存积分余额，请刷新账号或等待下次余额同步。",
-      "credits.runtime": "仅运行时账号暂不展示本地缓存积分快照。",
+      "banner.expiring": "7 天内有 {n} 积分即将到期（最早 {date}）",
+      "banner.expiringNoDate": "7 天内有 {n} 积分即将到期",
+      "skip.label": "跳过自动维护任务",
+      "skip.hint": "开启后跳过签到、活跃与漫游，保留令牌保活与正常推理",
+      "skip.disabledTooltip": "仅运行时、已停用或未接入宿主桥接时不可操作。",
+      "skip.savedOn": "已开启跳过自动维护任务。",
+      "skip.savedOff": "已恢复自动维护任务。",
+      "skip.failed": "更新跳过设置失败。",
+      "growth.enterprise": "企业账号不适用个人每日签到与伙伴漫游。",
+      "growth.checkin": "每日签到",
+      "growth.streak": "连续登录",
+      "growth.travel": "伙伴漫游",
+      "growth.rewards": "活动领奖",
+      "growth.checkedIn": "今日已签",
+      "growth.notCheckedIn": "今日未签",
+      "growth.notSynced": "待同步",
+      "growth.streakDays": "{n} 天",
+      "growth.streakDaysOne": "1 天",
+      "growth.makeupCards": "补签卡 {n}",
+      "growth.travel.traveling": "漫游中",
+      "growth.travel.claimed": "已领奖 +{n} 积分",
+      "growth.travel.claimedNoAmount": "已领奖",
+      "growth.travel.adopted": "已领养",
+      "growth.travel.departed": "已出发",
+      "growth.travel.no_active_buddy": "未领养",
+      "growth.travel.idle": "空闲",
+      "growth.travel.travelingPlain": "漫游中",
+      "growth.travel.unknown": "—",
+      "growth.location": "位置 {n}",
       "scheduler.running": "调度器运行中",
       "scheduler.idle": "调度器空闲",
       "scheduler.disabled": "调度器已停用",
-      "section.maintenance": "维护排期",
-      "col.name": "名称",
-      "col.next": "下次",
+      "col.task": "任务",
+      "col.lastRun": "上次执行",
+      "col.nextRun": "下次排期",
       "col.status": "状态",
+      "col.action": "操作",
+      "col.trigger": "触发方式",
+      "col.outcome": "结果",
+      "col.time": "时间",
       "sched.scheduled": "已排期",
       "sched.idle": "空闲",
-      "sched.globalBalanceOnly": "仅同步余额（国际版）",
+      "sched.globalBalanceOnly": "仅同步余额",
       "sched.accountDisabled": "已跳过（账号禁用）",
       "sched.runtimeOnly": "已跳过（仅运行时）",
       "sched.optOut": "已跳过（配置关闭）",
-      "section.history": "近期记录",
-      "col.task": "任务",
-      "col.trigger": "触发方式",
-      "col.outcome": "状态",
-      "col.time": "时间",
       "task.checkin": "每日签到",
       "task.balanceSync": "余额同步",
       "task.keepalive": "令牌保活",
@@ -890,42 +1179,120 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       "outcome.other": "未知",
       "empty.history": "暂无当前账号的近期任务执行记录。",
       "time.today": "今天",
-      "time.tomorrow": "明天"
+      "time.tomorrow": "明天",
+      "toast.task.ok": "{task}：{result}",
+      "toast.task.warn": "{task}：{result}",
+      "toast.task.err": "{task} 失败：{message}",
+      "toast.task.noResult": "{task} 已完成。",
+      "toast.unknownError": "请求失败。",
+      "count.runs": "{n}",
+      "growth.unknown": "—",
+      "status.succeeded": "成功",
+      "status.checked_in": "已签到",
+      "status.already_checked_in": "今日已签到",
+      "status.refreshed": "已刷新",
+      "status.reported": "已上报",
+      "status.skipped": "已跳过",
+      "status.skipped_global": "国际版跳过",
+      "status.skipped_disabled": "禁用跳过",
+      "status.skipped_tasks_disabled": "已关闭任务",
+      "status.skipped_not_due": "未到期",
+      "status.skipped_rate_limited": "已限流跳过",
+      "status.failed": "失败",
+      "status.auth_failed": "鉴权失败",
+      "status.auto_disabled": "已自动禁用",
+      "status.recovered_auto_disabled": "已恢复",
+      "status.adopted": "已领养",
+      "status.claimed": "已领取",
+      "status.departed": "已出发",
+      "status.idle": "空闲",
+      "status.completed": "已完成",
+      "status.skipped_traveling": "漫游中",
+      "status.skipped_no_active_buddy": "无活跃伙伴",
+      "status.skipped_first_buddy_precondition": "前置条件未满足",
+      "status.skipped_disabled_probe_failed": "探测失败",
+      "status.skipped_disabled_probe_cooldown": "探测冷却中",
+      "status.ok": "正常"
     },
     "zh-TW": {
       "doc.title": "WorkBuddy 帳號",
+      "section.account": "帳號與工作階段",
+      "section.growth": "成長與夥伴漫遊",
+      "section.maintenance": "維護任務",
+      "section.history": "近期執行紀錄",
       "field.uid": "遮罩 UID",
+      "field.accountType": "帳號類型",
       "field.expiry": "權杖到期時間",
+      "field.lastRefreshed": "最近續期",
       "field.authFailures": "連續驗證失敗",
+      "field.disabledStatus": "停用狀態",
       "field.disabledReason": "停用原因",
-      "action.refresh": "重新整理帳號",
+      "accountType.personal": "個人帳號",
+      "accountType.enterprise": "企業帳號",
+      "expiry.expired": "已過期",
+      "expiry.daysLeft": "剩餘 {n} 天",
+      "expiry.hoursLeft": "剩餘 {n} 小時",
+      "expiry.minutesLeft": "剩餘 {n} 分鐘",
+      "disabled.manual": "手動停用",
+      "disabled.auto": "自動停用（1h 恢復探測中）",
+      "disabled.autoHint": "自動停用（1h 恢復探測中）",
       "action.reauth": "重新授權",
+      "action.viewQuota": "查看額度",
+      "action.runNow": "立即執行",
+      "action.runCheckin": "立即簽到",
+      "action.syncBalance": "立即同步餘額",
+      "action.refreshToken": "立即續期",
+      "action.reportActivity": "立即上報活躍",
+      "action.buddyTravel": "立即漫遊",
+      "action.runExperimental": "立即執行實驗",
+      "action.running": "執行中...",
       "runtime.notice": "僅執行階段工作階段，未以本機憑證檔持久化。",
-      "section.credits": "積分",
-      "metric.remaining": "剩餘積分",
-      "metric.total": "總積分",
-      "metric.packages": "有效方案包",
-      "credits.updatedPrefix": "更新於",
-      "credits.notCached": "尚未快取積分餘額，請重新整理帳號或等待下次餘額同步。",
-      "credits.runtime": "僅執行階段帳號暫不提供本機快取積分快照。",
+      "banner.expiring": "7 天內有 {n} 積分即將到期（最早 {date}）",
+      "banner.expiringNoDate": "7 天內有 {n} 積分即將到期",
+      "skip.label": "略過自動維護任務",
+      "skip.hint": "開啟後略過簽到、活躍與漫遊，保留權杖保活與正常推論",
+      "skip.disabledTooltip": "僅執行階段、已停用或未連接主機橋接時無法操作。",
+      "skip.savedOn": "已開啟略過自動維護任務。",
+      "skip.savedOff": "已恢復自動維護任務。",
+      "skip.failed": "更新略過設定失敗。",
+      "growth.enterprise": "企業帳號不適用個人每日簽到與夥伴漫遊。",
+      "growth.checkin": "每日簽到",
+      "growth.streak": "連續登入",
+      "growth.travel": "夥伴漫遊",
+      "growth.rewards": "活動領獎",
+      "growth.checkedIn": "今日已簽",
+      "growth.notCheckedIn": "今日未簽",
+      "growth.notSynced": "待同步",
+      "growth.streakDays": "{n} 天",
+      "growth.streakDaysOne": "1 天",
+      "growth.makeupCards": "補簽卡 {n}",
+      "growth.travel.traveling": "漫遊中",
+      "growth.travel.claimed": "已領獎 +{n} 積分",
+      "growth.travel.claimedNoAmount": "已領獎",
+      "growth.travel.adopted": "已領養",
+      "growth.travel.departed": "已出發",
+      "growth.travel.no_active_buddy": "未領養",
+      "growth.travel.idle": "閒置",
+      "growth.travel.travelingPlain": "漫遊中",
+      "growth.travel.unknown": "—",
+      "growth.location": "位置 {n}",
       "scheduler.running": "排程器執行中",
       "scheduler.idle": "排程器閒置",
       "scheduler.disabled": "排程器已停用",
-      "section.maintenance": "維護排程",
-      "col.name": "名稱",
-      "col.next": "下次",
+      "col.task": "任務",
+      "col.lastRun": "上次執行",
+      "col.nextRun": "下次排程",
       "col.status": "狀態",
+      "col.action": "操作",
+      "col.trigger": "觸發方式",
+      "col.outcome": "結果",
+      "col.time": "時間",
       "sched.scheduled": "已排程",
       "sched.idle": "閒置",
-      "sched.globalBalanceOnly": "僅同步餘額（國際版）",
+      "sched.globalBalanceOnly": "僅同步餘額",
       "sched.accountDisabled": "已略過（帳號停用）",
       "sched.runtimeOnly": "已略過（僅執行階段）",
       "sched.optOut": "已略過（設定關閉）",
-      "section.history": "近期紀錄",
-      "col.task": "任務",
-      "col.trigger": "觸發方式",
-      "col.outcome": "狀態",
-      "col.time": "時間",
       "task.checkin": "每日簽到",
       "task.balanceSync": "餘額同步",
       "task.keepalive": "權杖保活",
@@ -967,7 +1334,40 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       "outcome.other": "未知",
       "empty.history": "尚無目前帳號的近期任務執行紀錄。",
       "time.today": "今天",
-      "time.tomorrow": "明天"
+      "time.tomorrow": "明天",
+      "toast.task.ok": "{task}：{result}",
+      "toast.task.warn": "{task}：{result}",
+      "toast.task.err": "{task} 失敗：{message}",
+      "toast.task.noResult": "{task} 已完成。",
+      "toast.unknownError": "請求失敗。",
+      "count.runs": "{n}",
+      "growth.unknown": "—",
+      "status.succeeded": "成功",
+      "status.checked_in": "已簽到",
+      "status.already_checked_in": "今日已簽到",
+      "status.refreshed": "已重新整理",
+      "status.reported": "已回報",
+      "status.skipped": "已略過",
+      "status.skipped_global": "國際版略過",
+      "status.skipped_disabled": "停用略過",
+      "status.skipped_tasks_disabled": "已關閉任務",
+      "status.skipped_not_due": "尚未到期",
+      "status.skipped_rate_limited": "限流略過",
+      "status.failed": "失敗",
+      "status.auth_failed": "驗證失敗",
+      "status.auto_disabled": "已自動停用",
+      "status.recovered_auto_disabled": "已恢復",
+      "status.adopted": "已領養",
+      "status.claimed": "已領取",
+      "status.departed": "已出發",
+      "status.idle": "閒置",
+      "status.completed": "已完成",
+      "status.skipped_traveling": "漫遊中",
+      "status.skipped_no_active_buddy": "無活躍夥伴",
+      "status.skipped_first_buddy_precondition": "前置條件未滿足",
+      "status.skipped_disabled_probe_failed": "探測失敗",
+      "status.skipped_disabled_probe_cooldown": "探測冷卻中",
+      "status.ok": "正常"
     }
   };
 
@@ -990,6 +1390,16 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     if (Object.prototype.hasOwnProperty.call(dict, key)) return dict[key];
     if (Object.prototype.hasOwnProperty.call(I18N.en, key)) return I18N.en[key];
     return key;
+  }
+
+  function tpl(key, vars) {
+    var s = t(key);
+    if (!vars) return s;
+    var keys = Object.keys(vars);
+    for (var i = 0; i < keys.length; i++) {
+      s = s.split("{" + keys[i] + "}").join(String(vars[keys[i]]));
+    }
+    return s;
   }
 
   function revealPage() {
@@ -1089,6 +1499,19 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     return span;
   }
 
+  function makeRow(labelKey) {
+    var row = document.createElement("div");
+    row.className = "cpamp-drawer-kv";
+    var label = document.createElement("span");
+    label.className = "wb-kv-label";
+    label.textContent = t(labelKey);
+    var val = document.createElement("span");
+    val.className = "wb-kv-val";
+    row.appendChild(label);
+    row.appendChild(val);
+    return { row: row, val: val };
+  }
+
   function pad2(n) {
     return n < 10 ? "0" + n : String(n);
   }
@@ -1114,6 +1537,11 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       s += ":" + pad2(date.getSeconds());
     }
     return s;
+  }
+
+  function formatLocalDate(date) {
+    if (!date || isNaN(date.getTime())) return "—";
+    return date.getFullYear() + "-" + pad2(date.getMonth() + 1) + "-" + pad2(date.getDate());
   }
 
   function formatLocalTitle(date, raw) {
@@ -1171,14 +1599,9 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     );
   }
 
-  function setNextRunTime(el, raw) {
-    if (!el) return;
+  function formatNextRun(raw) {
     var d = parseRFC3339(raw);
-    if (!d) {
-      el.textContent = "—";
-      el.removeAttribute("title");
-      return;
-    }
+    if (!d) return { text: "—", title: "" };
     var now = new Date();
     var clock = pad2(d.getHours()) + ":" + pad2(d.getMinutes());
     var text;
@@ -1189,8 +1612,7 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     } else {
       text = formatLocalDateTime(d, false);
     }
-    el.textContent = text;
-    el.setAttribute("title", formatLocalTitle(d, raw));
+    return { text: text, title: formatLocalTitle(d, raw) };
   }
 
   function formatCredits(v) {
@@ -1272,6 +1694,15 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     return "muted";
   }
 
+  function taskStatusLabel(status) {
+    var s = typeof status === "string" ? status.trim().toLowerCase() : "";
+    if (!s) return "—";
+    if (s === "already_checked_in" && currentLang !== "en") return outcomeLabel(s);
+    var key = "status." + s;
+    var translated = t(key);
+    return translated === key ? outcomeLabel(s) : translated;
+  }
+
   function outcomeLabel(status) {
     var s = typeof status === "string" ? status.trim().toLowerCase() : "";
     if (!s) return "—";
@@ -1298,11 +1729,137 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     return t("task.other");
   }
 
+  function taskActionLabel(task, isGlobal) {
+    var s = normTask(task);
+    if (s === "checkin") return isGlobal ? t("action.syncBalance") : t("action.runCheckin");
+    if (s === "keepalive") return t("action.refreshToken");
+    if (s === "activity") return t("action.reportActivity");
+    if (s === "travel") return t("action.buddyTravel");
+    if (s === "experimental") return t("action.runExperimental");
+    return t("action.runNow");
+  }
+
   function triggerLabel(trigger) {
     var s = typeof trigger === "string" ? trigger.trim().toLowerCase() : "";
     if (s === "schedule" || s === "scheduled") return t("trigger.schedule");
-    if (s === "manual") return t("trigger.manual");
+    if (s === "manual" || s === "manual_account") return t("trigger.manual");
     return t("trigger.other");
+  }
+
+  function pluginID() {
+    if (WB_SNAPSHOT && typeof WB_SNAPSHOT.plugin_id === "string" && WB_SNAPSHOT.plugin_id) {
+      return WB_SNAPSHOT.plugin_id;
+    }
+    return "workbuddy";
+  }
+
+  function declaredRoutePath(rest) {
+    return "/" + pluginID() + rest;
+  }
+
+  function detectPluginBridge() {
+    pluginRoutesReady = false;
+    pluginRouteMap = {};
+    if (!IS_EMBEDDED) return null;
+    var bridge = null;
+    try {
+      bridge = window.parent ? window.parent.__CPAMP_PLUGIN_HOST__ : null;
+    } catch (e) {
+      bridge = null;
+    }
+    if (!bridge || typeof bridge.request !== "function") return null;
+    var ctx = null;
+    try {
+      if (typeof bridge.getBridgeContext === "function") {
+        ctx = bridge.getBridgeContext(window);
+      }
+    } catch (e) {
+      ctx = null;
+    }
+    if (!ctx || typeof ctx !== "object") {
+      return bridge;
+    }
+    var caps = ctx.capabilities;
+    if (!Array.isArray(caps)) {
+      caps = bridge.capabilities;
+    }
+    var hasCap = false;
+    if (Array.isArray(caps)) {
+      for (var i = 0; i < caps.length; i++) {
+        if (caps[i] === "plugin-routes") {
+          hasCap = true;
+          break;
+        }
+      }
+    }
+    if (!hasCap) return bridge;
+    var routes = ctx.routes || ctx.managementRoutes;
+    if (!Array.isArray(routes)) {
+      routes = bridge.routes || bridge.managementRoutes;
+    }
+    // Route descriptors are either plain path strings (method-agnostic) or
+    // {method, path} objects (exact method + fullPath matching).
+    var map = {};
+    if (Array.isArray(routes)) {
+      for (var k = 0; k < routes.length; k++) {
+        var item = routes[k];
+        if (typeof item === "string" && item) {
+          map["* " + item] = true;
+        } else if (item && typeof item === "object" && typeof item.path === "string" && item.path) {
+          var method = (typeof item.method === "string" && item.method) ? item.method.trim().toUpperCase() : "";
+          map[(method || "*") + " " + item.path] = true;
+        }
+      }
+    }
+    if (Object.keys(map).length > 0) {
+      pluginRouteMap = map;
+      pluginRoutesReady = routeDeclared("GET", declaredRoutePath("/account/snapshot")) &&
+        routeDeclared("POST", declaredRoutePath("/account/skip-tasks")) &&
+        routeDeclared("POST", declaredRoutePath("/account/task"));
+    }
+    return bridge;
+  }
+
+  function routeDeclared(method, fullPath) {
+    var keys = Object.keys(pluginRouteMap);
+    if (keys.length === 0) return true;
+    var m = String(method || "").toUpperCase();
+    return !!(pluginRouteMap["* " + fullPath] || pluginRouteMap[m + " " + fullPath]);
+  }
+
+  function resolveAuthIndex(acct, hostAcct) {
+    return (acct && acct.auth_index) || (hostAcct && hostAcct.authIndex) || "";
+  }
+
+  function isAccountActive(acct, hostAcct, isRuntimeOnly, isDisabled) {
+    return !!(IS_EMBEDDED && hostContext && hostContext.channelToken && !isRuntimeOnly && !isDisabled && resolveAuthIndex(acct, hostAcct));
+  }
+
+  function callPluginRoute(method, path, body) {
+    if (!pluginRoutesReady) {
+      return Promise.reject(new Error("plugin routes unavailable"));
+    }
+    var bridge = null;
+    try {
+      bridge = window.parent ? window.parent.__CPAMP_PLUGIN_HOST__ : null;
+    } catch (e) {
+      bridge = null;
+    }
+    if (!bridge || typeof bridge.request !== "function") {
+      return Promise.reject(new Error("plugin bridge unavailable"));
+    }
+    var fullPath = declaredRoutePath(path);
+    if (!routeDeclared(method, fullPath)) {
+      return Promise.reject(new Error("route not declared: " + fullPath));
+    }
+    try {
+      if (body === undefined) {
+        return Promise.resolve(bridge.request(method, fullPath));
+      }
+      return Promise.resolve(bridge.request(method, fullPath, body));
+    } catch (err) {
+      return Promise.reject(err);
+    }
   }
 
   function postResize(force) {
@@ -1383,73 +1940,166 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     } catch (e) {}
   }
 
-  function postDrawerAction(payload) {
+  function postDrawerAction(payload, opts) {
     if (!IS_EMBEDDED || !HOST_ORIGIN) return;
     if (!hostContext || typeof hostContext.channelToken !== "string" || !hostContext.channelToken) return;
-    if (!hostContext.account || typeof hostContext.account.selectionKey !== "string" || !hostContext.account.selectionKey) return;
     if (!payload || typeof payload !== "object" || typeof payload.action !== "string" || !payload.action) return;
-    if (payload.action === "start-reauth" && hostContext.account.runtimeOnly === true) return;
+    var hasSelection = !!(hostContext.account && typeof hostContext.account.selectionKey === "string" && hostContext.account.selectionKey);
+    var optionalSelection = !!(opts && opts.optionalSelection);
+    if (!hasSelection && !optionalSelection) return;
+    if (payload.action === "start-reauth" && hostContext.account && hostContext.account.runtimeOnly === true) return;
 
     var msg = {
       type: "cpamp:plugin-action",
       channelToken: hostContext.channelToken,
-      selectionKey: hostContext.account.selectionKey,
       action: payload.action
     };
+    if (hasSelection) msg.selectionKey = hostContext.account.selectionKey;
+    var keys = Object.keys(payload);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (k === "action") continue;
+      msg[k] = payload[k];
+    }
     try {
       window.parent.postMessage(msg, HOST_ORIGIN);
     } catch (e) {}
   }
 
-  function render() {
-    applyStaticLocale();
+  function notifyToast(level, message) {
+    if (!message) return;
+    postDrawerAction({ action: "notify", level: level, message: message }, { optionalSelection: true });
+  }
 
-    var hostAcct = (hostContext && hostContext.account && typeof hostContext.account === "object") ? hostContext.account : null;
-    var snapAcct = matchSnapshotAccount(hostAcct);
-    var isRuntimeOnly = !!(hostAcct && hostAcct.runtimeOnly === true);
-    var hasActionChannel = !!(
-      IS_EMBEDDED &&
-      HOST_ORIGIN &&
-      hostContext &&
-      typeof hostContext.channelToken === "string" &&
-      hostContext.channelToken &&
-      hostAcct &&
-      typeof hostAcct.selectionKey === "string" &&
-      hostAcct.selectionKey
-    );
+  function setSnapshot(next) {
+    if (!next || typeof next !== "object") return;
+    WB_SNAPSHOT = next;
+    if (typeof window !== "undefined") {
+      window.WB_SNAPSHOT = next;
+    }
+    render();
+    scheduleResize(true);
+  }
 
-    var uidEl = document.getElementById("wb-val-uid");
-    var expiryEl = document.getElementById("wb-val-expiry");
-    var failRowEl = document.getElementById("wb-fail-row");
-    var failValEl = document.getElementById("wb-val-failures");
-    var disabledReasonEl = document.getElementById("wb-disabled-reason");
-    var runtimeNoticeEl = document.getElementById("wb-runtime-notice");
+  function accountActionErrorText(err) {
+    if (err && typeof err.message === "string" && err.message) {
+      return err.message;
+    }
+    if (err && typeof err.error === "string" && err.error) {
+      return err.error;
+    }
+    return t("toast.unknownError");
+  }
 
-    var acctRegion = inferRegion(snapAcct, hostAcct);
-    var isGlobal = acctRegion === "global";
-    var isDisabled = snapAcct ? !!snapAcct.disabled : !!(hostAcct && hostAcct.disabled);
-    var skipTasks = !!(snapAcct && snapAcct.skip_tasks);
+  function runResults(run) {
+    if (!run || typeof run !== "object") return [];
+    if (Array.isArray(run.results)) return run.results;
+    if (Array.isArray(run.account_results)) return run.account_results;
+    return [];
+  }
 
-    uidEl.textContent = (snapAcct && snapAcct.masked_uid) ? snapAcct.masked_uid : "—";
-    setUnixTime(expiryEl, snapAcct ? snapAcct.expires_at : 0, false);
+  function firstResultStatus(run) {
+    var results = runResults(run);
+    if (results.length > 0 && results[0] && typeof results[0].status === "string") {
+      return results[0].status;
+    }
+    return "";
+  }
 
-    var failures = (snapAcct && typeof snapAcct.consecutive_auth_failures === "number") ? snapAcct.consecutive_auth_failures : 0;
+  function runResultSummary(run) {
+    var status = firstResultStatus(run);
+    return status ? taskStatusLabel(status) : "";
+  }
+
+  function describeError(err) {
+    if (err && typeof err === "object") {
+      if (typeof err.error === "string" && err.error) return err.error;
+      if (typeof err.message === "string" && err.message) return err.message;
+    }
+    if (typeof err === "string" && err) return err;
+    return t("toast.unknownError");
+  }
+
+  function buildAccountKV(acct, hostAcct, isRuntimeOnly, isGlobal) {
+    var kv = document.getElementById("wb-account-kv");
+    clearChildren(kv);
+    if (!kv) return;
+
+    var uidRow = makeRow("field.uid");
+    uidRow.val.className = "wb-kv-val mono";
+    uidRow.val.textContent = (acct && acct.masked_uid) ? acct.masked_uid : "—";
+    kv.appendChild(uidRow.row);
+
+    var typeRow = makeRow("field.accountType");
+    typeRow.val.textContent = (acct && acct.is_enterprise) ? t("accountType.enterprise") : t("accountType.personal");
+    kv.appendChild(typeRow.row);
+
+    var expiryRow = makeRow("field.expiry");
+    var expiryWrap = document.createElement("span");
+    expiryWrap.className = "wb-kv-val-inline";
+    var expiresAt = (acct && typeof acct.expires_at === "number" && isFinite(acct.expires_at) && acct.expires_at > 0) ? acct.expires_at : 0;
+    if (expiresAt > 0) {
+      var expDate = new Date(expiresAt * 1000);
+      var nowMs = Date.now();
+      var expSpan = document.createElement("span");
+      expSpan.className = "mono";
+      setUnixTime(expSpan, expiresAt, false);
+      expiryWrap.appendChild(expSpan);
+      var diffMs = expDate.getTime() - nowMs;
+      if (diffMs <= 0) {
+        expiryWrap.appendChild(makeBadge(t("expiry.expired"), "err"));
+      } else {
+        var hint = document.createElement("span");
+        hint.className = "wb-kv-hint";
+        if (diffMs >= 86400000) {
+          hint.textContent = tpl("expiry.daysLeft", { n: Math.floor(diffMs / 86400000) });
+        } else if (diffMs >= 3600000) {
+          hint.textContent = tpl("expiry.hoursLeft", { n: Math.floor(diffMs / 3600000) });
+        } else {
+          hint.textContent = tpl("expiry.minutesLeft", { n: Math.max(1, Math.floor(diffMs / 60000)) });
+        }
+        expiryWrap.appendChild(hint);
+      }
+    } else {
+      expiryWrap.textContent = "—";
+    }
+    expiryRow.val.appendChild(expiryWrap);
+    kv.appendChild(expiryRow.row);
+
+    var refreshRow = makeRow("field.lastRefreshed");
+    var refreshVal = document.createElement("span");
+    refreshVal.className = "mono";
+    setUnixTime(refreshVal, acct ? acct.last_refresh_at : 0, false);
+    refreshRow.val.appendChild(refreshVal);
+    kv.appendChild(refreshRow.row);
+
+    var failures = (acct && typeof acct.consecutive_auth_failures === "number") ? acct.consecutive_auth_failures : 0;
     if (failures > 0) {
-      failRowEl.hidden = false;
-      failValEl.textContent = String(failures);
-    } else {
-      failRowEl.hidden = true;
-      failValEl.textContent = "0";
+      var failRow = makeRow("field.authFailures");
+      failRow.val.appendChild(makeBadge(String(failures), "warn"));
+      kv.appendChild(failRow.row);
     }
 
-    if (snapAcct && snapAcct.disabled_reason) {
-      disabledReasonEl.hidden = false;
-      disabledReasonEl.textContent = t("field.disabledReason") + ": " + snapAcct.disabled_reason;
-    } else {
-      disabledReasonEl.hidden = true;
-      disabledReasonEl.textContent = "";
+    var isDisabled = acct ? !!acct.disabled : !!(hostAcct && hostAcct.disabled);
+    if (isDisabled) {
+      var disRow = makeRow("field.disabledStatus");
+      var autoDisabled = !!(acct && acct.disabled_by === "scheduler_auth");
+      var disText = autoDisabled ? t("disabled.auto") : t("disabled.manual");
+      var disWrap = document.createElement("span");
+      disWrap.className = "wb-kv-val-inline";
+      disWrap.appendChild(makeBadge(disText, autoDisabled ? "warn" : "err"));
+      var reason = (acct && acct.disabled_reason) ? acct.disabled_reason : "";
+      if (reason) {
+        var reasonEl = document.createElement("span");
+        reasonEl.className = "wb-kv-hint";
+        reasonEl.textContent = t("field.disabledReason") + ": " + reason;
+        disWrap.appendChild(reasonEl);
+      }
+      disRow.val.appendChild(disWrap);
+      kv.appendChild(disRow.row);
     }
 
+    var runtimeNoticeEl = document.getElementById("wb-runtime-notice");
     if (isRuntimeOnly) {
       runtimeNoticeEl.hidden = false;
       runtimeNoticeEl.textContent = t("runtime.notice");
@@ -1457,71 +2107,127 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       runtimeNoticeEl.hidden = true;
       runtimeNoticeEl.textContent = "";
     }
+  }
 
-    var btnRefresh = document.getElementById("wb-btn-refresh");
-    var btnReauth = document.getElementById("wb-btn-reauth");
-    btnRefresh.disabled = !hasActionChannel;
-    if (isRuntimeOnly) {
-      btnReauth.hidden = true;
-      btnReauth.disabled = true;
-    } else {
-      btnReauth.hidden = false;
-      btnReauth.disabled = !hasActionChannel;
+  function renderGrowth(acct, isGlobal) {
+    var section = document.getElementById("wb-growth-section");
+    var enterpriseEl = document.getElementById("wb-growth-enterprise");
+    var kv = document.getElementById("wb-growth-kv");
+    clearChildren(kv);
+    if (isGlobal) {
+      section.hidden = true;
+      enterpriseEl.hidden = true;
+      return;
     }
+    section.hidden = false;
+    var isEnterprise = !!(acct && acct.is_enterprise);
+    enterpriseEl.hidden = !isEnterprise;
+    if (isEnterprise) {
+      return;
+    }
+    var g = (acct && acct.growth && typeof acct.growth === "object") ? acct.growth : null;
 
-    var remEl = document.getElementById("wb-credits-remaining");
-    var totEl = document.getElementById("wb-credits-total");
-    var pkgEl = document.getElementById("wb-active-packages");
-    var updEl = document.getElementById("wb-balance-updated");
-    var creditsNoteEl = document.getElementById("wb-credits-note");
-
-    if (snapAcct && (typeof snapAcct.credits_remaining === "number" || typeof snapAcct.credits_total === "number")) {
-      remEl.textContent = formatCredits(snapAcct.credits_remaining);
-      totEl.textContent = formatCredits(snapAcct.credits_total);
-      pkgEl.textContent = String(typeof snapAcct.active_packages === "number" ? snapAcct.active_packages : 0);
-      if (snapAcct.balance_updated_at) {
-        setRFC3339Time(updEl, snapAcct.balance_updated_at, false);
+    var checkinRow = makeRow("growth.checkin");
+    var checkinWrap = document.createElement("span");
+    checkinWrap.className = "wb-kv-val-inline";
+    if (g) {
+      if (g.checked_in_today) {
+        checkinWrap.appendChild(makeBadge(t("growth.checkedIn"), "ok"));
+      } else if (g.checked_in_date) {
+        checkinWrap.appendChild(makeBadge(t("growth.notCheckedIn"), "muted"));
       } else {
-        updEl.textContent = "—";
-        updEl.removeAttribute("title");
+        checkinWrap.appendChild(makeBadge(t("growth.notSynced"), "muted"));
       }
-      creditsNoteEl.hidden = true;
-      creditsNoteEl.textContent = "";
     } else {
-      remEl.textContent = "—";
-      totEl.textContent = "—";
-      pkgEl.textContent = "—";
-      updEl.textContent = "—";
-      updEl.removeAttribute("title");
-      if (isRuntimeOnly) {
-        creditsNoteEl.hidden = false;
-        creditsNoteEl.textContent = t("credits.runtime");
-      } else if (hostAcct) {
-        creditsNoteEl.hidden = false;
-        creditsNoteEl.textContent = t("credits.notCached");
-      } else {
-        creditsNoteEl.hidden = true;
-        creditsNoteEl.textContent = "";
+      checkinWrap.appendChild(makeBadge(t("growth.notSynced"), "muted"));
+    }
+    checkinRow.val.appendChild(checkinWrap);
+    kv.appendChild(checkinRow.row);
+
+    var streakRow = makeRow("growth.streak");
+    var streakWrap = document.createElement("span");
+    streakWrap.className = "wb-kv-val-inline";
+    var hasStreak = !!(g && typeof g.streak_days === "number" && isFinite(g.streak_days));
+    var hasMakeup = !!(g && typeof g.makeup_cards === "number" && isFinite(g.makeup_cards));
+    if (hasStreak || hasMakeup) {
+      if (hasStreak) {
+        var sd = g.streak_days;
+        var streakText = (sd === 1) ? t("growth.streakDaysOne") : tpl("growth.streakDays", { n: sd });
+        var streakEl = document.createElement("span");
+        streakEl.textContent = streakText;
+        streakWrap.appendChild(streakEl);
+      }
+      if (hasMakeup) {
+        var mk = document.createElement("span");
+        mk.className = "wb-kv-hint";
+        mk.textContent = tpl("growth.makeupCards", { n: g.makeup_cards });
+        streakWrap.appendChild(mk);
+      }
+    } else {
+      streakWrap.textContent = "—";
+    }
+    streakRow.val.appendChild(streakWrap);
+    kv.appendChild(streakRow.row);
+
+    var travelRow = makeRow("growth.travel");
+    var travelWrap = document.createElement("span");
+    travelWrap.className = "wb-kv-val-inline";
+    var travelStatus = g && typeof g.travel_status === "string" ? g.travel_status.trim().toLowerCase() : "";
+    if (!travelStatus) {
+      travelWrap.appendChild(makeBadge("—", "muted"));
+    } else {
+      var variant = "muted";
+      var text = "—";
+      if (travelStatus === "traveling") { variant = "info"; text = t("growth.travel.traveling"); }
+      else if (travelStatus === "claimed") {
+        variant = "ok";
+        if (g && typeof g.travel_reward === "number" && isFinite(g.travel_reward) && g.travel_reward > 0) {
+          text = tpl("growth.travel.claimed", { n: formatCredits(g.travel_reward) });
+        } else {
+          text = t("growth.travel.claimedNoAmount");
+        }
+      }
+      else if (travelStatus === "adopted") { variant = "ok"; text = t("growth.travel.adopted"); }
+      else if (travelStatus === "departed") { variant = "ok"; text = t("growth.travel.departed"); }
+      else if (travelStatus === "no_active_buddy") { variant = "muted"; text = t("growth.travel.no_active_buddy"); }
+      else if (travelStatus === "idle") { variant = "muted"; text = t("growth.travel.idle"); }
+      else { text = t("growth.travel.unknown"); }
+      travelWrap.appendChild(makeBadge(text, variant));
+      if (g && typeof g.travel_location === "string" && g.travel_location) {
+        var loc = document.createElement("span");
+        loc.className = "wb-kv-hint";
+        loc.textContent = tpl("growth.location", { n: g.travel_location });
+        travelWrap.appendChild(loc);
       }
     }
+    travelRow.val.appendChild(travelWrap);
+    kv.appendChild(travelRow.row);
 
-    var schedBadge = document.getElementById("wb-scheduler-badge");
-    if (WB_SNAPSHOT && WB_SNAPSHOT.scheduler_running) {
-      schedBadge.className = "cpamp-badge cpamp-badge-success";
-      schedBadge.textContent = t("scheduler.running");
-    } else if (WB_SNAPSHOT && WB_SNAPSHOT.scheduler_enabled) {
-      schedBadge.className = "cpamp-badge cpamp-badge-warning";
-      schedBadge.textContent = t("scheduler.idle");
-    } else {
-      schedBadge.className = "cpamp-badge";
-      schedBadge.textContent = t("scheduler.disabled");
+    if (g && typeof g.reward_summary === "string" && g.reward_summary) {
+      var rewardRow = makeRow("growth.rewards");
+      rewardRow.val.textContent = g.reward_summary;
+      kv.appendChild(rewardRow.row);
     }
+  }
 
+  function lastRunStatusVariant(status) {
+    var s = typeof status === "string" ? status.toLowerCase() : "";
+    if (!s) return "muted";
+    if (outcomeVariant(s) === "ok") return "ok";
+    if (outcomeVariant(s) === "err") return "err";
+    if (outcomeVariant(s) === "warn") return "warn";
+    if (s.indexOf("skipped") === 0) return "muted";
+    return "info";
+  }
+
+  function renderSchedule(acct, hostAcct, isGlobal, isRuntimeOnly, isDisabled, skipTasks, bridge) {
+    var currentAuth = resolveAuthIndex(acct, hostAcct);
     var scheduleBody = document.getElementById("wb-schedule-body");
     clearChildren(scheduleBody);
+
     var nextRuns = (WB_SNAPSHOT && WB_SNAPSHOT.next_runs && typeof WB_SNAPSHOT.next_runs === "object") ? WB_SNAPSHOT.next_runs : {};
     var canonicalNextRuns = {};
-    var taskOrder = ["checkin", "keepalive", "activity", "travel"];
+    var taskOrder = ["checkin", "keepalive", "activity"];
     var nextRunKeys = Object.keys(nextRuns);
     for (var nk = 0; nk < nextRunKeys.length; nk++) {
       var rawKey = nextRunKeys[nk];
@@ -1530,10 +2236,24 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       if (!Object.prototype.hasOwnProperty.call(canonicalNextRuns, normalizedKey)) {
         canonicalNextRuns[normalizedKey] = nextRuns[rawKey];
       }
-      if (taskOrder.indexOf(normalizedKey) === -1) {
-        taskOrder.push(normalizedKey);
+    }
+    var experimentalEnabled = !!(WB_SNAPSHOT && WB_SNAPSHOT.experimental_enabled);
+    var hasExperimentalNext = Object.prototype.hasOwnProperty.call(canonicalNextRuns, "experimental");
+    if (!isGlobal) {
+      taskOrder.push("travel");
+      if (experimentalEnabled || hasExperimentalNext) {
+        taskOrder.push("experimental");
       }
     }
+    for (var extra = 0; extra < nextRunKeys.length; extra++) {
+      var ek = normTask(nextRunKeys[extra]);
+      if (!ek || taskOrder.indexOf(ek) !== -1 || (isGlobal && taskHiddenForGlobal(ek))) continue;
+      if (ek === "experimental" && !experimentalEnabled && !hasExperimentalNext) continue;
+      taskOrder.push(ek);
+    }
+
+    var lastTaskAt = (acct && acct.last_task_at && typeof acct.last_task_at === "object") ? acct.last_task_at : {};
+    var lastTaskStatus = (acct && acct.last_task_status && typeof acct.last_task_status === "object") ? acct.last_task_status : {};
 
     for (var ti = 0; ti < taskOrder.length; ti++) {
       var taskName = taskOrder[ti];
@@ -1542,16 +2262,47 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       var taskSkipped = isDisabled || isRuntimeOnly || (skipTasks && taskName !== "keepalive");
 
       var tr = document.createElement("tr");
-      var tdName = document.createElement("td");
-      tdName.textContent = taskLabel(taskName, isGlobal);
+      var tdTask = document.createElement("td");
+      tdTask.textContent = taskLabel(taskName, isGlobal);
+
+      var tdLast = document.createElement("td");
+      var lastAtRaw = lastTaskAt[taskName];
+      var lastAt = parseRFC3339(lastAtRaw);
+      if (lastAt) {
+        var stack = document.createElement("span");
+        stack.className = "wb-cell-stack";
+        var timeEl = document.createElement("span");
+        timeEl.className = "mono";
+        setRFC3339Time(timeEl, lastAtRaw, false);
+        stack.appendChild(timeEl);
+        var statusText = lastTaskStatus[taskName];
+        if (statusText) {
+          var dotLine = document.createElement("span");
+          dotLine.className = "wb-dot-line";
+          var dot = document.createElement("span");
+          var dv = lastRunStatusVariant(statusText);
+          dot.className = "wb-dot" + (dv === "ok" ? " wb-dot-ok" : dv === "err" ? " wb-dot-err" : dv === "warn" ? " wb-dot-warn" : "");
+          var statusLabel = document.createElement("span");
+          statusLabel.className = "wb-cell-note";
+          statusLabel.textContent = taskStatusLabel(statusText);
+          dotLine.appendChild(dot);
+          dotLine.appendChild(statusLabel);
+          stack.appendChild(dotLine);
+        }
+        tdLast.appendChild(stack);
+      } else {
+        tdLast.textContent = "—";
+      }
 
       var tdNext = document.createElement("td");
       tdNext.className = "mono";
-      if (taskSkipped) {
+      if (taskSkipped || !nextIso) {
         tdNext.textContent = "—";
         tdNext.removeAttribute("title");
       } else {
-        setNextRunTime(tdNext, nextIso);
+        var nextInfo = formatNextRun(nextIso);
+        tdNext.textContent = nextInfo.text;
+        if (nextInfo.title) tdNext.setAttribute("title", nextInfo.title);
       }
 
       var tdStatus = document.createElement("td");
@@ -1578,30 +2329,122 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
       }
       tdStatus.appendChild(makeBadge(badgeText, badgeVariant));
 
-      tr.appendChild(tdName);
+      var tdAction = document.createElement("td");
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cpamp-btn cpamp-btn-secondary cpamp-btn-sm wb-task-run";
+      btn.setAttribute("data-task", taskName);
+      var isRunningThis = runningTask === taskName && runningTaskAuth === currentAuth;
+      var anyRunning = !!runningTask;
+      var canRun = !!bridge && pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly, isDisabled) && !(skipTasks && taskName !== "keepalive") && !anyRunning;
+      btn.disabled = !canRun;
+      btn.textContent = isRunningThis ? t("action.running") : taskActionLabel(taskName, isGlobal);
+      (function (name) {
+        btn.addEventListener("click", function () {
+          runAccountTask(name, isGlobal);
+        });
+      })(taskName);
+      tdAction.appendChild(btn);
+
+      tr.appendChild(tdTask);
+      tr.appendChild(tdLast);
       tr.appendChild(tdNext);
       tr.appendChild(tdStatus);
+      tr.appendChild(tdAction);
       scheduleBody.appendChild(tr);
     }
+  }
 
+  function runAccountTask(taskName, isGlobal) {
+    if (runningTask) return;
+    var hostAcct = (hostContext && hostContext.account && typeof hostContext.account === "object") ? hostContext.account : null;
+    var snapAcct = matchSnapshotAccount(hostAcct);
+    var authIndex = (snapAcct && snapAcct.auth_index) || (hostAcct && hostAcct.authIndex) || "";
+    if (!authIndex) {
+      notifyToast("error", t("toast.unknownError"));
+      return;
+    }
+    var startSelectionKey = (hostContext && hostContext.account && hostContext.account.selectionKey) || "";
+    runningTask = taskName;
+    runningTaskAuth = authIndex;
+    try {
+      render();
+    } catch (e) {
+      runningTask = null;
+      runningTaskAuth = "";
+      notifyToast("error", tpl("toast.task.err", { task: taskLabel(taskName, isGlobal), message: describeError(e) }));
+      return;
+    }
+    function finishTask() {
+      runningTask = null;
+      runningTaskAuth = "";
+    }
+    callPluginRoute("POST", "/account/task", { auth_index: authIndex, task: taskName }).then(function (resp) {
+      finishTask();
+      if (resp && resp.snapshot) {
+        setSnapshot(resp.snapshot);
+      } else {
+        render();
+        callPluginRoute("GET", "/account/snapshot").then(function (fresh) {
+          if (fresh) setSnapshot(fresh);
+        }).catch(function () {});
+      }
+      var run = resp && resp.run ? resp.run : null;
+      var summary = runResultSummary(run);
+      var label = taskLabel(taskName, isGlobal);
+      var firstStatus = firstResultStatus(run);
+      var statusVariant = outcomeVariant(firstStatus);
+      var hasFailure = run && typeof run.failed === "number" && run.failed > 0 && !(run.succeeded > 0);
+      var hasSkip = run && typeof run.skipped === "number" && run.skipped > 0 && !(run.succeeded > 0);
+      if (summary) {
+        var level = (hasFailure || statusVariant === "err") ? "error"
+          : (hasSkip || statusVariant === "warn") ? "warning" : "success";
+        var key = level === "error" ? "toast.task.err" : (level === "warning" ? "toast.task.warn" : "toast.task.ok");
+        if (key === "toast.task.err") {
+          var failMsg = "";
+          var results = runResults(run);
+          if (results.length > 0 && results[0] && typeof results[0].message === "string") failMsg = results[0].message;
+          var errText = (run && typeof run.error === "string" && run.error) ? run.error : (failMsg || summary);
+          notifyToast(level, tpl(key, { task: label, message: errText }));
+        } else {
+          notifyToast(level, tpl(key, { task: label, result: summary }));
+        }
+      } else {
+        notifyToast("success", tpl("toast.task.noResult", { task: label }));
+      }
+      var sameAccount = !!(hostContext && hostContext.account && hostContext.account.selectionKey === startSelectionKey);
+      if (sameAccount && (taskName === "checkin" || taskName === "keepalive" || taskName === "travel")) {
+        postDrawerAction({ action: "refresh-account" });
+      }
+      scheduleResize(true);
+    }).catch(function (err) {
+      finishTask();
+      render();
+      notifyToast("error", tpl("toast.task.err", { task: taskLabel(taskName, isGlobal), message: describeError(err) }));
+      scheduleResize(true);
+    });
+  }
+
+  function renderHistory(acct, hostAcct, isGlobal, acctRegion) {
     var historyBody = document.getElementById("wb-history-body");
     var historyWrap = document.getElementById("wb-history-wrap");
     var historyEmpty = document.getElementById("wb-history-empty");
+    var historyCount = document.getElementById("wb-history-count");
     clearChildren(historyBody);
 
-    var targetIdx = (snapAcct && snapAcct.auth_index) || (hostAcct && hostAcct.authIndex) || "";
-    var targetLabel = (snapAcct && snapAcct.label) || (hostAcct && hostAcct.accountLabel) || "";
+    var targetIdx = (acct && acct.auth_index) || (hostAcct && hostAcct.authIndex) || "";
+    var targetLabel = (acct && acct.label) || (hostAcct && hostAcct.accountLabel) || "";
     var historyRuns = (WB_SNAPSHOT && Array.isArray(WB_SNAPSHOT.history)) ? WB_SNAPSHOT.history : [];
     var matchedCount = 0;
 
-    if (hostAcct || snapAcct) {
-      for (var hi = 0; hi < historyRuns.length && matchedCount < 12; hi++) {
+    if (hostAcct || acct) {
+      for (var hi = 0; hi < historyRuns.length && matchedCount < 8; hi++) {
         var run = historyRuns[hi];
         if (!run) continue;
         var runTask = normTask(run.task);
         if (isGlobal && taskHiddenForGlobal(runTask)) continue;
         if (!Array.isArray(run.results)) continue;
-        for (var ri = 0; ri < run.results.length && matchedCount < 12; ri++) {
+        for (var ri = 0; ri < run.results.length && matchedCount < 8; ri++) {
           var res = run.results[ri];
           if (!res) continue;
           var idxMatch = !!(targetIdx && res.auth_index && res.auth_index === targetIdx);
@@ -1625,7 +2468,11 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
 
           var hOutcome = document.createElement("td");
           hOutcome.appendChild(makeBadge(outcomeLabel(res.status), outcomeVariant(res.status)));
-          var detailMsg = res.message || run.error || "";
+          var detailMsg = res.message || "";
+          if (!detailMsg && res.reward_credit) {
+            detailMsg = "+" + formatCredits(Number(res.reward_credit)) + " credits";
+          }
+          if (!detailMsg) detailMsg = run.error || "";
           if (detailMsg) {
             var hMsg = document.createElement("div");
             hMsg.className = "wb-cell-note";
@@ -1647,14 +2494,171 @@ var WB_SNAPSHOT = {{.SnapshotJS}};
     }
     historyEmpty.hidden = matchedCount > 0;
     historyWrap.hidden = matchedCount === 0;
+    if (matchedCount > 0) {
+      historyCount.hidden = false;
+      historyCount.textContent = tpl("count.runs", { n: matchedCount });
+    } else {
+      historyCount.hidden = true;
+      historyCount.textContent = "";
+    }
   }
 
-  document.getElementById("wb-btn-refresh").addEventListener("click", function () {
-    postDrawerAction({ action: "refresh-account" });
+  function renderBanner(acct, isGlobal, bridge) {
+    var banner = document.getElementById("wb-expiring-banner");
+    var textEl = document.getElementById("wb-expiring-text");
+    var btn = document.getElementById("wb-btn-quota");
+    var unlimited = !!(acct && acct.unlimited);
+    var expiringSoon = (acct && typeof acct.expiring_soon === "number" && isFinite(acct.expiring_soon)) ? acct.expiring_soon : 0;
+    if (!acct || unlimited || expiringSoon <= 0) {
+      banner.hidden = true;
+      textEl.textContent = "";
+      btn.disabled = true;
+      return;
+    }
+    banner.hidden = false;
+    var dateRaw = acct.earliest_expiry;
+    var dateObj = parseRFC3339(dateRaw);
+    var dateText = dateObj ? formatLocalDate(dateObj) : "";
+    if (dateText) {
+      textEl.textContent = tpl("banner.expiring", { n: formatCredits(expiringSoon), date: dateText });
+    } else {
+      textEl.textContent = tpl("banner.expiringNoDate", { n: formatCredits(expiringSoon) });
+    }
+    var hasActionChannel = !!(
+      IS_EMBEDDED &&
+      HOST_ORIGIN &&
+      hostContext &&
+      typeof hostContext.channelToken === "string" &&
+      hostContext.channelToken &&
+      hostContext.account &&
+      typeof hostContext.account.selectionKey === "string" &&
+      hostContext.account.selectionKey
+    );
+    btn.disabled = !hasActionChannel;
+  }
+
+  function renderSkipToggle(acct, hostAcct, isRuntimeOnly, isDisabled, bridge) {
+    var toggle = document.getElementById("wb-skip-toggle");
+    if (!toggle) return;
+    var skipTasks = !!(acct && acct.skip_tasks);
+    var currentAuth = resolveAuthIndex(acct, hostAcct);
+    var pendingThis = !!pendingSkipAuth && pendingSkipAuth === currentAuth;
+    var canToggle = !!bridge && pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly, isDisabled) && !pendingSkipAuth;
+    toggle.disabled = !canToggle;
+    // Only suppress the checked sync while THIS account's save is in flight;
+    // switching accounts must show the newly selected account's real state.
+    if (pendingThis) {
+      return;
+    }
+    toggle.checked = skipTasks;
+    if (canToggle) {
+      toggle.removeAttribute("title");
+    } else {
+      toggle.setAttribute("title", t("skip.disabledTooltip"));
+    }
+  }
+
+  function render() {
+    applyStaticLocale();
+    var bridge = detectPluginBridge();
+
+    var hostAcct = (hostContext && hostContext.account && typeof hostContext.account === "object") ? hostContext.account : null;
+    var snapAcct = matchSnapshotAccount(hostAcct);
+    var isRuntimeOnly = !!(hostAcct && hostAcct.runtimeOnly === true);
+    var hasActionChannel = !!(
+      IS_EMBEDDED &&
+      HOST_ORIGIN &&
+      hostContext &&
+      typeof hostContext.channelToken === "string" &&
+      hostContext.channelToken &&
+      hostAcct &&
+      typeof hostAcct.selectionKey === "string" &&
+      hostAcct.selectionKey
+    );
+
+    var acctRegion = inferRegion(snapAcct, hostAcct);
+    var isGlobal = acctRegion === "global";
+    var isDisabled = snapAcct ? !!snapAcct.disabled : !!(hostAcct && hostAcct.disabled);
+    var skipTasks = !!(snapAcct && snapAcct.skip_tasks);
+    root.setAttribute("data-wb-account-region", acctRegion || "unknown");
+    root.setAttribute("data-wb-account-disabled", isDisabled ? "1" : "0");
+
+    buildAccountKV(snapAcct, hostAcct, isRuntimeOnly, isGlobal);
+
+    var btnReauth = document.getElementById("wb-btn-reauth");
+    if (isRuntimeOnly) {
+      btnReauth.hidden = true;
+      btnReauth.disabled = true;
+    } else {
+      btnReauth.hidden = false;
+      btnReauth.disabled = !hasActionChannel;
+    }
+
+    renderSkipToggle(snapAcct, hostAcct, isRuntimeOnly, isDisabled, bridge);
+    renderBanner(snapAcct, isGlobal, bridge);
+    renderGrowth(snapAcct, isGlobal);
+
+    var schedBadge = document.getElementById("wb-scheduler-badge");
+    if (WB_SNAPSHOT && WB_SNAPSHOT.scheduler_running) {
+      schedBadge.className = "cpamp-badge cpamp-badge-success";
+      schedBadge.textContent = t("scheduler.running");
+    } else if (WB_SNAPSHOT && WB_SNAPSHOT.scheduler_enabled) {
+      schedBadge.className = "cpamp-badge cpamp-badge-warning";
+      schedBadge.textContent = t("scheduler.idle");
+    } else {
+      schedBadge.className = "cpamp-badge";
+      schedBadge.textContent = t("scheduler.disabled");
+    }
+
+    renderSchedule(snapAcct, hostAcct, isGlobal, isRuntimeOnly, isDisabled, skipTasks, bridge);
+    renderHistory(snapAcct, hostAcct, isGlobal, acctRegion);
+  }
+
+  document.getElementById("wb-btn-quota").addEventListener("click", function () {
+    postDrawerAction({ action: "open-tab", tab: "quota" });
   });
+
   document.getElementById("wb-btn-reauth").addEventListener("click", function () {
     if (hostContext && hostContext.account && hostContext.account.runtimeOnly === true) return;
     postDrawerAction({ action: "start-reauth" });
+  });
+
+  document.getElementById("wb-skip-toggle").addEventListener("change", function (ev) {
+    var toggle = ev && ev.target ? ev.target : document.getElementById("wb-skip-toggle");
+    if (!toggle || pendingSkipAuth) return;
+    var bridge = detectPluginBridge();
+    if (!bridge || !pluginRoutesReady) {
+      render();
+      return;
+    }
+    var hostAcct = (hostContext && hostContext.account && typeof hostContext.account === "object") ? hostContext.account : null;
+    var snapAcct = matchSnapshotAccount(hostAcct);
+    var authIndex = resolveAuthIndex(snapAcct, hostAcct);
+    if (!authIndex) {
+      render();
+      return;
+    }
+    var nextVal = !!toggle.checked;
+    pendingSkipAuth = authIndex;
+    toggle.disabled = true;
+    callPluginRoute("POST", "/account/skip-tasks", { auth_index: authIndex, skip_tasks: nextVal }).then(function (resp) {
+      pendingSkipAuth = "";
+      if (resp && resp.snapshot) {
+        setSnapshot(resp.snapshot);
+      } else {
+        render();
+        callPluginRoute("GET", "/account/snapshot").then(function (fresh) {
+          if (fresh) setSnapshot(fresh);
+        }).catch(function () {});
+      }
+      notifyToast("success", nextVal ? t("skip.savedOn") : t("skip.savedOff"));
+      scheduleResize(true);
+    }).catch(function (err) {
+      pendingSkipAuth = "";
+      render();
+      notifyToast("error", t("skip.failed") + " " + describeError(err));
+      scheduleResize(true);
+    });
   });
 
   var initialLang = normLocale(root.getAttribute("lang") || "") || "en";

@@ -486,18 +486,28 @@ func TestRPCIdentifiersModelsExecutorQuotaManagement(t *testing.T) {
 	if abiErr != nil {
 		t.Fatalf("management.register failed: %+v", abiErr)
 	}
-	if len(mgmtReg.Routes) != 9 || len(mgmtReg.Resources) != 2 {
+	if len(mgmtReg.Routes) != 12 || len(mgmtReg.Resources) != 2 {
 		t.Fatalf("unexpected management.register: routes=%d resources=%d", len(mgmtReg.Routes), len(mgmtReg.Resources))
 	}
 	foundManifestRoute := false
+	seenRoute := make(map[string]bool, len(mgmtReg.Routes))
 	for _, route := range mgmtReg.Routes {
+		seenRoute[route.Method+" "+route.Path] = true
 		if route.Method == http.MethodGet && route.Path == "/v0/management/cpamp-ext/wb-custom/manifest" {
 			foundManifestRoute = true
-			break
 		}
 	}
 	if !foundManifestRoute {
 		t.Fatalf("management.register missing manifest route: %+v", mgmtReg.Routes)
+	}
+	for _, want := range []string{
+		"GET /wb-custom/account/snapshot",
+		"POST /wb-custom/account/skip-tasks",
+		"POST /wb-custom/account/task",
+	} {
+		if !seenRoute[want] {
+			t.Fatalf("management.register missing route %q: %+v", want, mgmtReg.Routes)
+		}
 	}
 	resourceMenus := map[string]string{}
 	for _, res := range mgmtReg.Resources {
@@ -928,5 +938,287 @@ func TestRPCQuotaExhaustionObserverWiresSchedulerRecovery(t *testing.T) {
 	indices := rt.Scheduler().QuotaExhaustedIndices()
 	if len(indices) != 1 || indices[0] != cred.FileName() {
 		t.Fatalf("quota exhausted indices = %v, want [%s]", indices, cred.FileName())
+	}
+}
+
+func TestRPCAccountSnapshotSkipTasksAndAccountTaskEndpoints(t *testing.T) {
+	host := newFakeHost()
+	now := time.Now()
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	cnCred := authstore.Credential{
+		Type:         region.ProviderCN,
+		Realm:        string(region.RegionCN),
+		AccessToken:  "at-cn-secret",
+		UID:          "uid-cn-acct",
+		Nickname:     "CN-Acct",
+		EnterpriseID: "ent-acct",
+		DisabledBy:   authstore.DisabledByUser,
+		ExpiresAt:    farExpiry,
+	}
+	glCred := authstore.Credential{
+		Type:        region.ProviderGlobal,
+		Realm:       string(region.RegionGlobal),
+		AccessToken: "at-gl-secret",
+		UID:         "uid-gl-acct",
+		Nickname:    "GL-Acct",
+		ExpiresAt:   farExpiry,
+	}
+	cnRaw, _ := authstore.Marshal(cnCred)
+	glRaw, _ := authstore.Marshal(glCred)
+	host.authFiles = []pluginapi.HostAuthFileEntry{
+		{ID: cnCred.FileName(), AuthIndex: "idx-cn-acct", Name: cnCred.FileName(), Provider: region.ProviderCN, Type: region.ProviderCN},
+		{ID: glCred.FileName(), AuthIndex: "idx-gl-acct", Name: glCred.FileName(), Provider: region.ProviderGlobal, Type: region.ProviderGlobal},
+	}
+	host.authPayloads["idx-cn-acct"] = cnRaw
+	host.authPayloads["idx-gl-acct"] = glRaw
+
+	host.httpHandler = func(method, rawURL string, headers http.Header, body []byte) (int, http.Header, []byte) {
+		switch {
+		case strings.Contains(rawURL, "get-user-resource"):
+			return http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, []byte(`{"code":0,"msg":"ok","data":{"Response":{"Data":{"TotalDosage":100,"Accounts":[{"PackageName":"Monthly","CycleEndTime":"2026-12-31 23:59:59","CapacitySize":100,"CapacityRemain":75,"CapacityUsed":25,"CapacityUnit":"credits"},{"PackageName":"Older","CycleEndTime":"2027-01-15 00:00:00","CapacitySize":50,"CapacityRemain":10,"CapacityUsed":40,"CapacityUnit":"credits"}]}}}}`)
+		case strings.Contains(rawURL, "daily-checkin"):
+			return http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, []byte(`{"code":0,"msg":"ok"}`)
+		default:
+			return http.StatusNotFound, http.Header{}, []byte(`{"code":404,"msg":"not found"}`)
+		}
+	}
+
+	rt := wbplugin.New(hostclient.New(host))
+	defer rt.Shutdown()
+
+	_, abiErr := callRPC[map[string]any](t, rt, pluginabi.MethodPluginRegister, map[string]any{
+		"config_yaml": []byte("enabled: true\nscheduler_enabled: false\n"),
+	})
+	if abiErr != nil {
+		t.Fatalf("register failed: %+v", abiErr)
+	}
+
+	type snapshotAccount struct {
+		AuthIndex        string            `json:"auth_index"`
+		Region           string            `json:"region"`
+		IsEnterprise     bool              `json:"is_enterprise"`
+		DisabledBy       string            `json:"disabled_by"`
+		SkipTasks        bool              `json:"skip_tasks"`
+		LastTaskAt       map[string]string `json:"last_task_at"`
+		LastTaskStatus   map[string]string `json:"last_task_status"`
+		CreditsRemaining *float64          `json:"credits_remaining"`
+		EarliestExpiry   *time.Time        `json:"earliest_expiry"`
+		Growth           *struct {
+			CheckedInDate  string     `json:"checked_in_date"`
+			CheckedInToday bool       `json:"checked_in_today"`
+			StreakDays     *int       `json:"streak_days"`
+			TravelStatus   string     `json:"travel_status"`
+			UpdatedAt      *time.Time `json:"updated_at"`
+		} `json:"growth"`
+	}
+	type snapshotResp struct {
+		Accounts []snapshotAccount `json:"accounts"`
+	}
+	getSnapshot := func() snapshotResp {
+		t.Helper()
+		resp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
+			"Method": http.MethodGet,
+			"Path":   "/v0/management/workbuddy/account/snapshot",
+		})
+		if abiErr != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("account snapshot failed: status=%d err=%+v body=%s", resp.StatusCode, abiErr, string(resp.Body))
+		}
+		var out snapshotResp
+		if err := json.Unmarshal(resp.Body, &out); err != nil {
+			t.Fatalf("decode account snapshot: %v body=%s", err, string(resp.Body))
+		}
+		return out
+	}
+
+	// 1. Snapshot returns enriched accounts; growth omitted for Global.
+	snap := getSnapshot()
+	if len(snap.Accounts) != 2 {
+		t.Fatalf("snapshot accounts = %d, want 2: %+v", len(snap.Accounts), snap.Accounts)
+	}
+	snapByAuth := map[string]snapshotAccount{}
+	for _, a := range snap.Accounts {
+		snapByAuth[a.AuthIndex] = a
+	}
+	cnSnap := snapByAuth["idx-cn-acct"]
+	if !cnSnap.IsEnterprise || cnSnap.DisabledBy != authstore.DisabledByUser {
+		t.Fatalf("CN enrichment mismatch: %+v", cnSnap)
+	}
+	if cnSnap.CreditsRemaining == nil || cnSnap.EarliestExpiry == nil {
+		t.Fatalf("CN balance/EarliestExpiry missing: %+v", cnSnap)
+	}
+	if glSnap := snapByAuth["idx-gl-acct"]; glSnap.Growth != nil {
+		t.Fatalf("Global snapshot must omit growth: %+v", glSnap.Growth)
+	}
+
+	// 2. skip-tasks toggles persisted auth file and returns ok/account/snapshot.
+	skipResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
+		"Method": http.MethodPost,
+		"Path":   "/v0/management/workbuddy/account/skip-tasks",
+		"Body":   []byte(`{"auth_index":"idx-cn-acct","skip_tasks":true}`),
+	})
+	if abiErr != nil || skipResp.StatusCode != http.StatusOK {
+		t.Fatalf("skip-tasks failed: status=%d err=%+v body=%s", skipResp.StatusCode, abiErr, string(skipResp.Body))
+	}
+	var skipOut struct {
+		OK       bool            `json:"ok"`
+		Account  snapshotAccount `json:"account"`
+		Snapshot snapshotResp    `json:"snapshot"`
+	}
+	if err := json.Unmarshal(skipResp.Body, &skipOut); err != nil {
+		t.Fatalf("decode skip-tasks: %v body=%s", err, string(skipResp.Body))
+	}
+	if !skipOut.OK || !skipOut.Account.SkipTasks || skipOut.Account.AuthIndex != "idx-cn-acct" {
+		t.Fatalf("unexpected skip-tasks response: %+v", skipOut)
+	}
+	if len(skipOut.Snapshot.Accounts) != 2 {
+		t.Fatalf("skip-tasks snapshot accounts = %d, want 2", len(skipOut.Snapshot.Accounts))
+	}
+	host.mu.Lock()
+	saved := host.savedFiles[cnCred.FileName()]
+	host.mu.Unlock()
+	if len(saved) == 0 {
+		t.Fatalf("skip-tasks did not persist %s", cnCred.FileName())
+	}
+	persisted, handled, parseErr := authstore.Parse(saved, region.ProviderCN)
+	if parseErr != nil || !handled || !persisted.SkipTasks {
+		t.Fatalf("persisted credential missing skip_tasks: handled=%v err=%v", handled, parseErr)
+	}
+
+	// 3. account/task triggers single account checkin and returns ok/run/snapshot.
+	taskResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
+		"Method": http.MethodPost,
+		"Path":   "/v0/management/workbuddy/account/task",
+		"Body":   []byte(`{"auth_index":"idx-cn-acct","task":"keepalive"}`),
+	})
+	if abiErr != nil || taskResp.StatusCode != http.StatusOK {
+		t.Fatalf("account/task failed: status=%d err=%+v body=%s", taskResp.StatusCode, abiErr, string(taskResp.Body))
+	}
+	var taskOut struct {
+		OK  bool `json:"ok"`
+		Run struct {
+			Task    string `json:"task"`
+			Trigger string `json:"trigger"`
+		} `json:"run"`
+		Snapshot snapshotResp `json:"snapshot"`
+	}
+	if err := json.Unmarshal(taskResp.Body, &taskOut); err != nil {
+		t.Fatalf("decode account/task: %v body=%s", err, string(taskResp.Body))
+	}
+	if !taskOut.OK || taskOut.Run.Task != "keepalive" || taskOut.Run.Trigger != "manual_account" {
+		t.Fatalf("unexpected account/task response: %+v", taskOut)
+	}
+	if len(taskOut.Snapshot.Accounts) != 2 {
+		t.Fatalf("account/task snapshot accounts = %d, want 2", len(taskOut.Snapshot.Accounts))
+	}
+
+	// 4. Trigger checkin via account/task to populate CN growth.
+	checkinResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
+		"Method": http.MethodPost,
+		"Path":   "/v0/management/workbuddy/account/task",
+		"Body":   []byte(`{"auth_index":"idx-cn-acct","task":"checkin"}`),
+	})
+	if abiErr != nil || checkinResp.StatusCode != http.StatusOK {
+		t.Fatalf("account/task checkin failed: status=%d err=%+v body=%s", checkinResp.StatusCode, abiErr, string(checkinResp.Body))
+	}
+	after := getSnapshot()
+	for _, a := range after.Accounts {
+		if a.AuthIndex != "idx-cn-acct" {
+			continue
+		}
+		if a.Growth == nil || a.Growth.CheckedInDate == "" || !a.Growth.CheckedInToday {
+			t.Fatalf("CN growth missing after checkin: %+v", a.Growth)
+		}
+		if a.LastTaskAt["checkin"] == "" || a.LastTaskStatus["checkin"] != "checked_in" {
+			t.Fatalf("CN last task metadata missing: at=%v status=%v", a.LastTaskAt, a.LastTaskStatus)
+		}
+	}
+
+	// 5. Error cases: 400 empty auth_index, 400 unknown task, 404 unknown account,
+	//    403 experimental disabled, 503 stopped.
+	post := func(path, body string) pluginapi.ManagementResponse {
+		t.Helper()
+		resp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
+			"Method": http.MethodPost,
+			"Path":   path,
+			"Body":   []byte(body),
+		})
+		if abiErr != nil {
+			t.Fatalf("management.handle %s failed: %+v", path, abiErr)
+		}
+		return resp
+	}
+	if resp := post("/v0/management/workbuddy/account/skip-tasks", `{"auth_index":"","skip_tasks":true}`); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty auth_index status = %d, want 400 (body=%s)", resp.StatusCode, string(resp.Body))
+	}
+	if resp := post("/v0/management/workbuddy/account/task", `{"auth_index":"idx-cn-acct","task":"bogus"}`); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unknown task status = %d, want 400 (body=%s)", resp.StatusCode, string(resp.Body))
+	}
+	if resp := post("/v0/management/workbuddy/account/task", `{"auth_index":"idx-nope","task":"checkin"}`); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown account status = %d, want 404 (body=%s)", resp.StatusCode, string(resp.Body))
+	}
+	if resp := post("/v0/management/workbuddy/account/task", `{"auth_index":"idx-cn-acct","task":"experimental"}`); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("experimental disabled status = %d, want 403 (body=%s)", resp.StatusCode, string(resp.Body))
+	}
+
+	if resp := post("/v0/management/workbuddy/account/skip-tasks", `{"auth_index":"idx-cn-acct"}`); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing skip_tasks status = %d, want 400 (body=%s)", resp.StatusCode, string(resp.Body))
+	}
+	if resp := post("/v0/management/workbuddy/account/skip-tasks", `{"auth_index":"idx-cn-acct","skip_tasks":true}}`); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed trailing brace status = %d, want 400 (body=%s)", resp.StatusCode, string(resp.Body))
+	}
+
+	// 6. 409 busy propagates from a real in-flight single-account run through
+	//    the RPC layer. The handler blocks until release is closed.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	blockingHost := newFakeHost()
+	blockingHost.authFiles = host.authFiles
+	blockingHost.authPayloads = host.authPayloads
+	blockingHost.httpHandler = func(method, rawURL string, headers http.Header, body []byte) (int, http.Header, []byte) {
+		if strings.Contains(rawURL, "daily-checkin") {
+			enterOnce.Do(func() { close(entered) })
+			<-release
+			return http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, []byte(`{"code":0,"msg":"ok"}`)
+		}
+		return http.StatusNotFound, http.Header{}, []byte(`{"code":404,"msg":"not found"}`)
+	}
+	blockingRT := wbplugin.New(hostclient.New(blockingHost))
+	defer blockingRT.Shutdown()
+	if _, abiErr := callRPC[map[string]any](t, blockingRT, pluginabi.MethodPluginRegister, map[string]any{
+		"config_yaml": []byte("enabled: true\nscheduler_enabled: false\n"),
+	}); abiErr != nil {
+		t.Fatalf("blocking register failed: %+v", abiErr)
+	}
+	busyDone := make(chan int, 1)
+	go func() {
+		resp, _ := callRPC[pluginapi.ManagementResponse](t, blockingRT, pluginabi.MethodManagementHandle, map[string]any{
+			"Method": http.MethodPost,
+			"Path":   "/v0/management/workbuddy/account/task",
+			"Body":   []byte(`{"auth_index":"idx-cn-acct","task":"checkin"}`),
+		})
+		busyDone <- resp.StatusCode
+	}()
+	<-entered
+	busyResp, _ := callRPC[pluginapi.ManagementResponse](t, blockingRT, pluginabi.MethodManagementHandle, map[string]any{
+		"Method": http.MethodPost,
+		"Path":   "/v0/management/workbuddy/account/task",
+		"Body":   []byte(`{"auth_index":"idx-cn-acct","task":"checkin"}`),
+	})
+	close(release)
+	if busyResp.StatusCode != http.StatusConflict {
+		t.Fatalf("busy account/task status = %d, want 409 (body=%s)", busyResp.StatusCode, string(busyResp.Body))
+	}
+	if got := <-busyDone; got != http.StatusOK {
+		t.Fatalf("first in-flight account/task status = %d, want 200", got)
+	}
+
+	rt.Shutdown()
+	if resp := post("/v0/management/workbuddy/account/skip-tasks", `{"auth_index":"idx-cn-acct","skip_tasks":false}`); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("stopped skip-tasks status = %d, want 503 (body=%s)", resp.StatusCode, string(resp.Body))
+	}
+	if resp := post("/v0/management/workbuddy/account/task", `{"auth_index":"idx-cn-acct","task":"checkin"}`); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("stopped account/task status = %d, want 503 (body=%s)", resp.StatusCode, string(resp.Body))
 	}
 }

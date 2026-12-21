@@ -3203,3 +3203,502 @@ func TestCheckin429NotRetriedAndBalanceRefreshedAfterBusinessFailure(t *testing.
 		t.Fatal("balance must be populated after business failure")
 	}
 }
+
+// --- Account snapshot enrichment, skip-tasks toggle, and single-account triggers ---
+
+func TestAccountsEnrichedFieldsAndEarliestExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	cn := cnCred("uid-cn-enriched", farExpiry)
+	cn.DisabledBy = authstore.DisabledBySchedulerAuth
+	authHost.addCredential("idx-cn-enriched", "", cn, nil)
+	gl := globalCred("uid-gl-enriched", farExpiry)
+	gl.DisabledBy = authstore.DisabledByUser
+	authHost.addCredential("idx-gl-enriched", "", gl, nil)
+
+	expiry := time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC)
+	balances := &fakeBalanceFetcher{
+		fn: func(_ context.Context, cred authstore.Credential) (BalanceSnapshot, error) {
+			return BalanceSnapshot{
+				Remaining:      42,
+				Total:          100,
+				ActivePackages: 1,
+				EarliestExpiry: expiry,
+				FetchedAt:      now,
+			}, nil
+		},
+	}
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, _ pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"msg":"ok"}`)}, nil
+		},
+	}
+
+	sched := New(authHost, httpClient, &fakeRefresher{}, balances, &fakeLogger{}, config.Default())
+	sched.SetClock(func() time.Time { return now })
+	if _, err := sched.TriggerNow(context.Background(), TaskCheckin); err != nil {
+		t.Fatalf("TriggerNow(checkin): %v", err)
+	}
+
+	snaps := sched.Accounts(context.Background())
+	if len(snaps) != 2 {
+		t.Fatalf("Accounts() = %d, want 2", len(snaps))
+	}
+	byKey := make(map[string]AccountSnapshot, len(snaps))
+	for _, snap := range snaps {
+		byKey[snap.AccountKey] = snap
+	}
+	cnSnap, ok := byKey["workbuddy-cn:uid-cn-enriched"]
+	if !ok {
+		t.Fatalf("missing CN snapshot: %+v", byKey)
+	}
+	if !cnSnap.IsEnterprise || cnSnap.DisabledBy != authstore.DisabledBySchedulerAuth {
+		t.Fatalf("CN enrichment mismatch: %+v", cnSnap)
+	}
+	if cnSnap.Balance == nil || !cnSnap.Balance.EarliestExpiry.Equal(expiry) {
+		t.Fatalf("CN EarliestExpiry not carried: %+v", cnSnap.Balance)
+	}
+	if cnSnap.Growth == nil || cnSnap.Growth.CheckedInDate != cstDay(now) {
+		t.Fatalf("CN growth missing checked_in_date: %+v", cnSnap.Growth)
+	}
+	if len(cnSnap.LastTaskAt) == 0 || cnSnap.LastTaskStatus[TaskCheckin] != "checked_in" {
+		t.Fatalf("CN last task metadata missing: at=%v status=%v", cnSnap.LastTaskAt, cnSnap.LastTaskStatus)
+	}
+	if !cnSnap.LastTaskAt[TaskCheckin].Equal(now) {
+		t.Fatalf("CN last_task_at = %v, want %v", cnSnap.LastTaskAt[TaskCheckin], now)
+	}
+
+	glSnap, ok := byKey["workbuddy-global:uid-gl-enriched"]
+	if !ok {
+		t.Fatalf("missing Global snapshot: %+v", byKey)
+	}
+	if glSnap.IsEnterprise {
+		t.Fatal("Global snapshot must not be enterprise")
+	}
+	if glSnap.DisabledBy != authstore.DisabledByUser {
+		t.Fatalf("Global DisabledBy = %q", glSnap.DisabledBy)
+	}
+	if glSnap.Growth != nil {
+		t.Fatalf("Global snapshot must omit growth: %+v", glSnap.Growth)
+	}
+}
+
+func TestSetAccountSkipTasksSuccessPersistAndErrors(t *testing.T) {
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn-skip", "", cnCred("uid-cn-skip", farExpiry), nil)
+	authHost.addCredential("idx-cn-other", "", cnCred("uid-cn-other", farExpiry), nil)
+	// Runtime-only credential: listed as WorkBuddy but with an unparseable
+	// payload (no writable credential fields), rejected as read-only.
+	authHost.addCredential("idx-ro", "runtime-only.json", cnCred("uid-cn-ro", farExpiry), nil)
+	authHost.mu.Lock()
+	authHost.payload["idx-ro"] = []byte(`{}`)
+	authHost.mu.Unlock()
+
+	sched := New(authHost, &fakeHTTPClient{}, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	sched.SetClock(func() time.Time { return now })
+
+	// Success: toggles skip_tasks, persists, returns updated snapshot.
+	snap, err := sched.SetAccountSkipTasks(context.Background(), "idx-cn-skip", true)
+	if err != nil {
+		t.Fatalf("SetAccountSkipTasks(true): %v", err)
+	}
+	if !snap.SkipTasks {
+		t.Fatalf("returned snapshot SkipTasks = false, want true")
+	}
+	if snap.AuthIndex != "idx-cn-skip" || snap.AccountKey != "workbuddy-cn:uid-cn-skip" {
+		t.Fatalf("returned snapshot identity mismatch: %+v", snap)
+	}
+	saves := authHost.savedCalls()
+	if len(saves) != 1 {
+		t.Fatalf("expected 1 persisted save, got %d", len(saves))
+	}
+	persisted, handled, parseErr := authstore.Parse(saves[0].Raw, region.ProviderCN)
+	if parseErr != nil || !handled || !persisted.SkipTasks {
+		t.Fatalf("persisted credential SkipTasks not true: handled=%v err=%v cred=%+v", handled, parseErr, persisted)
+	}
+	// Other account untouched.
+	other, _ := sched.SetAccountSkipTasks(context.Background(), "idx-cn-other", false)
+	if other.SkipTasks {
+		t.Fatal("other account skip_tasks unexpectedly true")
+	}
+	if got := len(authHost.savedCalls()); got != 2 {
+		t.Fatalf("expected 2 saves after second toggle, got %d", got)
+	}
+
+	// Toggle back off persists false.
+	snapOff, err := sched.SetAccountSkipTasks(context.Background(), "idx-cn-skip", false)
+	if err != nil || snapOff.SkipTasks {
+		t.Fatalf("SetAccountSkipTasks(false): snap=%+v err=%v", snapOff, err)
+	}
+	saves = authHost.savedCalls()
+	persisted, _, _ = authstore.Parse(saves[len(saves)-1].Raw, region.ProviderCN)
+	if persisted.SkipTasks {
+		t.Fatal("persisted SkipTasks not cleared")
+	}
+
+	// Not found: unknown auth_index and empty auth_index.
+	if _, err := sched.SetAccountSkipTasks(context.Background(), "idx-missing", true); !errors.Is(err, ErrAccountNotFound) {
+		t.Fatalf("unknown auth_index err = %v, want ErrAccountNotFound", err)
+	}
+	if _, err := sched.SetAccountSkipTasks(context.Background(), "  ", true); !errors.Is(err, ErrAccountNotFound) {
+		t.Fatalf("empty auth_index err = %v, want ErrAccountNotFound", err)
+	}
+
+	// Read-only runtime credential (unparseable payload).
+	if _, err := sched.SetAccountSkipTasks(context.Background(), "idx-ro", true); !errors.Is(err, ErrAccountReadOnly) {
+		t.Fatalf("runtime-only err = %v, want ErrAccountReadOnly", err)
+	}
+
+	// Runtime-only host entry with no backing file and no AuthGet payload must
+	// be rejected as read-only (400) instead of not-found (404), and must never
+	// synthesize a new physical auth file.
+	savesBefore := len(authHost.savedCalls())
+	authHost.mu.Lock()
+	authHost.entries = append(authHost.entries, pluginapi.HostAuthFileEntry{
+		ID:          "idx-runtime-only-id",
+		AuthIndex:   "idx-runtime-only",
+		Name:        "runtime-memory-session",
+		Type:        region.ProviderCN,
+		Provider:    region.ProviderCN,
+		RuntimeOnly: true,
+	})
+	delete(authHost.payload, "idx-runtime-only")
+	authHost.mu.Unlock()
+	if _, err := sched.SetAccountSkipTasks(context.Background(), "idx-runtime-only", true); !errors.Is(err, ErrAccountReadOnly) {
+		t.Fatalf("runtime-only entry err = %v, want ErrAccountReadOnly", err)
+	}
+	if got := len(authHost.savedCalls()); got != savesBefore {
+		t.Fatalf("runtime-only entry must not persist, saves %d -> %d", savesBefore, got)
+	}
+
+	// Runtime-only flag on an enumerated credential is also read-only even when
+	// its in-memory payload parses.
+	authHost.addCredential("idx-ro-flagged", "file-named-but-runtime.json", cnCred("uid-cn-ro-flagged", farExpiry), nil)
+	authHost.mu.Lock()
+	for i := range authHost.entries {
+		if authHost.entries[i].AuthIndex == "idx-ro-flagged" {
+			authHost.entries[i].RuntimeOnly = true
+		}
+	}
+	if rt, ok := authHost.runtime["idx-ro-flagged"]; ok {
+		rt.RuntimeOnly = true
+		authHost.runtime["idx-ro-flagged"] = rt
+	}
+	authHost.mu.Unlock()
+	savesBefore = len(authHost.savedCalls())
+	if _, err := sched.SetAccountSkipTasks(context.Background(), "idx-ro-flagged", true); !errors.Is(err, ErrAccountReadOnly) {
+		t.Fatalf("runtime-only flagged err = %v, want ErrAccountReadOnly", err)
+	}
+	if got := len(authHost.savedCalls()); got != savesBefore {
+		t.Fatalf("runtime-only flagged credential must not persist, saves %d -> %d", savesBefore, got)
+	}
+
+	// Stopped scheduler.
+	if err := sched.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if _, err := sched.SetAccountSkipTasks(context.Background(), "idx-cn-skip", true); !errors.Is(err, ErrSchedulerStopped) {
+		t.Fatalf("stopped err = %v, want ErrSchedulerStopped", err)
+	}
+}
+
+func TestTriggerAccountTaskSingleAccountCheckinAndErrors(t *testing.T) {
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn-one", "", cnCred("uid-cn-one", farExpiry), nil)
+	authHost.addCredential("idx-cn-two", "", cnCred("uid-cn-two", farExpiry), nil)
+	authHost.addCredential("idx-gl-one", "", globalCred("uid-gl-one", farExpiry), nil)
+
+	var cnHits atomic.Int32
+	var glHits atomic.Int32
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if req.Headers.Get("X-User-Id") == "uid-gl-one" {
+				glHits.Add(1)
+				return pluginapi.HTTPResponse{StatusCode: 500}, nil
+			}
+			cnHits.Add(1)
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"msg":"ok"}`)}, nil
+		},
+	}
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	sched.SetClock(func() time.Time { return now })
+
+	// CN single-account checkin runs only that account.
+	rec, err := sched.TriggerAccountTask(context.Background(), "idx-cn-one", TaskCheckin)
+	if err != nil {
+		t.Fatalf("TriggerAccountTask(cn checkin): %v", err)
+	}
+	if rec.Trigger != "manual_account" || rec.TotalAccounts != 1 || len(rec.Results) != 1 {
+		t.Fatalf("unexpected record shape: %+v", rec)
+	}
+	if rec.Task != TaskCheckin || rec.SlotKey != "" {
+		t.Fatalf("unexpected task/slot: task=%q slot=%q", rec.Task, rec.SlotKey)
+	}
+	if rec.Results[0].AccountKey != "workbuddy-cn:uid-cn-one" || rec.Results[0].Status != "checked_in" {
+		t.Fatalf("unexpected result: %+v", rec.Results[0])
+	}
+	if rec.Succeeded != 1 || rec.Skipped != 0 || rec.Failed != 0 {
+		t.Fatalf("unexpected counters: ok=%d skip=%d fail=%d", rec.Succeeded, rec.Skipped, rec.Failed)
+	}
+	if cnHits.Load() != 1 {
+		t.Fatalf("CN checkin hits = %d, want 1", cnHits.Load())
+	}
+
+	// Global single-account checkin: skipped_global, no checkin HTTP call.
+	recGl, err := sched.TriggerAccountTask(context.Background(), "idx-gl-one", TaskCheckin)
+	if err != nil {
+		t.Fatalf("TriggerAccountTask(global checkin): %v", err)
+	}
+	if len(recGl.Results) != 1 || recGl.Results[0].Status != "skipped_global" {
+		t.Fatalf("unexpected global result: %+v", recGl.Results)
+	}
+	if recGl.Skipped != 1 || recGl.Succeeded != 0 {
+		t.Fatalf("unexpected global counters: ok=%d skip=%d fail=%d", recGl.Succeeded, recGl.Skipped, recGl.Failed)
+	}
+	if glHits.Load() != 0 {
+		t.Fatalf("Global checkin HTTP hits = %d, want 0", glHits.Load())
+	}
+
+	// Growth is populated for CN (checked_in_date) and omitted for Global.
+	snaps := sched.Accounts(context.Background())
+	byKey := make(map[string]AccountSnapshot, len(snaps))
+	for _, s := range snaps {
+		byKey[s.AccountKey] = s
+	}
+	if g := byKey["workbuddy-cn:uid-cn-one"].Growth; g == nil || g.CheckedInDate != cstDay(now) {
+		t.Fatalf("CN growth missing checked_in_date: %+v", g)
+	}
+	if byKey["workbuddy-cn:uid-cn-two"].Growth != nil {
+		t.Fatalf("untouched CN account should have nil growth: %+v", byKey["workbuddy-cn:uid-cn-two"].Growth)
+	}
+	if byKey["workbuddy-global:uid-gl-one"].Growth != nil {
+		t.Fatalf("Global account must omit growth: %+v", byKey["workbuddy-global:uid-gl-one"].Growth)
+	}
+
+	// Unknown kind.
+	if _, err := sched.TriggerAccountTask(context.Background(), "idx-cn-one", TaskKind("bogus")); !errors.Is(err, ErrUnknownTask) {
+		t.Fatalf("unknown kind err = %v, want ErrUnknownTask", err)
+	}
+	// Empty auth_index -> not found.
+	if _, err := sched.TriggerAccountTask(context.Background(), "", TaskCheckin); !errors.Is(err, ErrAccountNotFound) {
+		t.Fatalf("empty auth_index err = %v, want ErrAccountNotFound", err)
+	}
+	// Unknown account.
+	if _, err := sched.TriggerAccountTask(context.Background(), "idx-nope", TaskCheckin); !errors.Is(err, ErrAccountNotFound) {
+		t.Fatalf("unknown account err = %v, want ErrAccountNotFound", err)
+	}
+	// Experimental disabled by default.
+	if _, err := sched.TriggerAccountTask(context.Background(), "idx-cn-one", TaskExperimental); !errors.Is(err, ErrExperimentalDisabled) {
+		t.Fatalf("experimental disabled err = %v, want ErrExperimentalDisabled", err)
+	}
+
+	// Stopped.
+	if err := sched.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if _, err := sched.TriggerAccountTask(context.Background(), "idx-cn-one", TaskCheckin); !errors.Is(err, ErrSchedulerStopped) {
+		t.Fatalf("stopped err = %v, want ErrSchedulerStopped", err)
+	}
+}
+
+func TestTriggerAccountTaskBusyAndActiveTasksDrainOnShutdown(t *testing.T) {
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn-busy", "", cnCred("uid-cn-busy", farExpiry), nil)
+	authHost.addCredential("idx-cn-other", "", cnCred("uid-cn-other", farExpiry), nil)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	httpClient := &fakeHTTPClient{
+		handler: func(ctx context.Context, _ pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+			select {
+			case <-ctx.Done():
+				return pluginapi.HTTPResponse{}, ctx.Err()
+			default:
+			}
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"msg":"ok"}`)}, nil
+		},
+	}
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	sched.SetClock(func() time.Time { return now })
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := sched.TriggerAccountTask(context.Background(), "idx-cn-busy", TaskCheckin)
+		done <- err
+	}()
+	<-entered
+
+	// Same kind on a different account is busy while the global kind lock is held.
+	if _, err := sched.TriggerAccountTask(context.Background(), "idx-cn-other", TaskCheckin); !errors.Is(err, ErrTaskBusy) {
+		t.Fatalf("overlapping account task err = %v, want ErrTaskBusy", err)
+	}
+	// Same kind via TriggerNow is also busy.
+	if _, err := sched.TriggerNow(context.Background(), TaskCheckin); !errors.Is(err, ErrTaskBusy) {
+		t.Fatalf("overlapping TriggerNow err = %v, want ErrTaskBusy", err)
+	}
+	// A different kind is allowed and records its own per-account lock.
+	if rec, err := sched.TriggerAccountTask(context.Background(), "idx-cn-other", TaskKeepalive); err != nil {
+		t.Fatalf("different kind on other account failed: %v (rec=%+v)", err, rec)
+	}
+
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("first TriggerAccountTask failed: %v", err)
+	}
+
+	// Verify activeTasks drains via Shutdown even with a long-running in-flight run.
+	entered2 := make(chan struct{})
+	release2 := make(chan struct{})
+	var once2 sync.Once
+	httpClient2 := &fakeHTTPClient{
+		handler: func(ctx context.Context, _ pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			once2.Do(func() {
+				close(entered2)
+				<-release2
+			})
+			<-ctx.Done()
+			return pluginapi.HTTPResponse{}, ctx.Err()
+		},
+	}
+	sched2 := New(authHost, httpClient2, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	sched2.SetClock(func() time.Time { return now })
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := sched2.TriggerAccountTask(context.Background(), "idx-cn-busy", TaskCheckin)
+		done2 <- err
+	}()
+	<-entered2
+
+	shutdownDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		shutdownDone <- sched2.Shutdown(ctx)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("Shutdown returned before active account task drained: %v", err)
+	default:
+	}
+	close(release2)
+	if err := <-shutdownDone; err != nil {
+		t.Fatalf("Shutdown did not drain activeTasks: %v", err)
+	}
+	if err := <-done2; err == nil {
+		t.Fatal("expected cancelled in-flight account task after Shutdown")
+	}
+}
+
+func TestTriggerAccountTaskTravelAndActivityGrowth(t *testing.T) {
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	authHost := newFakeAuthHost()
+	authHost.addCredential("idx-cn-growth", "", cnCred("uid-cn-growth", farExpiry), nil)
+
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			switch {
+			case strings.Contains(req.URL, "/activity/growth/streak"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"streak":{"days":12},"makeup_cards":{"balance":2,"max":3}}}`)}, nil
+			case strings.Contains(req.URL, "/buddy/travel/status"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"status":"idle"}}`)}, nil
+			case strings.Contains(req.URL, "/buddy/travel/depart"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"msg":"ok"}`)}, nil
+			default:
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"msg":"ok"}`)}, nil
+			}
+		},
+	}
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	sched.SetClock(func() time.Time { return now })
+	// Suppress the activity report spacing sleep.
+	sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
+	// Short-circuit the streak reward chain network calls with a claimed marker.
+	sched.markRewardClaimedToday("uid-cn-growth")
+
+	// A keepalive run that is not due must not materialize an empty growth object.
+	if _, err := sched.TriggerAccountTask(context.Background(), "idx-cn-growth", TaskKeepalive); err != nil {
+		t.Fatalf("keepalive: %v", err)
+	}
+	pre := sched.Accounts(context.Background())
+	if len(pre) != 1 || pre[0].Growth != nil {
+		t.Fatalf("keepalive must not materialize growth: %+v", pre)
+	}
+
+	if rec, err := sched.TriggerAccountTask(context.Background(), "idx-cn-growth", TaskActivity); err != nil {
+		t.Fatalf("activity: %v (rec=%+v)", err, rec)
+	} else if len(rec.Results) != 1 || rec.Results[0].Status != "reported" {
+		t.Fatalf("unexpected activity result: %+v", rec.Results)
+	}
+
+	recTravel, err := sched.TriggerAccountTask(context.Background(), "idx-cn-growth", TaskTravel)
+	if err != nil {
+		t.Fatalf("travel: %v", err)
+	}
+	if recTravel.Results[0].Status != "departed" {
+		t.Fatalf("travel status = %q, want departed", recTravel.Results[0].Status)
+	}
+
+	snaps := sched.Accounts(context.Background())
+	if len(snaps) != 1 || snaps[0].Growth == nil {
+		t.Fatalf("growth not populated: %+v", snaps)
+	}
+	g := snaps[0].Growth
+	if g.StreakDays == nil || *g.StreakDays != 12 {
+		t.Fatalf("streak_days = %v, want 12", g.StreakDays)
+	}
+	if g.MakeupCards == nil || *g.MakeupCards != 2 {
+		t.Fatalf("makeup_cards = %v, want 2", g.MakeupCards)
+	}
+	if g.TravelStatus != "departed" || g.TravelLocation != "4" {
+		t.Fatalf("travel growth = %+v", g)
+	}
+	if !g.UpdatedAt.Equal(now) {
+		t.Fatalf("growth updated_at = %v, want %v", g.UpdatedAt, now)
+	}
+
+	// While the buddy is traveling the raw status is skipped_traveling; the
+	// growth cache must normalize it to traveling and drop the stale location.
+	travelingClient := &fakeHTTPClient{
+		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.Contains(req.URL, "/buddy/travel/status") {
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"status":"traveling"}}`)}, nil
+			}
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"msg":"ok"}`)}, nil
+		},
+	}
+	schedTraveling := New(authHost, travelingClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	schedTraveling.SetClock(func() time.Time { return now })
+	recTrav, err := schedTraveling.TriggerAccountTask(context.Background(), "idx-cn-growth", TaskTravel)
+	if err != nil {
+		t.Fatalf("traveling run: %v", err)
+	}
+	if recTrav.Results[0].Status != "skipped_traveling" {
+		t.Fatalf("traveling run status = %q, want skipped_traveling", recTrav.Results[0].Status)
+	}
+	snaps = schedTraveling.Accounts(context.Background())
+	if len(snaps) != 1 || snaps[0].Growth == nil {
+		t.Fatalf("traveling growth missing: %+v", snaps)
+	}
+	if snaps[0].Growth.TravelStatus != "traveling" || snaps[0].Growth.TravelLocation != "" || snaps[0].Growth.TravelReward != nil {
+		t.Fatalf("traveling growth = %+v, want traveling with no stale location/reward", snaps[0].Growth)
+	}
+}

@@ -3,9 +3,11 @@
 package management
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -26,6 +28,9 @@ const (
 	defaultHistoryLimit    = 50
 	minHistoryLimit        = 1
 	maxHistoryLimit        = 200
+	// maxAccountActionBodyBytes bounds the JSON request bodies accepted by the
+	// single-account management mutation routes.
+	maxAccountActionBodyBytes = 8 * 1024
 )
 
 // Sentinel errors returned by Backend.TriggerTask so the HTTP layer can map
@@ -43,6 +48,12 @@ var (
 	// ErrSchedulerStopped indicates the scheduler is stopped/quiescing and
 	// cannot run tasks. It maps to HTTP 503.
 	ErrSchedulerStopped = errors.New("management: scheduler stopped")
+	// ErrAccountNotFound indicates the requested auth_index is not known to the
+	// backend. It maps to HTTP 404.
+	ErrAccountNotFound = errors.New("management: account not found")
+	// ErrAccountReadOnly indicates the account is a runtime-only session that
+	// cannot be mutated. It maps to HTTP 400.
+	ErrAccountReadOnly = errors.New("management: account is read-only")
 )
 
 // Task names accepted by TriggerTask and the manual-run management routes.
@@ -57,21 +68,46 @@ const (
 // AccountView describes a single discovered WorkBuddy account for management
 // JSON responses. Raw tokens are never represented here.
 type AccountView struct {
-	AuthIndex               string     `json:"auth_index"`
-	FileName                string     `json:"file_name"`
-	Provider                string     `json:"provider"`
-	Region                  string     `json:"region"`
-	MaskedUID               string     `json:"masked_uid"`
-	Label                   string     `json:"label"`
-	Disabled                bool       `json:"disabled"`
-	DisabledReason          string     `json:"disabled_reason,omitempty"`
-	SkipTasks               bool       `json:"skip_tasks,omitempty"`
-	ExpiresAt               int64      `json:"expires_at,omitempty"`
-	ConsecutiveAuthFailures int        `json:"consecutive_auth_failures,omitempty"`
-	CreditsRemaining        *float64   `json:"credits_remaining,omitempty"`
-	CreditsTotal            *float64   `json:"credits_total,omitempty"`
-	ActivePackages          int        `json:"active_packages,omitempty"`
-	BalanceUpdatedAt        *time.Time `json:"balance_updated_at,omitempty"`
+	AuthIndex               string               `json:"auth_index"`
+	FileName                string               `json:"file_name"`
+	Provider                string               `json:"provider"`
+	Region                  string               `json:"region"`
+	MaskedUID               string               `json:"masked_uid"`
+	Label                   string               `json:"label"`
+	Disabled                bool                 `json:"disabled"`
+	DisabledReason          string               `json:"disabled_reason,omitempty"`
+	SkipTasks               bool                 `json:"skip_tasks,omitempty"`
+	ExpiresAt               int64                `json:"expires_at,omitempty"`
+	ConsecutiveAuthFailures int                  `json:"consecutive_auth_failures,omitempty"`
+	CreditsRemaining        *float64             `json:"credits_remaining,omitempty"`
+	CreditsTotal            *float64             `json:"credits_total,omitempty"`
+	ActivePackages          int                  `json:"active_packages,omitempty"`
+	BalanceUpdatedAt        *time.Time           `json:"balance_updated_at,omitempty"`
+	IsEnterprise            bool                 `json:"is_enterprise,omitempty"`
+	DisabledBy              string               `json:"disabled_by,omitempty"`
+	LastRefreshAt           int64                `json:"last_refresh_at,omitempty"`
+	ExpiringSoon            float64              `json:"expiring_soon,omitempty"`
+	EarliestExpiry          *time.Time           `json:"earliest_expiry,omitempty"`
+	Unlimited               bool                 `json:"unlimited,omitempty"`
+	LastTaskAt              map[string]time.Time `json:"last_task_at,omitempty"`
+	LastTaskStatus          map[string]string    `json:"last_task_status,omitempty"`
+	// Growth is the CN-only cached growth/travel summary; it is strictly nil
+	// for Global accounts.
+	Growth *AccountGrowthView `json:"growth,omitempty"`
+}
+
+// AccountGrowthView is the non-secret CN growth and buddy travel summary for
+// a single account. Global accounts never populate it.
+type AccountGrowthView struct {
+	CheckedInToday bool       `json:"checked_in_today,omitempty"`
+	CheckedInDate  string     `json:"checked_in_date,omitempty"`
+	StreakDays     *int       `json:"streak_days,omitempty"`
+	MakeupCards    *int       `json:"makeup_cards,omitempty"`
+	RewardSummary  string     `json:"reward_summary,omitempty"`
+	TravelStatus   string     `json:"travel_status,omitempty"`
+	TravelReward   *float64   `json:"travel_reward,omitempty"`
+	TravelLocation string     `json:"travel_location,omitempty"`
+	UpdatedAt      *time.Time `json:"updated_at,omitempty"`
 }
 
 // AccountTaskResult records the outcome of one account within a task run.
@@ -124,6 +160,8 @@ type Backend interface {
 	Accounts(ctx context.Context) []AccountView
 	History(limit int) []TaskHistoryItem
 	TriggerTask(ctx context.Context, task string) (TaskHistoryItem, error)
+	SetAccountSkipTasks(ctx context.Context, authIndex string, skipTasks bool) (AccountView, error)
+	TriggerAccountTask(ctx context.Context, authIndex string, task string) (TaskHistoryItem, error)
 }
 
 // Handler implements pluginapi.ManagementAPI, pluginapi.ManagementHandler for
@@ -187,6 +225,9 @@ func (h *Handler) RegisterManagement(_ context.Context, req pluginapi.Management
 		{Method: http.MethodPost, Path: prefix + "/tasks/" + TaskActivity, Handler: h},
 		{Method: http.MethodPost, Path: prefix + "/tasks/" + TaskTravel, Handler: h},
 		{Method: http.MethodPost, Path: prefix + "/tasks/" + TaskExperimental, Handler: h},
+		{Method: http.MethodGet, Path: prefix + "/account/snapshot", Handler: h},
+		{Method: http.MethodPost, Path: prefix + "/account/skip-tasks", Handler: h},
+		{Method: http.MethodPost, Path: prefix + "/account/task", Handler: h},
 		{Method: http.MethodGet, Path: "/v0/management/cpamp-ext/" + pluginID + "/manifest", Handler: h},
 	}
 	resources := []pluginapi.ResourceRoute{
@@ -265,8 +306,12 @@ func (h *Handler) HandleManagement(ctx context.Context, req pluginapi.Management
 	}
 
 	switch {
-	case rest == "/status" || rest == "/accounts" || rest == "/history":
+	case rest == "/status" || rest == "/accounts" || rest == "/history" || rest == "/account/snapshot":
 		if method != http.MethodGet {
+			return jsonError(http.StatusMethodNotAllowed, "method not allowed"), nil
+		}
+	case rest == "/account/skip-tasks" || rest == "/account/task":
+		if method != http.MethodPost {
 			return jsonError(http.StatusMethodNotAllowed, "method not allowed"), nil
 		}
 	case strings.HasPrefix(rest, "/tasks/"):
@@ -277,6 +322,12 @@ func (h *Handler) HandleManagement(ctx context.Context, req pluginapi.Management
 		return jsonError(http.StatusNotFound, "not found"), nil
 	}
 	switch {
+	case rest == "/account/snapshot":
+		return jsonResponse(http.StatusOK, h.buildAccountTabSnapshot(ctx)), nil
+	case rest == "/account/skip-tasks":
+		return h.handleSetAccountSkipTasks(ctx, req.Body), nil
+	case rest == "/account/task":
+		return h.handleTriggerAccountTask(ctx, req.Body), nil
 	case rest == "/status":
 		return jsonResponse(http.StatusOK, h.backend.Status(ctx)), nil
 	case rest == "/accounts":
@@ -318,6 +369,142 @@ func (h *Handler) handleTriggerTask(ctx context.Context, task string) (pluginapi
 		}
 	}
 	return jsonResponse(http.StatusOK, item), nil
+}
+
+// buildAccountTabSnapshot assembles the sanitized account-drawer snapshot
+// shared by the embedded account-tab page and GET /account/snapshot.
+func (h *Handler) buildAccountTabSnapshot(ctx context.Context) accountTabSnapshot {
+	status := h.backend.Status(ctx)
+	accounts := h.backend.Accounts(ctx)
+	history := h.backend.History(accountTabMaxHistory)
+	now := time.Now().UTC()
+
+	pluginID := strings.TrimSpace(status.PluginID)
+	if pluginID == "" {
+		pluginID = h.PluginID()
+	}
+	ver := strings.TrimSpace(status.Version)
+	if ver != "" && !strings.HasPrefix(ver, "v") && !strings.HasPrefix(ver, "V") {
+		ver = "v" + ver
+	}
+	return buildAccountTabSnapshot(pluginID, ver, now, status, accounts, history)
+}
+
+// accountSkipTasksRequest requires an explicit skip_tasks value: an omitted
+// field must not silently persist skip_tasks=false and turn opt-out off.
+type accountSkipTasksRequest struct {
+	AuthIndex string `json:"auth_index"`
+	SkipTasks *bool  `json:"skip_tasks"`
+}
+
+type accountTaskRequest struct {
+	AuthIndex string `json:"auth_index"`
+	Task      string `json:"task"`
+}
+
+type accountSkipTasksResponse struct {
+	OK       bool               `json:"ok"`
+	Account  AccountView        `json:"account"`
+	Snapshot accountTabSnapshot `json:"snapshot"`
+}
+
+type accountTaskResponse struct {
+	OK       bool               `json:"ok"`
+	Run      TaskHistoryItem    `json:"run"`
+	Snapshot accountTabSnapshot `json:"snapshot"`
+}
+
+// decodeAccountActionBody decodes one JSON object of at most
+// maxAccountActionBodyBytes from raw into dst.
+func decodeAccountActionBody(raw []byte, dst any) error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return errors.New("empty request body")
+	}
+	if len(raw) > maxAccountActionBodyBytes {
+		return errors.New("request body too large")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	// Decoder.More() ignores a stray closing brace; decode once more and
+	// require a clean EOF so {"a":1}} is rejected as malformed.
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return errors.New("unexpected trailing data")
+	}
+	return nil
+}
+
+func (h *Handler) handleSetAccountSkipTasks(ctx context.Context, body []byte) pluginapi.ManagementResponse {
+	var req accountSkipTasksRequest
+	if err := decodeAccountActionBody(body, &req); err != nil {
+		return jsonError(http.StatusBadRequest, "invalid request body")
+	}
+	authIndex := strings.TrimSpace(req.AuthIndex)
+	if authIndex == "" {
+		return jsonError(http.StatusBadRequest, "auth_index is required")
+	}
+	if req.SkipTasks == nil {
+		return jsonError(http.StatusBadRequest, "skip_tasks is required")
+	}
+	account, err := h.backend.SetAccountSkipTasks(ctx, authIndex, *req.SkipTasks)
+	if err != nil {
+		return accountActionErrorResponse(err)
+	}
+	return jsonResponse(http.StatusOK, accountSkipTasksResponse{
+		OK:       true,
+		Account:  account,
+		Snapshot: h.buildAccountTabSnapshot(ctx),
+	})
+}
+
+func (h *Handler) handleTriggerAccountTask(ctx context.Context, body []byte) pluginapi.ManagementResponse {
+	var req accountTaskRequest
+	if err := decodeAccountActionBody(body, &req); err != nil {
+		return jsonError(http.StatusBadRequest, "invalid request body")
+	}
+	authIndex := strings.TrimSpace(req.AuthIndex)
+	if authIndex == "" {
+		return jsonError(http.StatusBadRequest, "auth_index is required")
+	}
+	task := strings.TrimSpace(req.Task)
+	if task == "" {
+		return jsonError(http.StatusBadRequest, "task is required")
+	}
+	if !isKnownTask(task) {
+		return jsonError(http.StatusBadRequest, "unknown task: "+task)
+	}
+	run, err := h.backend.TriggerAccountTask(ctx, authIndex, task)
+	if err != nil {
+		return accountActionErrorResponse(err)
+	}
+	return jsonResponse(http.StatusOK, accountTaskResponse{
+		OK:       true,
+		Run:      run,
+		Snapshot: h.buildAccountTabSnapshot(ctx),
+	})
+}
+
+// accountActionErrorResponse maps backend errors for the single-account
+// management routes onto contract status codes.
+func accountActionErrorResponse(err error) pluginapi.ManagementResponse {
+	switch {
+	case errors.Is(err, ErrAccountReadOnly):
+		return jsonError(http.StatusBadRequest, "account is read-only")
+	case errors.Is(err, ErrTaskForbidden):
+		return jsonError(http.StatusForbidden, "task disabled")
+	case errors.Is(err, ErrAccountNotFound):
+		return jsonError(http.StatusNotFound, "account not found")
+	case errors.Is(err, ErrTaskBusy):
+		return jsonError(http.StatusConflict, "task already running")
+	case errors.Is(err, ErrUnknownTask):
+		return jsonError(http.StatusBadRequest, "unknown task")
+	case errors.Is(err, ErrSchedulerStopped):
+		return jsonError(http.StatusServiceUnavailable, "scheduler stopped")
+	default:
+		return jsonError(http.StatusInternalServerError, err.Error())
+	}
 }
 
 func isKnownTask(task string) bool {
