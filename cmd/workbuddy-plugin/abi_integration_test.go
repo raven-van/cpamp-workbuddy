@@ -195,7 +195,7 @@ func callLoadedPlugin(t *testing.T, loaded *abihost.LoadedPlugin, method string,
 func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 	tmpDir := t.TempDir()
 	soPath := filepath.Join(tmpDir, "workbuddy-v0.1.0.so")
-	buildCmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", soPath, ".")
+	buildCmd := exec.Command("go", "build", "-buildmode=c-shared", "-buildvcs=false", "-o", soPath, ".")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build -buildmode=c-shared failed: %v\n%s", err, string(out))
 	}

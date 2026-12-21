@@ -22,7 +22,7 @@ all: build check-symbols
 
 build:
 	@mkdir -p $(OUT_DIR)
-	CGO_ENABLED=1 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -mod=readonly -buildmode=c-shared -trimpath -ldflags "$(LDFLAGS)" -o $(TARGET) ./cmd/workbuddy-plugin
+	CGO_ENABLED=1 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -mod=readonly -buildmode=c-shared -buildvcs=false -trimpath -ldflags "$(LDFLAGS)" -o $(TARGET) ./cmd/workbuddy-plugin
 	@echo "Built $(TARGET)"
 
 check-symbols: build
