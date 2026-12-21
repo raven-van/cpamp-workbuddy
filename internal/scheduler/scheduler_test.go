@@ -3954,3 +3954,103 @@ func TestSummarizeGrowthTasksCountsAndDedup(t *testing.T) {
 		t.Fatal("observed = true when no task list present")
 	}
 }
+
+func TestCheckinHTTP400AlreadyCheckedInUpdatesGrowth(t *testing.T) {
+	now := time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC) // 17:00 CST
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	cases := []struct {
+		name           string
+		status         int
+		body           string
+		wantStatus     string
+		wantSucceeded  int
+		wantFailed     int
+		wantCheckedDay string
+	}{
+		{
+			name:           "http400_json_already_checked_in",
+			status:         http.StatusBadRequest,
+			body:           `{"code":10001,"msg":"今天已签到，请明天再来"}`,
+			wantStatus:     "already_checked_in",
+			wantSucceeded:  1,
+			wantFailed:     0,
+			wantCheckedDay: "2026-12-21",
+		},
+		{
+			name:           "http400_plain_text_already_checked_in",
+			status:         http.StatusBadRequest,
+			body:           "今天已签到，请明天再来",
+			wantStatus:     "already_checked_in",
+			wantSucceeded:  1,
+			wantFailed:     0,
+			wantCheckedDay: "2026-12-21",
+		},
+		{
+			name:           "http409_english_already_checked_in",
+			status:         http.StatusConflict,
+			body:           `{"code":14001,"msg":"already checked in today"}`,
+			wantStatus:     "already_checked_in",
+			wantSucceeded:  1,
+			wantFailed:     0,
+			wantCheckedDay: "2026-12-21",
+		},
+		{
+			name:           "http400_real_error_still_fails",
+			status:         http.StatusBadRequest,
+			body:           `{"code":400,"msg":"invalid parameter"}`,
+			wantStatus:     "failed",
+			wantSucceeded:  0,
+			wantFailed:     1,
+			wantCheckedDay: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			authHost := newFakeAuthHost()
+			cred := cnCred("uid-cn-400-"+tc.name, farExpiry)
+			authHost.addCredential("idx-"+tc.name, "", cred, nil)
+
+			var attempts atomic.Int32
+			httpClient := &fakeHTTPClient{
+				handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+					if strings.HasSuffix(req.URL, "/v2/billing/meter/daily-checkin") {
+						attempts.Add(1)
+						return pluginapi.HTTPResponse{StatusCode: tc.status, Body: []byte(tc.body)}, nil
+					}
+					return pluginapi.HTTPResponse{StatusCode: 404}, nil
+				},
+			}
+
+			sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+			sched.SetClock(func() time.Time { return now })
+
+			rec, err := sched.TriggerAccountTask(context.Background(), "idx-"+tc.name, TaskCheckin)
+			if err != nil {
+				t.Fatalf("TriggerAccountTask error: %v", err)
+			}
+			if attempts.Load() != 1 {
+				t.Fatalf("attempts = %d, want 1 (no retry)", attempts.Load())
+			}
+			if rec.Succeeded != tc.wantSucceeded || rec.Failed != tc.wantFailed {
+				t.Fatalf("counts succeeded=%d failed=%d, want %d/%d", rec.Succeeded, rec.Failed, tc.wantSucceeded, tc.wantFailed)
+			}
+			if len(rec.Results) != 1 || rec.Results[0].Status != tc.wantStatus {
+				t.Fatalf("results = %+v, want status %q", rec.Results, tc.wantStatus)
+			}
+
+			accts := sched.Accounts(context.Background())
+			if len(accts) != 1 {
+				t.Fatalf("Accounts len=%d, want 1", len(accts))
+			}
+			gotDay := ""
+			if accts[0].Growth != nil {
+				gotDay = accts[0].Growth.CheckedInDate
+			}
+			if gotDay != tc.wantCheckedDay {
+				t.Fatalf("CheckedInDate = %q, want %q", gotDay, tc.wantCheckedDay)
+			}
+		})
+	}
+}

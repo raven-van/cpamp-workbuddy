@@ -1006,9 +1006,9 @@ func (s *Scheduler) runCheckinAccount(
 				checkedIn = true
 				break
 			}
-			if (code == 10001 || code == 14001) && containsAlreadyCheckedInMarker(msg) {
+			if containsAlreadyCheckedInMarker(msg) || containsAlreadyCheckedInMarker(string(resp.Body)) {
 				res.Status = "already_checked_in"
-				res.Message = msg
+				res.Message = firstNonEmpty(msg, truncateText(string(resp.Body), 120))
 				checkedIn = true
 				break
 			}
@@ -1021,6 +1021,16 @@ func (s *Scheduler) runCheckinAccount(
 			}
 			res.Status = "failed"
 			res.Error = fmt.Sprintf("checkin failed: code=%d msg=%s", code, msg)
+			break
+		}
+
+		// Upstream daily-checkin can return HTTP 400 or 409 when already checked in
+		// (e.g. HTTP 400 "今天已签到，请明天再来"); treat as idempotent success.
+		if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict) &&
+			(containsAlreadyCheckedInMarker(msg) || containsAlreadyCheckedInMarker(string(resp.Body))) {
+			res.Status = "already_checked_in"
+			res.Message = firstNonEmpty(msg, truncateText(string(resp.Body), 120))
+			checkedIn = true
 			break
 		}
 
