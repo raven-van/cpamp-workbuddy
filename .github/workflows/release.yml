@@ -67,10 +67,12 @@ jobs:
         include:
           - goarch: amd64
             cc: gcc
+            nm_bin: nm
             cross_pkg: ''
             readelf_machine: 'Advanced Micro Devices X86-64'
           - goarch: arm64
             cc: aarch64-linux-gnu-gcc
+            nm_bin: aarch64-linux-gnu-nm
             cross_pkg: 'gcc-aarch64-linux-gnu libc6-dev-arm64-cross'
             readelf_machine: 'AArch64'
     steps:
@@ -80,7 +82,7 @@ jobs:
       - name: Install packaging & cross-compile tools
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zip binutils ${{ matrix.cross_pkg }}
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zip unzip binutils ${{ matrix.cross_pkg }}
 
       - name: Build & verify linux/${{ matrix.goarch }} plugin
         env:
@@ -92,12 +94,12 @@ jobs:
           OUT_DIR="dist/linux/${GOARCH}"
           LIB="${OUT_DIR}/workbuddy-v${VERSION}.so"
           mkdir -p "$OUT_DIR"
-          CGO_ENABLED=1 go build -mod=readonly -buildmode=c-shared -trimpath \
+          CGO_ENABLED=1 go build -mod=readonly -buildmode=c-shared -buildvcs=false -trimpath \
             -ldflags "-s -w -X github.com/raven-van/cpamp-workbuddy/internal/plugin.Version=${VERSION}" \
             -o "$LIB" ./cmd/workbuddy-plugin
           chmod 0755 "$LIB"
           readelf -h "$LIB" | grep -F "${{ matrix.readelf_machine }}"
-          nm -D --defined-only "$LIB" | grep -E ' T cliproxy_plugin_init$'
+          ${{ matrix.nm_bin }} -D --defined-only "$LIB" | grep -E ' T cliproxy_plugin_init$'
           MAX_GLIBC=$(readelf -V "$LIB" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu | tail -n 1)
           echo "Max GLIBC for linux/${GOARCH}: ${MAX_GLIBC:-none}"
           if [ -n "$MAX_GLIBC" ]; then
@@ -150,7 +152,7 @@ jobs:
           OUT_DIR="dist/darwin/${GOARCH}"
           LIB="${OUT_DIR}/workbuddy-v${VERSION}.dylib"
           mkdir -p "$OUT_DIR"
-          CGO_ENABLED=1 go build -mod=readonly -buildmode=c-shared -trimpath \
+          CGO_ENABLED=1 go build -mod=readonly -buildmode=c-shared -buildvcs=false -trimpath \
             -ldflags "-s -w -X github.com/raven-van/cpamp-workbuddy/internal/plugin.Version=${VERSION}" \
             -o "$LIB" ./cmd/workbuddy-plugin
           chmod 0755 "$LIB"
@@ -190,7 +192,7 @@ jobs:
           OUT_DIR="dist/windows/amd64"
           LIB="${OUT_DIR}/workbuddy-v${VERSION}.dll"
           mkdir -p "$OUT_DIR"
-          CGO_ENABLED=1 go build -mod=readonly -buildmode=c-shared -trimpath \
+          CGO_ENABLED=1 go build -mod=readonly -buildmode=c-shared -buildvcs=false -trimpath \
             -ldflags "-s -w -X github.com/raven-van/cpamp-workbuddy/internal/plugin.Version=${VERSION}" \
             -o "$LIB" ./cmd/workbuddy-plugin
           objdump -p "$LIB" | grep -E 'cliproxy_plugin_init'
