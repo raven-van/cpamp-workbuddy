@@ -40,7 +40,7 @@ jobs:
       - name: Build shared library & verify ABI / glibc compatibility
         run: |
           make all
-          LIB="dist/linux/amd64/workbuddy-v0.1.0.so"
+          LIB="dist/linux/amd64/cpamp-workbuddy.so"
           MAX_GLIBC=$(readelf -V "$LIB" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu | tail -n 1)
           echo "Max GLIBC symbol requirement: ${MAX_GLIBC:-none}"
           if [ -n "$MAX_GLIBC" ]; then

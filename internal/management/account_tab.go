@@ -2238,7 +2238,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     if (WB_SNAPSHOT && typeof WB_SNAPSHOT.plugin_id === "string" && WB_SNAPSHOT.plugin_id) {
       return WB_SNAPSHOT.plugin_id;
     }
-    return "workbuddy";
+    return "cpamp-workbuddy";
   }
 
   // CPAMP v2 canonical management route prefix: "/v0/management".

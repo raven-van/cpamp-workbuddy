@@ -194,7 +194,7 @@ func callLoadedPlugin(t *testing.T, loaded *abihost.LoadedPlugin, method string,
 
 func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 	tmpDir := t.TempDir()
-	soPath := filepath.Join(tmpDir, "workbuddy-v0.1.0.so")
+	soPath := filepath.Join(tmpDir, "cpamp-workbuddy.so")
 	buildCmd := exec.Command("go", "build", "-buildmode=c-shared", "-buildvcs=false", "-o", soPath, ".")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build -buildmode=c-shared failed: %v\n%s", err, string(out))
@@ -329,7 +329,7 @@ func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 	// 6. management.register + removed standalone status resource + manifest/account tab
 	mRegEnv := callLoadedPlugin(t, loaded, pluginabi.MethodManagementRegister, pluginapi.ManagementRegistrationRequest{
 		BasePath:         "/v0/management",
-		ResourceBasePath: "/v0/resource/plugins/workbuddy",
+		ResourceBasePath: "/v0/resource/plugins/cpamp-workbuddy",
 	})
 	if !mRegEnv.OK {
 		t.Fatalf("management.register failed: %+v", mRegEnv.Error)
@@ -346,7 +346,7 @@ func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 	}
 	var hasGrowthRefresh bool
 	for _, r := range mgmtReg.Routes {
-		if r.Method == http.MethodPost && r.Path == "/workbuddy/account/growth/refresh" {
+		if r.Method == http.MethodPost && r.Path == "/cpamp-workbuddy/account/growth/refresh" {
 			hasGrowthRefresh = true
 		}
 	}
@@ -355,7 +355,7 @@ func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 	}
 	htmlEnv := callLoadedPlugin(t, loaded, pluginabi.MethodManagementHandle, map[string]any{
 		"Method": http.MethodGet,
-		"Path":   "/v0/resource/plugins/workbuddy/status",
+		"Path":   "/v0/resource/plugins/cpamp-workbuddy/status",
 	})
 	if !htmlEnv.OK {
 		t.Fatalf("management.handle removed status resource failed: %+v", htmlEnv.Error)
@@ -371,7 +371,7 @@ func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 	// CPAMP v2 Tier 2 manifest across the real compiled .so C-ABI boundary.
 	manifestEnv := callLoadedPlugin(t, loaded, pluginabi.MethodManagementHandle, map[string]any{
 		"Method": http.MethodGet,
-		"Path":   "/v0/management/cpamp-ext/workbuddy/manifest",
+		"Path":   "/v0/management/cpamp-ext/cpamp-workbuddy/manifest",
 	})
 	if !manifestEnv.OK {
 		t.Fatalf("management.handle manifest failed: %+v", manifestEnv.Error)
@@ -388,14 +388,14 @@ func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 	}
 	manifestBody := string(manifestResp.Body)
 	if !strings.Contains(manifestBody, `"schemaVersion":1`) ||
-		!strings.Contains(manifestBody, `"/v0/resource/plugins/workbuddy/account-tab.html"`) {
+		!strings.Contains(manifestBody, `"/v0/resource/plugins/cpamp-workbuddy/account-tab.html"`) {
 		t.Fatalf("unexpected manifest body: %s", manifestBody)
 	}
 
 	// CPAMP v2 Tier 2 account-tab drawer page across the C-ABI boundary.
 	tabEnv := callLoadedPlugin(t, loaded, pluginabi.MethodManagementHandle, map[string]any{
 		"Method": http.MethodGet,
-		"Path":   "/v0/resource/plugins/workbuddy/account-tab.html",
+		"Path":   "/v0/resource/plugins/cpamp-workbuddy/account-tab.html",
 	})
 	if !tabEnv.OK {
 		t.Fatalf("management.handle account-tab.html failed: %+v", tabEnv.Error)
@@ -422,7 +422,7 @@ func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 	// probe returns updated growth in both account and snapshot.
 	refreshEnv := callLoadedPlugin(t, loaded, pluginabi.MethodManagementHandle, map[string]any{
 		"Method": http.MethodPost,
-		"Path":   "/v0/management/workbuddy/account/growth/refresh",
+		"Path":   "/v0/management/cpamp-workbuddy/account/growth/refresh",
 		"Body":   []byte(`{"auth_index":"abi-idx-1"}`),
 	})
 	if !refreshEnv.OK {
@@ -515,7 +515,7 @@ func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 	}
 	taskEnv := callLoadedPlugin(t, reloaded, pluginabi.MethodManagementHandle, map[string]any{
 		"Method": http.MethodPost,
-		"Path":   "/v0/management/workbuddy/tasks/checkin",
+		"Path":   "/v0/management/cpamp-workbuddy/tasks/checkin",
 	})
 	if !taskEnv.OK {
 		t.Fatalf("management.handle returned error envelope: %+v", taskEnv.Error)

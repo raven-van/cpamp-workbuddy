@@ -21,7 +21,7 @@ import (
 const (
 	// DefaultPluginID is the fallback plugin identifier used when the host does
 	// not supply a ResourceBasePath during registration.
-	DefaultPluginID = "workbuddy"
+	DefaultPluginID = "cpamp-workbuddy"
 
 	resourcePluginBasePath = "/v0/resource/plugins/"
 	managementBasePath     = "/v0/management/"

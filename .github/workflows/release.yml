@@ -92,7 +92,7 @@ jobs:
           CC: ${{ matrix.cc }}
         run: |
           OUT_DIR="dist/linux/${GOARCH}"
-          LIB="${OUT_DIR}/workbuddy-v${VERSION}.so"
+          LIB="${OUT_DIR}/cpamp-workbuddy.so"
           mkdir -p "$OUT_DIR"
           CGO_ENABLED=1 go build -mod=readonly -buildmode=c-shared -buildvcs=false -trimpath \
             -ldflags "-s -w -X github.com/raven-van/cpamp-workbuddy/internal/plugin.Version=${VERSION}" \
@@ -109,15 +109,15 @@ jobs:
               exit 1
             fi
           fi
-          ARCHIVE="dist/workbuddy_${VERSION}_linux_${GOARCH}.zip"
+          ARCHIVE="dist/cpamp-workbuddy_${VERSION}_linux_${GOARCH}.zip"
           zip -j "$ARCHIVE" "$LIB" LICENSE README.md
           unzip -l "$ARCHIVE"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: workbuddy-linux-${{ matrix.goarch }}
-          path: dist/workbuddy_${{ needs.prepare.outputs.version }}_linux_${{ matrix.goarch }}.zip
+          name: cpamp-workbuddy-linux-${{ matrix.goarch }}
+          path: dist/cpamp-workbuddy_${{ needs.prepare.outputs.version }}_linux_${{ matrix.goarch }}.zip
           if-no-files-found: error
 
   build-darwin:
@@ -141,7 +141,7 @@ jobs:
             GOARCH="${entry%%:*}"
             CLANG_ARCH="${entry##*:}"
             OUT_DIR="dist/darwin/${GOARCH}"
-            LIB="${OUT_DIR}/workbuddy-v${VERSION}.dylib"
+            LIB="${OUT_DIR}/cpamp-workbuddy.dylib"
             mkdir -p "$OUT_DIR"
             CGO_ENABLED=1 GOOS=darwin GOARCH="${GOARCH}" \
               CGO_CFLAGS="-arch ${CLANG_ARCH}" \
@@ -152,7 +152,7 @@ jobs:
             chmod 0755 "$LIB"
             file "$LIB" | grep -F "${CLANG_ARCH}"
             nm -gU "$LIB" | grep -E ' _?cliproxy_plugin_init$'
-            ARCHIVE="dist/workbuddy_${VERSION}_darwin_${GOARCH}.zip"
+            ARCHIVE="dist/cpamp-workbuddy_${VERSION}_darwin_${GOARCH}.zip"
             zip -j "$ARCHIVE" "$LIB" LICENSE README.md
             unzip -l "$ARCHIVE"
           done
@@ -160,8 +160,8 @@ jobs:
       - name: Upload darwin artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: workbuddy-darwin
-          path: dist/workbuddy_${{ needs.prepare.outputs.version }}_darwin_*.zip
+          name: cpamp-workbuddy-darwin
+          path: dist/cpamp-workbuddy_${{ needs.prepare.outputs.version }}_darwin_*.zip
           if-no-files-found: error
 
   build-windows:
@@ -185,21 +185,21 @@ jobs:
           GOARCH: amd64
         run: |
           OUT_DIR="dist/windows/amd64"
-          LIB="${OUT_DIR}/workbuddy-v${VERSION}.dll"
+          LIB="${OUT_DIR}/cpamp-workbuddy.dll"
           mkdir -p "$OUT_DIR"
           CGO_ENABLED=1 go build -mod=readonly -buildmode=c-shared -buildvcs=false -trimpath \
             -ldflags "-s -w -X github.com/raven-van/cpamp-workbuddy/internal/plugin.Version=${VERSION}" \
             -o "$LIB" ./cmd/workbuddy-plugin
           objdump -p "$LIB" | grep -E 'cliproxy_plugin_init'
-          ARCHIVE="dist/workbuddy_${VERSION}_windows_amd64.zip"
+          ARCHIVE="dist/cpamp-workbuddy_${VERSION}_windows_amd64.zip"
           7z a -tzip "$ARCHIVE" "$LIB" LICENSE README.md
           7z l "$ARCHIVE"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: workbuddy-windows-amd64
-          path: dist/workbuddy_${{ needs.prepare.outputs.version }}_windows_amd64.zip
+          name: cpamp-workbuddy-windows-amd64
+          path: dist/cpamp-workbuddy_${{ needs.prepare.outputs.version }}_windows_amd64.zip
           if-no-files-found: error
 
   publish:
@@ -217,7 +217,7 @@ jobs:
         working-directory: release-assets
         run: |
           ls -la
-          LC_ALL=C sha256sum workbuddy_*.zip | sort -k2 > checksums.txt
+          LC_ALL=C sha256sum cpamp-workbuddy_*.zip | sort -k2 > checksums.txt
           cat checksums.txt
           sha256sum -c checksums.txt
 
@@ -229,5 +229,5 @@ jobs:
           prerelease: ${{ needs.prepare.outputs.prerelease }}
           generate_release_notes: true
           files: |
-            release-assets/workbuddy_*.zip
+            release-assets/cpamp-workbuddy_*.zip
             release-assets/checksums.txt

@@ -32,7 +32,7 @@ import (
 var Version = "0.1.0"
 
 const (
-	pluginName   = "workbuddy"
+	pluginName   = "cpamp-workbuddy"
 	pluginAuthor = "raven-van"
 	pluginRepo   = "https://github.com/raven-van/cpamp-workbuddy"
 

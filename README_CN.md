@@ -30,15 +30,15 @@
 ### 方式一：通过 GitHub Release 安装（支持 CPAMP 插件商店）
 
 每个 GitHub Release 均附带符合 CPA `pluginstore` 规范的预编译包与 `checksums.txt`：
-- `workbuddy_<version>_linux_amd64.zip`（Debian 12 Bookworm 构建，`GLIBC <= 2.36`）
-- `workbuddy_<version>_linux_arm64.zip`（Debian 12 Bookworm 构建，`GLIBC <= 2.36`）
-- `workbuddy_<version>_darwin_arm64.zip` / `workbuddy_<version>_darwin_amd64.zip`
-- `workbuddy_<version>_windows_amd64.zip`
+- `cpamp-workbuddy_<version>_linux_amd64.zip`（Debian 12 Bookworm 构建，`GLIBC <= 2.36`）
+- `cpamp-workbuddy_<version>_linux_arm64.zip`（Debian 12 Bookworm 构建，`GLIBC <= 2.36`）
+- `cpamp-workbuddy_<version>_darwin_arm64.zip` / `cpamp-workbuddy_<version>_darwin_amd64.zip`
+- `cpamp-workbuddy_<version>_windows_amd64.zip`
 
 可直接通过 CPAMP v2 插件商店的 `github-release` 来源一键安装/更新，或手动下载对应平台压缩包并核对 `checksums.txt`，将根目录的动态库文件放到 CPA 插件目录后重载/重启 `cli-proxy-api`：
 
 ```text
-<cpa-dir>/plugins/<goos>/<goarch>/workbuddy-v<version>.<ext>
+<cpa-dir>/plugins/<goos>/<goarch>/cpamp-workbuddy.<ext>
 ```
 
 ### 方式二：源码编译
@@ -48,7 +48,7 @@
 ```bash
 make all
 mkdir -p <cpa-dir>/plugins/$(go env GOOS)/$(go env GOARCH)
-cp dist/$(go env GOOS)/$(go env GOARCH)/workbuddy-v0.1.0.so \
+cp dist/$(go env GOOS)/$(go env GOARCH)/cpamp-workbuddy.so \
    <cpa-dir>/plugins/$(go env GOOS)/$(go env GOARCH)/
 ```
 
@@ -59,7 +59,7 @@ plugins:
   enabled: true
   dir: plugins
   configs:
-    workbuddy:
+    cpamp-workbuddy:
       enabled: true
 ```
 

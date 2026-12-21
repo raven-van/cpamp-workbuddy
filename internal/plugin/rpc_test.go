@@ -664,7 +664,7 @@ func TestRPCSchemaVersionNegotiationAndDynamicLogo(t *testing.T) {
 		{name: "omitted", omitSchema: true, wantSchema: pluginabi.SchemaVersion},
 		{name: "future-cpa", reqSchema: 99, wantSchema: pluginabi.SchemaVersion},
 	}
-	const defaultLogo = "/v0/resource/plugins/workbuddy/logo.svg"
+	const defaultLogo = "/v0/resource/plugins/cpamp-workbuddy/logo.svg"
 	for _, tc := range cases {
 		req := map[string]any{
 			"config_yaml": []byte("enabled: true\nscheduler_enabled: false\n"),
@@ -874,7 +874,7 @@ func TestRPCManagementTriggerTaskAfterShutdownReturns503(t *testing.T) {
 
 	resp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
 		"Method": http.MethodPost,
-		"Path":   "/v0/management/workbuddy/tasks/checkin",
+		"Path":   "/v0/management/cpamp-workbuddy/tasks/checkin",
 	})
 	if abiErr != nil {
 		t.Fatalf("management.handle failed: %+v", abiErr)
@@ -1020,7 +1020,7 @@ func TestRPCAccountSnapshotSkipTasksAndAccountTaskEndpoints(t *testing.T) {
 		t.Helper()
 		resp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
 			"Method": http.MethodGet,
-			"Path":   "/v0/management/workbuddy/account/snapshot",
+			"Path":   "/v0/management/cpamp-workbuddy/account/snapshot",
 		})
 		if abiErr != nil || resp.StatusCode != http.StatusOK {
 			t.Fatalf("account snapshot failed: status=%d err=%+v body=%s", resp.StatusCode, abiErr, string(resp.Body))
@@ -1055,7 +1055,7 @@ func TestRPCAccountSnapshotSkipTasksAndAccountTaskEndpoints(t *testing.T) {
 	// 2. skip-tasks toggles persisted auth file and returns ok/account/snapshot.
 	skipResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
 		"Method": http.MethodPost,
-		"Path":   "/v0/management/workbuddy/account/skip-tasks",
+		"Path":   "/v0/management/cpamp-workbuddy/account/skip-tasks",
 		"Body":   []byte(`{"auth_index":"idx-cn-acct","skip_tasks":true}`),
 	})
 	if abiErr != nil || skipResp.StatusCode != http.StatusOK {
@@ -1089,7 +1089,7 @@ func TestRPCAccountSnapshotSkipTasksAndAccountTaskEndpoints(t *testing.T) {
 	// 3. account/task triggers single account checkin and returns ok/run/snapshot.
 	taskResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
 		"Method": http.MethodPost,
-		"Path":   "/v0/management/workbuddy/account/task",
+		"Path":   "/v0/management/cpamp-workbuddy/account/task",
 		"Body":   []byte(`{"auth_index":"idx-cn-acct","task":"keepalive"}`),
 	})
 	if abiErr != nil || taskResp.StatusCode != http.StatusOK {
@@ -1116,7 +1116,7 @@ func TestRPCAccountSnapshotSkipTasksAndAccountTaskEndpoints(t *testing.T) {
 	// 4. Trigger checkin via account/task to populate CN growth.
 	checkinResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, map[string]any{
 		"Method": http.MethodPost,
-		"Path":   "/v0/management/workbuddy/account/task",
+		"Path":   "/v0/management/cpamp-workbuddy/account/task",
 		"Body":   []byte(`{"auth_index":"idx-cn-acct","task":"checkin"}`),
 	})
 	if abiErr != nil || checkinResp.StatusCode != http.StatusOK {
@@ -1149,23 +1149,23 @@ func TestRPCAccountSnapshotSkipTasksAndAccountTaskEndpoints(t *testing.T) {
 		}
 		return resp
 	}
-	if resp := post("/v0/management/workbuddy/account/skip-tasks", `{"auth_index":"","skip_tasks":true}`); resp.StatusCode != http.StatusBadRequest {
+	if resp := post("/v0/management/cpamp-workbuddy/account/skip-tasks", `{"auth_index":"","skip_tasks":true}`); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("empty auth_index status = %d, want 400 (body=%s)", resp.StatusCode, string(resp.Body))
 	}
-	if resp := post("/v0/management/workbuddy/account/task", `{"auth_index":"idx-cn-acct","task":"bogus"}`); resp.StatusCode != http.StatusBadRequest {
+	if resp := post("/v0/management/cpamp-workbuddy/account/task", `{"auth_index":"idx-cn-acct","task":"bogus"}`); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("unknown task status = %d, want 400 (body=%s)", resp.StatusCode, string(resp.Body))
 	}
-	if resp := post("/v0/management/workbuddy/account/task", `{"auth_index":"idx-nope","task":"checkin"}`); resp.StatusCode != http.StatusNotFound {
+	if resp := post("/v0/management/cpamp-workbuddy/account/task", `{"auth_index":"idx-nope","task":"checkin"}`); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("unknown account status = %d, want 404 (body=%s)", resp.StatusCode, string(resp.Body))
 	}
-	if resp := post("/v0/management/workbuddy/account/task", `{"auth_index":"idx-cn-acct","task":"experimental"}`); resp.StatusCode != http.StatusForbidden {
+	if resp := post("/v0/management/cpamp-workbuddy/account/task", `{"auth_index":"idx-cn-acct","task":"experimental"}`); resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("experimental disabled status = %d, want 403 (body=%s)", resp.StatusCode, string(resp.Body))
 	}
 
-	if resp := post("/v0/management/workbuddy/account/skip-tasks", `{"auth_index":"idx-cn-acct"}`); resp.StatusCode != http.StatusBadRequest {
+	if resp := post("/v0/management/cpamp-workbuddy/account/skip-tasks", `{"auth_index":"idx-cn-acct"}`); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("missing skip_tasks status = %d, want 400 (body=%s)", resp.StatusCode, string(resp.Body))
 	}
-	if resp := post("/v0/management/workbuddy/account/skip-tasks", `{"auth_index":"idx-cn-acct","skip_tasks":true}}`); resp.StatusCode != http.StatusBadRequest {
+	if resp := post("/v0/management/cpamp-workbuddy/account/skip-tasks", `{"auth_index":"idx-cn-acct","skip_tasks":true}}`); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("malformed trailing brace status = %d, want 400 (body=%s)", resp.StatusCode, string(resp.Body))
 	}
 
@@ -1196,7 +1196,7 @@ func TestRPCAccountSnapshotSkipTasksAndAccountTaskEndpoints(t *testing.T) {
 	go func() {
 		resp, _ := callRPC[pluginapi.ManagementResponse](t, blockingRT, pluginabi.MethodManagementHandle, map[string]any{
 			"Method": http.MethodPost,
-			"Path":   "/v0/management/workbuddy/account/task",
+			"Path":   "/v0/management/cpamp-workbuddy/account/task",
 			"Body":   []byte(`{"auth_index":"idx-cn-acct","task":"checkin"}`),
 		})
 		busyDone <- resp.StatusCode
@@ -1204,7 +1204,7 @@ func TestRPCAccountSnapshotSkipTasksAndAccountTaskEndpoints(t *testing.T) {
 	<-entered
 	busyResp, _ := callRPC[pluginapi.ManagementResponse](t, blockingRT, pluginabi.MethodManagementHandle, map[string]any{
 		"Method": http.MethodPost,
-		"Path":   "/v0/management/workbuddy/account/task",
+		"Path":   "/v0/management/cpamp-workbuddy/account/task",
 		"Body":   []byte(`{"auth_index":"idx-cn-acct","task":"checkin"}`),
 	})
 	close(release)
@@ -1216,10 +1216,10 @@ func TestRPCAccountSnapshotSkipTasksAndAccountTaskEndpoints(t *testing.T) {
 	}
 
 	rt.Shutdown()
-	if resp := post("/v0/management/workbuddy/account/skip-tasks", `{"auth_index":"idx-cn-acct","skip_tasks":false}`); resp.StatusCode != http.StatusServiceUnavailable {
+	if resp := post("/v0/management/cpamp-workbuddy/account/skip-tasks", `{"auth_index":"idx-cn-acct","skip_tasks":false}`); resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("stopped skip-tasks status = %d, want 503 (body=%s)", resp.StatusCode, string(resp.Body))
 	}
-	if resp := post("/v0/management/workbuddy/account/task", `{"auth_index":"idx-cn-acct","task":"checkin"}`); resp.StatusCode != http.StatusServiceUnavailable {
+	if resp := post("/v0/management/cpamp-workbuddy/account/task", `{"auth_index":"idx-cn-acct","task":"checkin"}`); resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("stopped account/task status = %d, want 503 (body=%s)", resp.StatusCode, string(resp.Body))
 	}
 }
@@ -1329,7 +1329,7 @@ func TestRPCAccountGrowthRefreshRoute(t *testing.T) {
 	}
 
 	// 1. 200 with refreshed CN growth in both account and snapshot.
-	resp := post("/v0/management/workbuddy/account/growth/refresh", `{"auth_index":"idx-cn-rpc"}`)
+	resp := post("/v0/management/cpamp-workbuddy/account/growth/refresh", `{"auth_index":"idx-cn-rpc"}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("growth refresh status = %d, want 200; body=%s", resp.StatusCode, string(resp.Body))
 	}
@@ -1365,7 +1365,7 @@ func TestRPCAccountGrowthRefreshRoute(t *testing.T) {
 	}
 
 	// 2. Global account refresh: 200 and zero upstream calls.
-	resp = post("/v0/management/workbuddy/account/growth/refresh", `{"auth_index":"idx-gl-rpc"}`)
+	resp = post("/v0/management/cpamp-workbuddy/account/growth/refresh", `{"auth_index":"idx-gl-rpc"}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("global growth refresh status = %d, want 200; body=%s", resp.StatusCode, string(resp.Body))
 	}
@@ -1376,22 +1376,22 @@ func TestRPCAccountGrowthRefreshRoute(t *testing.T) {
 	mu.Unlock()
 
 	// 3. 400 on bad JSON / empty auth_index, 404 on unknown account.
-	if resp := post("/v0/management/workbuddy/account/growth/refresh", `{"auth_index":`); resp.StatusCode != http.StatusBadRequest {
+	if resp := post("/v0/management/cpamp-workbuddy/account/growth/refresh", `{"auth_index":`); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("bad JSON status = %d, want 400", resp.StatusCode)
 	}
-	if resp := post("/v0/management/workbuddy/account/growth/refresh", `{"auth_index":"  "}`); resp.StatusCode != http.StatusBadRequest {
+	if resp := post("/v0/management/cpamp-workbuddy/account/growth/refresh", `{"auth_index":"  "}`); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("empty auth_index status = %d, want 400", resp.StatusCode)
 	}
-	if resp := post("/v0/management/workbuddy/account/growth/refresh", `{"auth_index":"idx-cn-rpc"}}`); resp.StatusCode != http.StatusBadRequest {
+	if resp := post("/v0/management/cpamp-workbuddy/account/growth/refresh", `{"auth_index":"idx-cn-rpc"}}`); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("trailing brace status = %d, want 400", resp.StatusCode)
 	}
-	if resp := post("/v0/management/workbuddy/account/growth/refresh", `{"auth_index":"idx-nope"}`); resp.StatusCode != http.StatusNotFound {
+	if resp := post("/v0/management/cpamp-workbuddy/account/growth/refresh", `{"auth_index":"idx-nope"}`); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("unknown account status = %d, want 404", resp.StatusCode)
 	}
 
 	// 4. 503 after shutdown.
 	rt.Shutdown()
-	if resp := post("/v0/management/workbuddy/account/growth/refresh", `{"auth_index":"idx-cn-rpc"}`); resp.StatusCode != http.StatusServiceUnavailable {
+	if resp := post("/v0/management/cpamp-workbuddy/account/growth/refresh", `{"auth_index":"idx-cn-rpc"}`); resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("stopped growth refresh status = %d, want 503 (body=%s)", resp.StatusCode, string(resp.Body))
 	}
 }

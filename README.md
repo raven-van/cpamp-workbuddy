@@ -43,11 +43,11 @@ Native **CLIProxyAPI v8** (`ABIVersion=1`, `SchemaVersion=15`) + **CPAMP v2** C-
 ## Building
 
 ```bash
-# Build dist/<GOOS>/<GOARCH>/workbuddy-v0.1.0.so and verify exported cliproxy_plugin_init symbol
+# Build dist/<GOOS>/<GOARCH>/cpamp-workbuddy.so and verify exported cliproxy_plugin_init symbol
 make all
 
 # Override plugin ID or version
-make build PLUGIN_ID=workbuddy VERSION=0.1.0
+make build PLUGIN_ID=cpamp-workbuddy VERSION=0.1.0
 
 # Run full race-enabled unit and C-ABI integration test suite
 make test
@@ -57,15 +57,15 @@ make test
 
 ### Option 1: GitHub Release (CPAMP Plugin Store or Prebuilt Archive)
 
-Each GitHub Release publishes CPA `pluginstore`-compatible archives named `workbuddy_<version>_<goos>_<goarch>.zip` alongside `checksums.txt`:
+Each GitHub Release publishes CPA `pluginstore`-compatible archives named `cpamp-workbuddy_<version>_<goos>_<goarch>.zip` alongside `checksums.txt`:
 - `linux/amd64` and `linux/arm64` (built on Debian 12 Bookworm, `GLIBC <= 2.36` for broad Docker/NAS compatibility)
 - `darwin/arm64` and `darwin/amd64`
 - `windows/amd64`
 
-You can install directly via CPAMP v2's Plugin Store (`github-release`) or download the matching `.zip`, verify it against `checksums.txt`, extract the library (`workbuddy-v<version>.so` / `.dylib` / `.dll`), and place it in:
+You can install directly via CPAMP v2's Plugin Store (`github-release`) or download the matching `.zip`, verify it against `checksums.txt`, extract the library (`cpamp-workbuddy.so` / `.dylib` / `.dll`), and place it in:
 
 ```text
-<cpa-dir>/plugins/<goos>/<goarch>/workbuddy-v<version>.<ext>
+<cpa-dir>/plugins/<goos>/<goarch>/cpamp-workbuddy.<ext>
 ```
 
 ### Option 2: Build from Source
@@ -75,18 +75,18 @@ Copy the compiled shared library into CPA's platform plugin directory and restar
 ```bash
 make all
 mkdir -p <cpa-dir>/plugins/$(go env GOOS)/$(go env GOARCH)
-cp dist/$(go env GOOS)/$(go env GOARCH)/workbuddy-v0.1.0.so \
+cp dist/$(go env GOOS)/$(go env GOARCH)/cpamp-workbuddy.so \
    <cpa-dir>/plugins/$(go env GOOS)/$(go env GOARCH)/
 ```
 
-Enable plugins globally and configure `workbuddy` in CPA's `config.yaml`:
+Enable plugins globally and configure `cpamp-workbuddy` in CPA's `config.yaml`:
 
 ```yaml
 plugins:
   enabled: true
   dir: plugins
   configs:
-    workbuddy:
+    cpamp-workbuddy:
       enabled: true
       priority: 0
       # Optional plugin-level dual-region prefixes (additive to CPA native prefix/alias)
@@ -147,7 +147,7 @@ oauth-excluded-models:
 ```yaml
 plugins:
   configs:
-    workbuddy:
+    cpamp-workbuddy:
       enabled: true
       cn_model_prefix: "wb-cn/"
       global_model_prefix: "wb-global/"
@@ -169,7 +169,7 @@ Both use CPAMP v2's standard status polling (`GET /v0/management/get-auth-status
 
 ## ManagementAPI & Embedded Resources
 
-Authenticated ManagementAPI endpoints (replace `<pluginID>` with the `.so` basename ID, default `workbuddy`):
+Authenticated ManagementAPI endpoints (replace `<pluginID>` with the `.so` basename ID, default `cpamp-workbuddy`):
 
 | Method | Path | Description |
 |---|---|---|

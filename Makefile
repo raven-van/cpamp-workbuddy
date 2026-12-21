@@ -1,4 +1,4 @@
-PLUGIN_ID ?= workbuddy
+PLUGIN_ID ?= cpamp-workbuddy
 VERSION ?= 0.1.0
 GOOS ?= $(shell go env GOOS)
 GOARCH ?= $(shell go env GOARCH)
@@ -12,7 +12,7 @@ else
 endif
 
 OUT_DIR ?= dist/$(GOOS)/$(GOARCH)
-TARGET := $(OUT_DIR)/$(PLUGIN_ID)-v$(VERSION)$(LIB_EXT)
+TARGET := $(OUT_DIR)/$(PLUGIN_ID)$(LIB_EXT)
 ARCHIVE := dist/$(PLUGIN_ID)_$(VERSION)_$(GOOS)_$(GOARCH).zip
 LDFLAGS := -s -w -X github.com/raven-van/cpamp-workbuddy/internal/plugin.Version=$(VERSION)
 

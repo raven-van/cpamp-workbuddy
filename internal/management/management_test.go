@@ -317,12 +317,12 @@ func TestRegisterManagementCustomPluginID(t *testing.T) {
 func TestLogoResourceRouteAndStatusRemoved(t *testing.T) {
 	h, _ := newTestHandler()
 	_, _ = h.RegisterManagement(context.Background(), pluginapi.ManagementRegistrationRequest{
-		ResourceBasePath: "/v0/resource/plugins/workbuddy",
+		ResourceBasePath: "/v0/resource/plugins/cpamp-workbuddy",
 	})
 
 	logoResp, err := h.HandleManagement(context.Background(), pluginapi.ManagementRequest{
 		Method: http.MethodGet,
-		Path:   "/v0/resource/plugins/workbuddy/logo.svg",
+		Path:   "/v0/resource/plugins/cpamp-workbuddy/logo.svg",
 	})
 	if err != nil {
 		t.Fatalf("HandleManagement(/logo.svg) error = %v", err)
@@ -339,7 +339,7 @@ func TestLogoResourceRouteAndStatusRemoved(t *testing.T) {
 
 	statusResp, err := h.HandleManagement(context.Background(), pluginapi.ManagementRequest{
 		Method:  http.MethodGet,
-		Path:    "/v0/resource/plugins/workbuddy/status",
+		Path:    "/v0/resource/plugins/cpamp-workbuddy/status",
 		Headers: http.Header{"Accept-Language": []string{"zh-CN,zh;q=0.9,en;q=0.8"}},
 	})
 	if err != nil {
@@ -528,8 +528,8 @@ func TestHandleManagementFallbackPluginID(t *testing.T) {
 	h, _ := newTestHandler()
 	registerCustom(t, h)
 
-	// Registered ID and fallback "workbuddy" both resolve.
-	resp := handle(t, h, http.MethodGet, "/v0/management/workbuddy/status", nil)
+	// Registered ID and fallback "cpamp-workbuddy" both resolve.
+	resp := handle(t, h, http.MethodGet, "/v0/management/cpamp-workbuddy/status", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("fallback plugin ID status = %d, want 200", resp.StatusCode)
 	}
@@ -1009,10 +1009,10 @@ func TestHandleManagementAccountRoutesMethodAndBackend(t *testing.T) {
 		path   string
 		body   []byte
 	}{
-		{http.MethodGet, "/v0/management/workbuddy/account/snapshot", nil},
-		{http.MethodPost, "/v0/management/workbuddy/account/skip-tasks", []byte(`{"auth_index":"idx-cn"}`)},
-		{http.MethodPost, "/v0/management/workbuddy/account/task", []byte(`{"auth_index":"idx-cn","task":"checkin"}`)},
-		{http.MethodPost, "/v0/management/workbuddy/account/growth/refresh", []byte(`{"auth_index":"idx-cn"}`)},
+		{http.MethodGet, "/v0/management/cpamp-workbuddy/account/snapshot", nil},
+		{http.MethodPost, "/v0/management/cpamp-workbuddy/account/skip-tasks", []byte(`{"auth_index":"idx-cn"}`)},
+		{http.MethodPost, "/v0/management/cpamp-workbuddy/account/task", []byte(`{"auth_index":"idx-cn","task":"checkin"}`)},
+		{http.MethodPost, "/v0/management/cpamp-workbuddy/account/growth/refresh", []byte(`{"auth_index":"idx-cn"}`)},
 	} {
 		resp := handleJSON(t, nilHandler, tc.method, tc.path, tc.body)
 		if resp.StatusCode != http.StatusServiceUnavailable {
@@ -1020,8 +1020,8 @@ func TestHandleManagementAccountRoutesMethodAndBackend(t *testing.T) {
 		}
 	}
 
-	// Fallback "workbuddy" plugin ID resolves for the snapshot route too.
-	resp := handle(t, h, http.MethodGet, "/v0/management/workbuddy/account/snapshot", nil)
+	// Fallback "cpamp-workbuddy" plugin ID resolves for the snapshot route too.
+	resp := handle(t, h, http.MethodGet, "/v0/management/cpamp-workbuddy/account/snapshot", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("fallback plugin snapshot status = %d, want 200", resp.StatusCode)
 	}
@@ -1372,7 +1372,7 @@ func TestManifestEndpointAndConstraints(t *testing.T) {
 	}
 
 	// Fallback plugin ID resolves to the registered handler's assets.
-	fallbackResp := handle(t, h, http.MethodGet, "/v0/management/cpamp-ext/workbuddy/manifest", nil)
+	fallbackResp := handle(t, h, http.MethodGet, "/v0/management/cpamp-ext/cpamp-workbuddy/manifest", nil)
 	if fallbackResp.StatusCode != http.StatusOK {
 		t.Fatalf("fallback manifest status = %d, want 200; body=%s", fallbackResp.StatusCode, fallbackResp.Body)
 	}
@@ -1422,10 +1422,10 @@ func TestManifestEndpointAndConstraints(t *testing.T) {
 	}
 
 	// Manifest endpoint requires no backend: New(nil) still serves it and
-	// defaults asset paths to the /workbuddy/ prefix.
+	// defaults asset paths to the /cpamp-workbuddy/ prefix.
 	t.Run("nil_backend", func(t *testing.T) {
 		nilHandler := New(nil)
-		r := handle(t, nilHandler, http.MethodGet, "/v0/management/cpamp-ext/workbuddy/manifest", nil)
+		r := handle(t, nilHandler, http.MethodGet, "/v0/management/cpamp-ext/cpamp-workbuddy/manifest", nil)
 		if r.StatusCode != http.StatusOK {
 			t.Fatalf("nil-backend manifest status = %d, want 200; body=%s", r.StatusCode, r.Body)
 		}
@@ -1753,7 +1753,7 @@ func TestAccountTabResourcePage(t *testing.T) {
 	}
 
 	// Nil backend is 503 for the default plugin path.
-	nilResp := handle(t, New(nil), http.MethodGet, "/v0/resource/plugins/workbuddy/account-tab.html", nil)
+	nilResp := handle(t, New(nil), http.MethodGet, "/v0/resource/plugins/cpamp-workbuddy/account-tab.html", nil)
 	if nilResp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("nil-backend account tab status = %d, want 503; body=%s", nilResp.StatusCode, nilResp.Body)
 	}
