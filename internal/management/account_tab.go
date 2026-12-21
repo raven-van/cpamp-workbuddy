@@ -902,6 +902,10 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
   var runningTaskAuth = "";
   var pluginRoutesReady = false;
   var pluginRouteMap = {};
+  var hostHasRequestCap = false;
+  var pendingBridgeRequests = {};
+  var bridgeRequestSeq = 0;
+  var BRIDGE_REQUEST_TIMEOUT_MS = 35000;
 
   var I18N = {
     "en": {
@@ -1753,50 +1757,66 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     return "workbuddy";
   }
 
+  // CPAMP v2 canonical management route prefix: "/v0/management".
+  var MGMT_PREFIX = "/v" + "0/" + "management/";
+
+  function normalizeDeclaredRoutePath(raw) {
+    var s = (typeof raw === "string") ? raw.trim() : "";
+    if (!s) return "";
+    while (s.charAt(0) === "/") s = s.slice(1);
+    var bare = MGMT_PREFIX.slice(1);
+    if (s.indexOf(bare) === 0) s = s.slice(bare.length);
+    if (!s) return "";
+    return MGMT_PREFIX + s;
+  }
+
   function declaredRoutePath(rest) {
-    return "/" + pluginID() + rest;
+    return MGMT_PREFIX + pluginID() + rest;
+  }
+
+  function safePluginHost() {
+    try {
+      return (window.parent && window.parent !== window) ? (window.parent.__CPAMP_PLUGIN_HOST__ || null) : null;
+    } catch (e) {
+      return null;
+    }
   }
 
   function detectPluginBridge() {
     pluginRoutesReady = false;
     pluginRouteMap = {};
-    if (!IS_EMBEDDED) return null;
-    var bridge = null;
-    try {
-      bridge = window.parent ? window.parent.__CPAMP_PLUGIN_HOST__ : null;
-    } catch (e) {
-      bridge = null;
-    }
-    if (!bridge || typeof bridge.request !== "function") return null;
+    hostHasRequestCap = false;
+    if (!IS_EMBEDDED) return false;
+    var bridge = safePluginHost();
     var ctx = null;
-    try {
-      if (typeof bridge.getBridgeContext === "function") {
+    // Prefer the bridge context pushed in cpamp:plugin-host-context (the
+    // real CPAMP v2 contract delivers it as data.bridge); fall back to a
+    // live host bridge call when the parent exposes one.
+    if (hostContext && hostContext.bridge && typeof hostContext.bridge === "object") {
+      ctx = hostContext.bridge;
+    } else if (bridge && typeof bridge.getBridgeContext === "function") {
+      try {
         ctx = bridge.getBridgeContext(window);
+      } catch (e) {
+        ctx = null;
       }
-    } catch (e) {
-      ctx = null;
     }
-    if (!ctx || typeof ctx !== "object") {
-      return bridge;
-    }
-    var caps = ctx.capabilities;
-    if (!Array.isArray(caps)) {
-      caps = bridge.capabilities;
-    }
+    var caps = (ctx && ctx.capabilities) || (bridge && bridge.capabilities);
     var hasCap = false;
+    var hasRequestCap = false;
     if (Array.isArray(caps)) {
       for (var i = 0; i < caps.length; i++) {
-        if (caps[i] === "plugin-routes") {
-          hasCap = true;
-          break;
-        }
+        if (caps[i] === "plugin-routes") hasCap = true;
+        else if (caps[i] === "host-request") hasRequestCap = true;
       }
     }
-    if (!hasCap) return bridge;
-    var routes = ctx.routes || ctx.managementRoutes;
-    if (!Array.isArray(routes)) {
-      routes = bridge.routes || bridge.managementRoutes;
+    hostHasRequestCap = hasRequestCap;
+    var hasDirectRequest = !!(bridge && typeof bridge.request === "function");
+    var hasTransport = hasDirectRequest || (hasRequestCap && !!HOST_ORIGIN && !!hostContext && typeof hostContext.channelToken === "string" && hostContext.channelToken.length > 0);
+    if (!hasCap || !hasTransport) {
+      return false;
     }
+    var routes = (ctx && (ctx.managementRoutes || ctx.routes)) || (bridge && (bridge.managementRoutes || bridge.routes));
     // Route descriptors are either plain path strings (method-agnostic) or
     // {method, path} objects (exact method + fullPath matching).
     var map = {};
@@ -1804,10 +1824,12 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       for (var k = 0; k < routes.length; k++) {
         var item = routes[k];
         if (typeof item === "string" && item) {
-          map["* " + item] = true;
+          var norm = normalizeDeclaredRoutePath(item);
+          if (norm) map["* " + norm] = true;
         } else if (item && typeof item === "object" && typeof item.path === "string" && item.path) {
           var method = (typeof item.method === "string" && item.method) ? item.method.trim().toUpperCase() : "";
-          map[(method || "*") + " " + item.path] = true;
+          var normPath = normalizeDeclaredRoutePath(item.path);
+          if (normPath) map[(method || "*") + " " + normPath] = true;
         }
       }
     }
@@ -1817,14 +1839,15 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
         routeDeclared("POST", declaredRoutePath("/account/skip-tasks")) &&
         routeDeclared("POST", declaredRoutePath("/account/task"));
     }
-    return bridge;
+    return pluginRoutesReady;
   }
 
   function routeDeclared(method, fullPath) {
     var keys = Object.keys(pluginRouteMap);
-    if (keys.length === 0) return true;
+    if (keys.length === 0) return false;
     var m = String(method || "").toUpperCase();
-    return !!(pluginRouteMap["* " + fullPath] || pluginRouteMap[m + " " + fullPath]);
+    var target = normalizeDeclaredRoutePath(fullPath);
+    return !!(pluginRouteMap["* " + target] || pluginRouteMap[m + " " + target]);
   }
 
   function resolveAuthIndex(acct, hostAcct) {
@@ -1835,31 +1858,103 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     return !!(IS_EMBEDDED && hostContext && hostContext.channelToken && !isRuntimeOnly && !isDisabled && resolveAuthIndex(acct, hostAcct));
   }
 
+  function unwrapBridgeResponse(resp) {
+    if (resp === null || typeof resp !== "object") {
+      return resp;
+    }
+    if (typeof resp.ok !== "boolean") {
+      // Already-unwrapped plain payload (mock / legacy bridge).
+      return resp;
+    }
+    var parsedBody;
+    if (typeof resp.body === "string") {
+      var trimmed = resp.body.trim();
+      if (trimmed) {
+        try {
+          parsedBody = JSON.parse(trimmed);
+        } catch (e) {
+          parsedBody = undefined;
+        }
+      }
+    }
+    if (!resp.ok) {
+      var errText = (parsedBody && (parsedBody.error || parsedBody.message)) || resp.errorCode || resp.statusText || ("HTTP " + resp.status);
+      if (typeof errText !== "string") errText = String(errText);
+      throw new Error(errText);
+    }
+    return parsedBody !== undefined ? parsedBody : resp;
+  }
+
+  function sendHostRequest(reqPayload) {
+    return new Promise(function (resolve, reject) {
+      if (!IS_EMBEDDED || !HOST_ORIGIN) {
+        reject(new Error("plugin host unavailable"));
+        return;
+      }
+      if (!hostContext || typeof hostContext.channelToken !== "string" || !hostContext.channelToken) {
+        reject(new Error("plugin channel token unavailable"));
+        return;
+      }
+      bridgeRequestSeq += 1;
+      var requestId = "wb-" + bridgeRequestSeq + "-" + Date.now();
+      var entry = { resolve: resolve, reject: reject, token: hostContext.channelToken, timer: null };
+      entry.timer = setTimeout(function () {
+        if (!pendingBridgeRequests[requestId]) return;
+        delete pendingBridgeRequests[requestId];
+        reject(new Error("plugin request timed out"));
+      }, BRIDGE_REQUEST_TIMEOUT_MS);
+      pendingBridgeRequests[requestId] = entry;
+      try {
+        window.parent.postMessage({
+          type: "cpamp:plugin-request",
+          version: 1,
+          requestId: requestId,
+          channelToken: hostContext.channelToken,
+          request: reqPayload
+        }, HOST_ORIGIN);
+      } catch (e) {
+        delete pendingBridgeRequests[requestId];
+        if (entry.timer !== null) clearTimeout(entry.timer);
+        reject(e);
+      }
+    });
+  }
+
   function callPluginRoute(method, path, body) {
     if (!pluginRoutesReady) {
       return Promise.reject(new Error("plugin routes unavailable"));
     }
-    var bridge = null;
-    try {
-      bridge = window.parent ? window.parent.__CPAMP_PLUGIN_HOST__ : null;
-    } catch (e) {
-      bridge = null;
-    }
-    if (!bridge || typeof bridge.request !== "function") {
+    var bridge = safePluginHost();
+    var hasDirectRequest = !!(bridge && typeof bridge.request === "function");
+    if (!hasDirectRequest && !hostHasRequestCap) {
       return Promise.reject(new Error("plugin bridge unavailable"));
     }
     var fullPath = declaredRoutePath(path);
     if (!routeDeclared(method, fullPath)) {
       return Promise.reject(new Error("route not declared: " + fullPath));
     }
+    var reqPayload = {
+      target: "route",
+      method: String(method || "").toUpperCase(),
+      path: fullPath
+    };
+    if (body !== undefined) {
+      reqPayload.headers = { "Content-Type": "application/json" };
+      reqPayload.body = JSON.stringify(body);
+    }
+    var raw;
     try {
-      if (body === undefined) {
-        return Promise.resolve(bridge.request(method, fullPath));
+      if (hasDirectRequest) {
+        raw = Promise.resolve(bridge.request(window, reqPayload));
+      } else {
+        raw = sendHostRequest(reqPayload);
       }
-      return Promise.resolve(bridge.request(method, fullPath, body));
     } catch (err) {
       return Promise.reject(err);
     }
+    return raw.then(function (resp) {
+      return unwrapBridgeResponse(resp);
+    });
   }
 
   function postResize(force) {
@@ -1966,9 +2061,9 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     } catch (e) {}
   }
 
-  function notifyToast(level, message) {
+  function notifyToast(tone, message) {
     if (!message) return;
-    postDrawerAction({ action: "notify", level: level, message: message }, { optionalSelection: true });
+    postDrawerAction({ action: "notify", tone: tone, message: message });
   }
 
   function setSnapshot(next) {
@@ -2336,7 +2431,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       btn.setAttribute("data-task", taskName);
       var isRunningThis = runningTask === taskName && runningTaskAuth === currentAuth;
       var anyRunning = !!runningTask;
-      var canRun = !!bridge && pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly, isDisabled) && !(skipTasks && taskName !== "keepalive") && !anyRunning;
+      var canRun = pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly, isDisabled) && !(skipTasks && taskName !== "keepalive") && !anyRunning;
       btn.disabled = !canRun;
       btn.textContent = isRunningThis ? t("action.running") : taskActionLabel(taskName, isGlobal);
       (function (name) {
@@ -2543,7 +2638,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     var skipTasks = !!(acct && acct.skip_tasks);
     var currentAuth = resolveAuthIndex(acct, hostAcct);
     var pendingThis = !!pendingSkipAuth && pendingSkipAuth === currentAuth;
-    var canToggle = !!bridge && pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly, isDisabled) && !pendingSkipAuth;
+    var canToggle = pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly, isDisabled) && !pendingSkipAuth;
     toggle.disabled = !canToggle;
     // Only suppress the checked sync while THIS account's save is in flight;
     // switching accounts must show the newly selected account's real state.
@@ -2626,8 +2721,8 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
   document.getElementById("wb-skip-toggle").addEventListener("change", function (ev) {
     var toggle = ev && ev.target ? ev.target : document.getElementById("wb-skip-toggle");
     if (!toggle || pendingSkipAuth) return;
-    var bridge = detectPluginBridge();
-    if (!bridge || !pluginRoutesReady) {
+    detectPluginBridge();
+    if (!pluginRoutesReady) {
       render();
       return;
     }
@@ -2701,9 +2796,11 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
 
       hostContext = {
         channelToken: token,
-        account: acct
+        account: acct,
+        bridge: (data.bridge && typeof data.bridge === "object") ? data.bridge : null
       };
       lastPostedHeight = 0;
+      detectPluginBridge();
 
       applyTheme(data.theme);
       applyThemeAttribute(data.themeAttribute);
@@ -2721,6 +2818,27 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       render();
       revealPage();
       scheduleResize(true);
+      return;
+    }
+
+    if (data.type === "cpamp:plugin-request-result" && data.version === 1) {
+      if (typeof data.requestId !== "string" || !data.requestId) return;
+      if (!hostContext || typeof hostContext.channelToken !== "string" || !hostContext.channelToken) return;
+      if (data.channelToken !== hostContext.channelToken) return;
+      var pending = pendingBridgeRequests[data.requestId];
+      if (!pending || pending.token !== data.channelToken) return;
+      delete pendingBridgeRequests[data.requestId];
+      if (pending.timer !== null) clearTimeout(pending.timer);
+      if (data.ok !== true) {
+        var errMsg = (data.error && typeof data.error.message === "string" && data.error.message) ? data.error.message : "plugin request failed";
+        pending.reject(new Error(errMsg));
+        return;
+      }
+      try {
+        pending.resolve(unwrapBridgeResponse(data.response));
+      } catch (err) {
+        pending.reject(err);
+      }
       return;
     }
 

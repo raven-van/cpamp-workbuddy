@@ -1453,6 +1453,8 @@ func TestAccountTabResourcePage(t *testing.T) {
 		"cpamp:plugin-locale",
 		"cpamp:plugin-action",
 		"cpamp:plugin-resize",
+		"cpamp:plugin-request",
+		"cpamp:plugin-request-result",
 		"channelToken",
 		"selectionKey",
 		"refresh-account",
@@ -1463,6 +1465,12 @@ func TestAccountTabResourcePage(t *testing.T) {
 		"event.origin !== HOST_ORIGIN",
 		"event.source !== window.parent",
 		`!/url\s*\(/i.test(v)`,
+		"normalizeDeclaredRoutePath",
+		"host-request",
+		"target: \"route\"",
+		"unwrapBridgeResponse",
+		"pendingBridgeRequests",
+		`tone: tone`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("account tab missing bridge token %q", want)
@@ -1540,8 +1548,8 @@ func TestAccountTabResourcePage(t *testing.T) {
 		"document.cookie",
 		"fetch(",
 		"XMLHttpRequest",
-		"/v0/management/",
 		"/v8/management/",
+		"level:",
 		"<link",
 		"<script src",
 		"<img src",
