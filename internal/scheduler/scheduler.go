@@ -1581,8 +1581,13 @@ func (s *Scheduler) finishTask(
 	rec.Results = make([]AccountTaskResult, 0, len(accounts))
 
 	pacer := s.newAccountPacer(scheduled, cfg)
+	runAccounts := accounts
+	if scheduled && len(accounts) > 1 {
+		runAccounts = append([]loadedAccount(nil), accounts...)
+		s.shuffleAccounts(runAccounts)
+	}
 
-	for _, acct := range accounts {
+	for _, acct := range runAccounts {
 		if ctx != nil && ctx.Err() != nil {
 			rec.Error = ctx.Err().Error()
 			break
@@ -1837,6 +1842,27 @@ func (s *Scheduler) newAccountPacer(scheduled bool, cfg config.Config) *AccountP
 		sleepFn,
 		randIntn,
 	)
+}
+
+// shuffleAccounts performs an in-place Fisher-Yates shuffle using the scheduler's RNG.
+func (s *Scheduler) shuffleAccounts(accounts []loadedAccount) {
+	if len(accounts) <= 1 {
+		return
+	}
+	s.mu.Lock()
+	randFn := s.randIntn
+	s.mu.Unlock()
+	if randFn == nil {
+		randFn = cryptoRandIntn
+	}
+	for i := len(accounts) - 1; i > 0; i-- {
+		j := randFn(i + 1)
+		if j < 0 {
+			j = -j
+		}
+		j = j % (i + 1)
+		accounts[i], accounts[j] = accounts[j], accounts[i]
+	}
 }
 
 func (s *Scheduler) storeBalance(key string, snap BalanceSnapshot) {

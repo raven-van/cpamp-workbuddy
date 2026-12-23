@@ -82,9 +82,9 @@ func Default() Config {
 		ActivityReportCount:              5,
 		TravelEnabled:                    true,
 		TravelHours:                      []int{9, 21},
-		RandomDelayMinutes:               0,
-		AccountDelayMinSeconds:           0,
-		AccountDelayMaxSeconds:           0,
+		RandomDelayMinutes:               15,
+		AccountDelayMinSeconds:           3,
+		AccountDelayMaxSeconds:           10,
 		AutoDisableOnAuthRejected:        true,
 		AuthFailureDisableThreshold:      3,
 		ExperimentalActivityTasksEnabled: false,
@@ -98,6 +98,16 @@ func Parse(rawYAML []byte) (Config, error) {
 	if len(bytes.TrimSpace(rawYAML)) > 0 {
 		if err := yaml.Unmarshal(rawYAML, &cfg); err != nil {
 			return Config{}, fmt.Errorf("parse workbuddy config yaml: %w", err)
+		}
+		var explicit map[string]any
+		if yaml.Unmarshal(rawYAML, &explicit) == nil {
+			_, hasMin := explicit["account_delay_min_seconds"]
+			_, hasMax := explicit["account_delay_max_seconds"]
+			if hasMax && !hasMin && cfg.AccountDelayMaxSeconds >= 0 && cfg.AccountDelayMinSeconds > cfg.AccountDelayMaxSeconds {
+				cfg.AccountDelayMinSeconds = cfg.AccountDelayMaxSeconds
+			} else if hasMin && !hasMax && cfg.AccountDelayMinSeconds >= 0 && cfg.AccountDelayMinSeconds <= 600 && cfg.AccountDelayMinSeconds > cfg.AccountDelayMaxSeconds {
+				cfg.AccountDelayMaxSeconds = cfg.AccountDelayMinSeconds
+			}
 		}
 	}
 	cfg.normalize()
