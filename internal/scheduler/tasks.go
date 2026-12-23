@@ -737,10 +737,14 @@ func (s *Scheduler) handleAuthFailure(
 	poolEmptyProtected := false
 	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) {
 		latest.ConsecutiveAuthFailures++
+		// Never overwrite a manual user disable with scheduler auto-disable provenance,
+		// otherwise a later keepalive recovery would unexpectedly re-enable it.
+		if latest.Disabled && !latest.IsAutoDisabled() {
+			return
+		}
 		if !cfg.AutoDisableOnAuthRejected || latest.ConsecutiveAuthFailures < threshold {
 			return
 		}
-		// Pool-empty guard: never disable the last enabled account of a
 		// provider/region pool. When it trips, persist the incremented failure
 		// counter and keep the credential enabled so the region stays routable.
 		if !guardOK {
@@ -847,7 +851,7 @@ func (s *Scheduler) runCheckinAccount(
 		}
 	}()
 
-	if acct.Disabled {
+	if acct.Cred.IsAutoDisabled() {
 		res.Status = "skipped_disabled"
 		return res
 	}
@@ -1088,6 +1092,7 @@ func (s *Scheduler) runKeepaliveAccount(
 	cfg config.Config,
 	acct loadedAccount,
 	pacer *AccountPacer,
+	manual bool,
 ) AccountTaskResult {
 	start := s.now()
 	res := newAccountResult(acct)
@@ -1098,24 +1103,21 @@ func (s *Scheduler) runKeepaliveAccount(
 		}
 	}()
 
-	if acct.Disabled {
-		// Manually disabled (or legacy disabled without provenance): never touch.
-		if !acct.Cred.IsAutoDisabled() {
-			res.Status = "skipped_disabled"
-			return res
-		}
-		// Scheduler auto-disabled: probe at most once per hour to see whether the
-		// credential recovered; a successful refresh clears the auto-disable.
-		const autoDisabledProbeCooldown = time.Hour
-		s.mu.Lock()
-		lastProbe, probed := s.autoDisabledProbeAt[acct.Key]
-		if probed && start.Sub(lastProbe) < autoDisabledProbeCooldown {
+	if acct.Cred.IsAutoDisabled() {
+		// Scheduler auto-disabled: scheduled runs probe at most once per hour to
+		// see whether the credential recovered; manual single-account triggers
+		// bypass the cooldown so operators can retry immediately.
+		if !manual {
+			const autoDisabledProbeCooldown = time.Hour
+			s.mu.Lock()
+			lastProbe, probed := s.autoDisabledProbeAt[acct.Key]
+			if probed && start.Sub(lastProbe) < autoDisabledProbeCooldown {
+				s.mu.Unlock()
+				res.Status = "skipped_disabled_probe_cooldown"
+				return res
+			}
 			s.mu.Unlock()
-			res.Status = "skipped_disabled_probe_cooldown"
-			return res
 		}
-		s.mu.Unlock()
-
 		if s.refresher == nil {
 			res.Status = "skipped_disabled_probe_failed"
 			res.Message = "token refresher unavailable"
@@ -1408,7 +1410,7 @@ func (s *Scheduler) runActivityAccount(
 		}
 	}()
 
-	if acct.Disabled {
+	if acct.Cred.IsAutoDisabled() {
 		res.Status = "skipped_disabled"
 		return res
 	}
@@ -2088,7 +2090,7 @@ func (s *Scheduler) runTravelAccount(
 		}
 	}()
 
-	if acct.Disabled {
+	if acct.Cred.IsAutoDisabled() {
 		res.Status = "skipped_disabled"
 		return res
 	}
@@ -2430,7 +2432,7 @@ func (s *Scheduler) runExperimentalAccount(
 		}
 	}()
 
-	if acct.Disabled {
+	if acct.Cred.IsAutoDisabled() {
 		res.Status = "skipped_disabled"
 		return res
 	}

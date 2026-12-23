@@ -742,6 +742,9 @@ func planForPackages(_ region.Region, pkgs []PackageInfo) string {
 	if len(distinct) == 0 {
 		return "积分已耗尽"
 	}
+	if bestRank == planRankPromo {
+		return "个人版"
+	}
 	if bestRank > planRankPromo || len(distinct) == 1 {
 		return bestLabel
 	}
@@ -805,7 +808,7 @@ func localizePlanName(raw string) string {
 
 func isPromoPackageName(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
-	for _, kw := range []string{"裂变", "签到", "活动", "奖励", "运营", "赠送", "bonus", "promo", "gift", "referral", "checkin", "reward", "campaign"} {
+	for _, kw := range []string{"裂变", "拉新", "权益包", "邀请", "签到", "活动", "奖励", "运营", "赠送", "bonus", "promo", "gift", "referral", "checkin", "reward", "campaign"} {
 		if strings.Contains(lower, kw) {
 			return true
 		}

@@ -1166,7 +1166,7 @@ func (s *Scheduler) RefreshAccountGrowth(ctx context.Context, authIndex string) 
 	if acct.Region != region.RegionCN || strings.TrimSpace(acct.Cred.EnterpriseID) != "" {
 		return s.buildAccountSnapshot(acct), nil
 	}
-	if acct.Disabled || s.httpClient == nil {
+	if s.httpClient == nil {
 		return s.buildAccountSnapshot(acct), nil
 	}
 
@@ -1484,12 +1484,13 @@ func (s *Scheduler) runAccountTask(
 	kind TaskKind,
 	acct loadedAccount,
 	pacer *AccountPacer,
+	manual bool,
 ) AccountTaskResult {
 	switch kind {
 	case TaskCheckin:
 		return s.runCheckinAccount(ctx, cfg, acct, pacer)
 	case TaskKeepalive:
-		return s.runKeepaliveAccount(ctx, cfg, acct, pacer)
+		return s.runKeepaliveAccount(ctx, cfg, acct, pacer, manual)
 	case TaskActivity:
 		return s.runActivityAccount(ctx, cfg, acct, pacer)
 	case TaskTravel:
@@ -1587,7 +1588,7 @@ func (s *Scheduler) finishTask(
 			break
 		}
 
-		acctRes := s.runAccountTask(ctx, cfg, kind, acct, pacer)
+		acctRes := s.runAccountTask(ctx, cfg, kind, acct, pacer, false)
 		rec.Results = append(rec.Results, acctRes)
 		countTaskResult(&rec, acctRes.Status)
 
@@ -1627,7 +1628,7 @@ func (s *Scheduler) finishSingleAccountTask(
 
 	pacer := s.newAccountPacer(false, cfg)
 	rec.TotalAccounts = 1
-	acctRes := s.runAccountTask(ctx, cfg, kind, acct, pacer)
+	acctRes := s.runAccountTask(ctx, cfg, kind, acct, pacer, true)
 	rec.Results = []AccountTaskResult{acctRes}
 	countTaskResult(&rec, acctRes.Status)
 
@@ -1992,7 +1993,7 @@ func (s *Scheduler) WarmMissingBalances(ctx context.Context) {
 	var missing []loadedAccount
 	s.mu.Lock()
 	for _, acct := range accounts {
-		if acct.Disabled {
+		if acct.Cred.IsAutoDisabled() {
 			continue
 		}
 		if _, ok := s.balanceCache[acct.Key]; ok {

@@ -496,6 +496,7 @@ func TestScheduledStaggerSkipsInactiveAndBypassedOnManual(t *testing.T) {
 	authHost := newFakeAuthHost()
 	disabled := cnCred("cn-00-disabled", farExpiry)
 	disabled.Disabled = true
+	disabled.DisabledBy = authstore.DisabledBySchedulerAuth
 	authHost.addCredential("idx-0", "", disabled, nil)
 
 	skipTasks := cnCred("cn-01-skip", farExpiry)
@@ -1080,7 +1081,7 @@ func TestAutoDisablePoolEmptyGuardConcurrentRace(t *testing.T) {
 
 // --- Keepalive auto-disabled recovery probe ---
 
-func TestKeepaliveManualDisabledNeverProbed(t *testing.T) {
+func TestKeepaliveManualDisabledRunsWithoutReEnabling(t *testing.T) {
 	now := time.Date(2026, 12, 16, 22, 0, 0, 0, time.UTC)
 
 	authHost := newFakeAuthHost()
@@ -1090,13 +1091,20 @@ func TestKeepaliveManualDisabledNeverProbed(t *testing.T) {
 	legacy.ConsecutiveAuthFailures = 5
 	authHost.addCredential("idx-legacy", "", legacy, nil)
 
-	// Explicit user provenance.
+	// Explicit user provenance (Global).
 	userDis := globalCred("uid-user", now.Add(-1*time.Hour).Unix())
 	userDis.Disabled = true
 	userDis.DisabledBy = authstore.DisabledByUser
 	authHost.addCredential("idx-user", "", userDis, nil)
 
-	ref := &fakeRefresher{}
+	ref := &fakeRefresher{
+		fn: func(_ context.Context, cred authstore.Credential) (authstore.Credential, error) {
+			cred.AccessToken = "refreshed-" + cred.UID
+			cred.ExpiresAt = now.Add(30 * 24 * time.Hour).Unix()
+			cred.LastRefreshAt = now.Unix()
+			return cred, nil
+		},
+	}
 	cfg := config.Default()
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
@@ -1108,13 +1116,100 @@ func TestKeepaliveManualDisabledNeverProbed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("keepalive: %v", err)
 	}
-	if ref.callCount() != 0 {
-		t.Fatalf("manual-disabled accounts must never be probed; refresher called %d times", ref.callCount())
+	if ref.callCount() != 2 || rec.Succeeded != 2 || rec.Skipped != 0 {
+		t.Fatalf("manual-disabled accounts should refresh keepalive: calls=%d ok=%d skip=%d results=%+v", ref.callCount(), rec.Succeeded, rec.Skipped, rec.Results)
 	}
-	for _, r := range rec.Results {
-		if r.Status != "skipped_disabled" {
-			t.Fatalf("%s status=%q, want skipped_disabled", r.AccountKey, r.Status)
+	for _, tc := range []struct {
+		idx       string
+		wantBy    string
+		wantToken string
+	}{
+		{"idx-legacy", "", "refreshed-uid-legacy"},
+		{"idx-user", authstore.DisabledByUser, "refreshed-uid-user"},
+	} {
+		resp, _ := authHost.AuthGet(context.Background(), tc.idx)
+		parsed, _, _ := authstore.Parse(resp.JSON, region.ProviderCN)
+		if !parsed.Disabled || parsed.DisabledBy != tc.wantBy {
+			t.Fatalf("%s must stay manually disabled (disabled=%v by=%q)", tc.idx, parsed.Disabled, parsed.DisabledBy)
 		}
+		if parsed.AccessToken != tc.wantToken {
+			t.Fatalf("%s token=%q, want %q", tc.idx, parsed.AccessToken, tc.wantToken)
+		}
+	}
+}
+
+func TestKeepaliveManualDisabledAuthFailureNeverHijacksProvenance(t *testing.T) {
+	now := time.Date(2026, 12, 16, 22, 0, 0, 0, time.UTC)
+	authHost := newFakeAuthHost()
+	// One enabled account so pool-empty guard permits auto-disable, plus one manual-disabled.
+	authHost.addCredential("idx-enabled", "", cnCred("uid-enabled", now.Add(30*24*time.Hour).Unix()), nil)
+	userDis := cnCred("uid-user", now.Add(-1*time.Hour).Unix())
+	userDis.Disabled = true
+	userDis.DisabledBy = authstore.DisabledByUser
+	userDis.DisabledReason = "manual pause"
+	userDis.ConsecutiveAuthFailures = 2
+	authHost.addCredential("idx-user", "", userDis, nil)
+
+	ref := &fakeRefresher{
+		fn: func(_ context.Context, _ authstore.Credential) (authstore.Credential, error) {
+			return authstore.Credential{}, &pluginabi.Error{Code: "session_dead", HTTPStatus: 401, Message: "401 unauthorized"}
+		},
+	}
+	cfg := config.Default()
+	cfg.AutoDisableOnAuthRejected = true
+	cfg.AuthFailureDisableThreshold = 3
+	sched := New(authHost, &fakeHTTPClient{}, ref, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+
+	if _, err := sched.TriggerAccountTask(context.Background(), "idx-user", TaskKeepalive); err != nil {
+		t.Fatalf("TriggerAccountTask: %v", err)
+	}
+	resp, _ := authHost.AuthGet(context.Background(), "idx-user")
+	parsed, _, _ := authstore.Parse(resp.JSON, region.ProviderCN)
+	if !parsed.Disabled || parsed.DisabledBy != authstore.DisabledByUser || parsed.DisabledReason != "manual pause" {
+		t.Fatalf("manual disable provenance overwritten: %+v", parsed)
+	}
+	if parsed.ConsecutiveAuthFailures != 3 {
+		t.Fatalf("ConsecutiveAuthFailures=%d, want 3", parsed.ConsecutiveAuthFailures)
+	}
+}
+
+func TestKeepaliveAutoDisabledManualTriggerBypassesCooldown(t *testing.T) {
+	now := time.Date(2026, 12, 16, 22, 0, 0, 0, time.UTC)
+	authHost := newFakeAuthHost()
+	auto := globalCred("uid-auto-manual", now.Add(-1*time.Hour).Unix())
+	auto.Disabled = true
+	auto.DisabledBy = authstore.DisabledBySchedulerAuth
+	authHost.addCredential("idx-auto", "", auto, nil)
+
+	attempt := 0
+	ref := &fakeRefresher{
+		fn: func(_ context.Context, cred authstore.Credential) (authstore.Credential, error) {
+			attempt++
+			if attempt == 1 {
+				return authstore.Credential{}, &pluginabi.Error{Code: "session_dead", HTTPStatus: 401, Message: "401"}
+			}
+			cred.AccessToken = "recovered-now"
+			cred.ExpiresAt = now.Add(30 * 24 * time.Hour).Unix()
+			cred.LastRefreshAt = now.Unix()
+			return cred, nil
+		},
+	}
+	cfg := config.Default()
+	sched := New(authHost, &fakeHTTPClient{}, ref, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+
+	rec1, _ := sched.TriggerNow(context.Background(), TaskKeepalive)
+	if rec1.Results[0].Status != "skipped_disabled_probe_failed" {
+		t.Fatalf("first probe status=%q, want skipped_disabled_probe_failed", rec1.Results[0].Status)
+	}
+	// Immediately click manual keepalive inside 1h cooldown: must bypass cooldown and recover.
+	rec2, err := sched.TriggerAccountTask(context.Background(), "idx-auto", TaskKeepalive)
+	if err != nil {
+		t.Fatalf("manual TriggerAccountTask: %v", err)
+	}
+	if rec2.Results[0].Status != "recovered_auto_disabled" {
+		t.Fatalf("manual trigger status=%q, want recovered_auto_disabled", rec2.Results[0].Status)
 	}
 }
 
@@ -3729,6 +3824,7 @@ func TestRefreshAccountGrowthReadOnlyCNProbe(t *testing.T) {
 	gl := globalCred("uid-gl-probe", farExpiry)
 	authHost.addCredential("idx-gl-probe", "", gl, nil)
 	cnDisabled := cnCred("uid-cn-disabled-probe", farExpiry)
+	cnDisabled.EnterpriseID = ""
 	cnDisabled.Disabled = true
 	authHost.addCredential("idx-cn-disabled", "", cnDisabled, nil)
 
@@ -3790,18 +3886,18 @@ func TestRefreshAccountGrowthReadOnlyCNProbe(t *testing.T) {
 		t.Fatalf("enterprise account must make 0 upstream calls, got %d", len(calls))
 	}
 
-	// Disabled CN account: zero upstream calls.
+	// Manually disabled CN personal account: RefreshAccountGrowth still probes read-only endpoints.
 	snap, err = sched.RefreshAccountGrowth(context.Background(), "idx-cn-disabled")
 	if err != nil {
 		t.Fatalf("RefreshAccountGrowth(disabled) error: %v", err)
 	}
-	if snap.AuthIndex != "idx-cn-disabled" || snap.Growth != nil {
-		t.Fatalf("unexpected disabled snapshot: %+v", snap)
+	if snap.AuthIndex != "idx-cn-disabled" || snap.Growth == nil {
+		t.Fatalf("expected growth populated for manually disabled CN personal account: %+v", snap)
 	}
-	if len(calls) != 0 {
-		t.Fatalf("disabled account must make 0 upstream calls, got %d", len(calls))
+	if len(calls) == 0 {
+		t.Fatal("manually disabled CN personal account should probe read-only growth endpoints")
 	}
-
+	calls = nil
 	// Unknown account.
 	if _, err := sched.RefreshAccountGrowth(context.Background(), "idx-missing"); !errors.Is(err, ErrAccountNotFound) {
 		t.Fatalf("missing account error = %v, want ErrAccountNotFound", err)
