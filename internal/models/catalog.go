@@ -718,10 +718,36 @@ func modelInfoFromRemote(reg region.Region, exposedID string, src remoteModel, a
 	}
 	if len(src.SupportedEfforts) > 0 {
 		info.Thinking = &pluginapi.ThinkingSupport{
-			Levels: append([]string(nil), src.SupportedEfforts...),
+			Levels: advertisedThinkingLevels(src.SupportedEfforts),
 		}
 	}
 	return info
+}
+
+// advertisedThinkingLevels returns the effort tiers registered with CPA's
+// thinking validator. Because PrepareRequest clamps any standard client tier
+// onto the model's real upstream SupportedEfforts, advertising all standard
+// tiers prevents CPA from rejecting client requests (e.g. "low" on Global
+// deepseek-v4.1-flash) before the plugin can clamp them.
+func advertisedThinkingLevels(supported []string) []string {
+	standard := []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+	seen := make(map[string]struct{}, len(standard)+len(supported))
+	out := make([]string, 0, len(standard)+len(supported))
+	for _, lvl := range standard {
+		seen[lvl] = struct{}{}
+		out = append(out, lvl)
+	}
+	for _, lvl := range supported {
+		n := strings.ToLower(strings.TrimSpace(lvl))
+		if n == "" {
+			continue
+		}
+		if _, ok := seen[n]; !ok {
+			seen[n] = struct{}{}
+			out = append(out, n)
+		}
+	}
+	return sortEffortTiers(out)
 }
 
 func fillKnownLimits(m *remoteModel) {

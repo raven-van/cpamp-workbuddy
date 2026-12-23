@@ -331,8 +331,11 @@ func TestModelsForAuthDynamicGlobalExtendsEfforts(t *testing.T) {
 	if !ok {
 		t.Fatal("Global dynamic models missing deepseek-v4.1-flash")
 	}
-	if ds.Thinking == nil || strings.Join(ds.Thinking.Levels, ",") != "high,max" {
-		t.Fatalf("Global deepseek-v4.1-flash remote efforts should be extended to [high,max], got %+v", ds.Thinking)
+	if ds.Thinking == nil || strings.Join(ds.Thinking.Levels, ",") != "minimal,low,medium,high,xhigh,max" {
+		t.Fatalf("Global deepseek-v4.1-flash advertised thinking levels = %+v, want [minimal,low,medium,high,xhigh,max]", ds.Thinking)
+	}
+	if efforts, _ := c.EffortSpec(region.RegionGlobal, "deepseek-v4.1-flash"); strings.Join(efforts, ",") != "high,max" {
+		t.Fatalf("Global deepseek-v4.1-flash real EffortSpec = %v, want [high,max]", efforts)
 	}
 	if byID["disabled-global"].ID != "" {
 		t.Fatal("disabled global model must be dropped")
@@ -457,7 +460,7 @@ func TestPrefixAndMappingPerRegion(t *testing.T) {
 	if aliasInfo.ContextLength != 1048576 || aliasInfo.MaxCompletionTokens != 393216 {
 		t.Errorf("alias capabilities not inherited: %+v", aliasInfo)
 	}
-	if aliasInfo.Thinking == nil || strings.Join(aliasInfo.Thinking.Levels, ",") != "low,high,max" {
+	if aliasInfo.Thinking == nil || strings.Join(aliasInfo.Thinking.Levels, ",") != "minimal,low,medium,high,xhigh,max" {
 		t.Errorf("alias thinking not inherited: %+v", aliasInfo.Thinking)
 	}
 	if !aliasInfo.UserDefined {

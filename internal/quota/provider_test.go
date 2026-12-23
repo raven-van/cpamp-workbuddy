@@ -1034,8 +1034,17 @@ func TestPlanStatesLocalizedForBothRegions(t *testing.T) {
 		if got := planForPackages(reg, pkgs); got != "个人版" {
 			t.Errorf("%s multi-promo plan = %q, want 个人版", reg, got)
 		}
-		if got := planForPackages(reg, []PackageInfo{{Name: "Bonus Pack", Remaining: 10, Total: 10}}); got != "奖励积分" {
-			t.Errorf("%s single-promo plan = %q, want 奖励积分", reg, got)
+		if got := planForPackages(reg, []PackageInfo{{Name: "Bonus Pack", Remaining: 10, Total: 10}}); got != "个人版" {
+			t.Errorf("%s single-promo plan = %q, want 个人版", reg, got)
+		}
+		if got := planForPackages(reg, []PackageInfo{{Name: "个人拉新权益包", Remaining: 1303, Total: 1500}}); got != "个人版" {
+			t.Errorf("%s referral promo plan = %q, want 个人版", reg, got)
+		}
+		if got := planForPackages(reg, []PackageInfo{
+			{Name: "个人拉新权益包", Remaining: 1303, Total: 1500},
+			{Name: "个人国内运营裂变包", Remaining: 309, Total: 626},
+		}); got != "个人版" {
+			t.Errorf("%s referral + viral promo plan = %q, want 个人版", reg, got)
 		}
 		cases := map[string]string{
 			"WorkBuddy Free Plan Subscription": "免费版",

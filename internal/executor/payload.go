@@ -312,17 +312,68 @@ func normalizeToolChoice(body map[string]any) {
 	if !ok {
 		return
 	}
-	// OpenAI accepts {"type":"function","function":{"name":"..."}}. Some clients
-	// send {"type":"function","name":"..."} — move name into function.
-	if _, hasFn := tc["function"]; !hasFn {
-		if name, ok := tc["name"].(string); ok && strings.TrimSpace(name) != "" {
-			if t, _ := tc["type"].(string); t == "" || t == "function" {
-				tc["type"] = "function"
-				tc["function"] = map[string]any{"name": name}
-				delete(tc, "name")
-			}
+	// WorkBuddy's backend unmarshals Request.tool_choice as a Go string
+	// ("auto" | "none" | "required"). Never forward an object value upstream.
+	typ := ""
+	if rawType, ok := tc["type"].(string); ok {
+		typ = strings.ToLower(strings.TrimSpace(rawType))
+	}
+	switch typ {
+	case "auto", "none", "required":
+		body["tool_choice"] = typ
+		return
+	case "any":
+		body["tool_choice"] = "required"
+		return
+	}
+	fnName := ""
+	if fn, ok := tc["function"].(map[string]any); ok {
+		if n, ok := fn["name"].(string); ok {
+			fnName = strings.TrimSpace(n)
 		}
 	}
+	if fnName == "" {
+		if n, ok := tc["name"].(string); ok {
+			fnName = strings.TrimSpace(n)
+		}
+	}
+	if fnName != "" && (typ == "" || typ == "function") {
+		if matched := filterToolsByName(body["tools"], fnName); len(matched) > 0 {
+			body["tools"] = matched
+			body["tool_choice"] = "required"
+			return
+		}
+	}
+	body["tool_choice"] = "auto"
+}
+
+func filterToolsByName(rawTools any, targetName string) []any {
+	tools, ok := rawTools.([]any)
+	if !ok || len(tools) == 0 {
+		return nil
+	}
+	var matched []any
+	for _, t := range tools {
+		tm, ok := t.(map[string]any)
+		if !ok {
+			continue
+		}
+		name := ""
+		if fn, ok := tm["function"].(map[string]any); ok {
+			if n, ok := fn["name"].(string); ok {
+				name = strings.TrimSpace(n)
+			}
+		}
+		if name == "" {
+			if n, ok := tm["name"].(string); ok {
+				name = strings.TrimSpace(n)
+			}
+		}
+		if name == targetName {
+			matched = append(matched, t)
+		}
+	}
+	return matched
 }
 
 func normalizeTools(body map[string]any) {

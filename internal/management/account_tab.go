@@ -1039,7 +1039,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "skip.hint": "When on, scheduled check-in, activity and travel are skipped; keepalive and inference still run.",
       "skip.hint.global": "When on, scheduled balance sync and activity heartbeat are skipped; keepalive and inference still run.",
       "skip.hint.cn": "When on, scheduled check-in, activity and travel are skipped; keepalive and inference still run.",
-      "skip.disabledTooltip": "Unavailable for runtime-only, disabled, or bridge-less sessions.",
+      "skip.disabledTooltip": "Unavailable for runtime-only or bridge-less sessions.",
       "skip.savedOn": "Auto maintenance tasks are now skipped.",
       "skip.savedOff": "Auto maintenance tasks are resumed.",
       "skip.failed": "Failed to update skip setting.",
@@ -1106,7 +1106,8 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "sched.scheduled": "Scheduled",
       "sched.idle": "Idle",
       "sched.globalBalanceOnly": "Balance only",
-      "sched.accountDisabled": "Skipped (disabled)",
+      "sched.accountDisabled": "Skipped (auto-disabled)",
+      "sched.autoProbe": "1h recovery probe",
       "sched.runtimeOnly": "Skipped (runtime only)",
       "sched.optOut": "Skipped (opt-out)",
       "sched.disabled": "Disabled",
@@ -1269,7 +1270,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "skip.hint": "开启后跳过签到、活跃与漫游，保留令牌保活与正常推理",
       "skip.hint.global": "开启后跳过余额同步与活跃心跳，保留令牌保活与正常推理",
       "skip.hint.cn": "开启后跳过签到、活跃与漫游，保留令牌保活与正常推理",
-      "skip.disabledTooltip": "仅运行时、已停用或未接入宿主桥接时不可操作。",
+      "skip.disabledTooltip": "仅运行时或未接入宿主桥接时不可操作。",
       "skip.savedOn": "已开启跳过自动维护任务。",
       "skip.savedOff": "已恢复自动维护任务。",
       "skip.failed": "更新跳过设置失败。",
@@ -1336,7 +1337,8 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "sched.scheduled": "已排期",
       "sched.idle": "空闲",
       "sched.globalBalanceOnly": "仅同步余额",
-      "sched.accountDisabled": "已跳过（账号禁用）",
+      "sched.accountDisabled": "已跳过（自动停用）",
+      "sched.autoProbe": "1h 恢复探测",
       "sched.runtimeOnly": "已跳过（仅运行时）",
       "sched.optOut": "已跳过（配置关闭）",
       "sched.disabled": "未启用",
@@ -1499,7 +1501,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "skip.hint": "開啟後略過簽到、活躍與漫遊，保留權杖保活與正常推論",
       "skip.hint.global": "開啟後跳過餘額同步與活躍心跳，保留權杖保活與正常推論",
       "skip.hint.cn": "開啟後跳過簽到、活躍與漫遊，保留權杖保活與正常推論",
-      "skip.disabledTooltip": "僅執行階段、已停用或未連接主機橋接時無法操作。",
+      "skip.disabledTooltip": "僅執行階段或未連接主機橋接時無法操作。",
       "skip.savedOn": "已開啟略過自動維護任務。",
       "skip.savedOff": "已恢復自動維護任務。",
       "skip.failed": "更新略過設定失敗。",
@@ -1566,7 +1568,8 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       "sched.scheduled": "已排程",
       "sched.idle": "閒置",
       "sched.globalBalanceOnly": "僅同步餘額",
-      "sched.accountDisabled": "已略過（帳號停用）",
+      "sched.accountDisabled": "已略過（自動停用）",
+      "sched.autoProbe": "1h 恢復探測",
       "sched.runtimeOnly": "已略過（僅執行階段）",
       "sched.optOut": "已略過（設定關閉）",
       "sched.disabled": "未啟用",
@@ -2343,8 +2346,12 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     return (acct && acct.auth_index) || (hostAcct && hostAcct.authIndex) || "";
   }
 
-  function isAccountActive(acct, hostAcct, isRuntimeOnly, isDisabled) {
-    return !!(IS_EMBEDDED && hostContext && hostContext.channelToken && !isRuntimeOnly && !isDisabled && resolveAuthIndex(acct, hostAcct));
+  function isAccountActive(acct, hostAcct, isRuntimeOnly) {
+    return !!(IS_EMBEDDED && hostContext && hostContext.channelToken && !isRuntimeOnly && resolveAuthIndex(acct, hostAcct));
+  }
+
+  function isAccountAutoDisabled(acct) {
+    return !!(acct && acct.disabled && acct.disabled_by === "scheduler_auth");
   }
 
   function unwrapBridgeResponse(resp) {
@@ -2757,8 +2764,9 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     }
 
     var currentAuth = resolveAuthIndex(acct, hostAcct);
-    var canProbe = pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly, isDisabled);
-    var skipBlocks = skipTasks || isDisabled || isRuntimeOnly;
+    var isAutoDisabled = isAccountAutoDisabled(acct);
+    var canProbe = pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly);
+    var skipBlocks = skipTasks || isAutoDisabled || isRuntimeOnly;
     if (refreshBtn) {
       refreshBtn.disabled = !(canProbe && routeDeclared("POST", declaredRoutePath("/account/growth/refresh")));
       refreshBtn.textContent = growthRefreshingAuth === currentAuth ? t("action.running") : t("action.refreshGrowth");
@@ -3003,14 +3011,14 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     var lastTaskAt = (acct && acct.last_task_at && typeof acct.last_task_at === "object") ? acct.last_task_at : {};
     var lastTaskStatus = (acct && acct.last_task_status && typeof acct.last_task_status === "object") ? acct.last_task_status : {};
 
+    var isAutoDisabled = isAccountAutoDisabled(acct);
     for (var ti = 0; ti < taskOrder.length; ti++) {
       var taskName = taskOrder[ti];
       if (isGlobal && taskHiddenForGlobal(taskName)) continue;
       var experimentalGated = taskName === "experimental" && !experimentalEnabled;
       var nextIso = canonicalNextRuns[taskName];
-      var taskSkipped = isDisabled || isRuntimeOnly || (skipTasks && taskName !== "keepalive");
-
-      var tr = document.createElement("tr");
+      var autoBlocksTask = isAutoDisabled && taskName !== "keepalive";
+      var taskSkipped = isRuntimeOnly || autoBlocksTask || (skipTasks && taskName !== "keepalive");
       var tdTask = document.createElement("td");
       var tdTaskStack = document.createElement("span");
       tdTaskStack.className = "wb-cell-stack";
@@ -3071,12 +3079,15 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       if (experimentalGated) {
         badgeText = t("sched.disabled");
         badgeVariant = "muted";
-      } else if (isDisabled) {
-        badgeText = t("sched.accountDisabled");
-        badgeVariant = "muted";
       } else if (isRuntimeOnly) {
         badgeText = t("sched.runtimeOnly");
         badgeVariant = "muted";
+      } else if (autoBlocksTask) {
+        badgeText = t("sched.accountDisabled");
+        badgeVariant = "muted";
+      } else if (isAutoDisabled && taskName === "keepalive") {
+        badgeText = t("sched.autoProbe");
+        badgeVariant = "warn";
       } else if (skipTasks && taskName !== "keepalive") {
         badgeText = t("sched.optOut");
         badgeVariant = "muted";
@@ -3099,8 +3110,8 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       btn.setAttribute("data-task", taskName);
       var isRunningThis = runningTask === taskName && runningTaskAuth === currentAuth;
       var anyRunning = !!runningTask;
-      var canRun = pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly, isDisabled) &&
-        !(skipTasks && taskName !== "keepalive") && !anyRunning && !experimentalGated;
+      var canRun = pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly) &&
+        !autoBlocksTask && !(skipTasks && taskName !== "keepalive") && !anyRunning && !experimentalGated;
       btn.disabled = !canRun;
       if (experimentalGated) {
         btn.setAttribute("title", t("sched.enableInSettings"));
@@ -3313,7 +3324,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     var skipTasks = !!(acct && acct.skip_tasks);
     var currentAuth = resolveAuthIndex(acct, hostAcct);
     var pendingThis = !!pendingSkipAuth && pendingSkipAuth === currentAuth;
-    var canToggle = pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly, isDisabled) && !pendingSkipAuth;
+    var canToggle = pluginRoutesReady && isAccountActive(acct, hostAcct, isRuntimeOnly) && !pendingSkipAuth;
     toggle.disabled = !canToggle;
     // Only suppress the checked sync while THIS account's save is in flight;
     // switching accounts must show the newly selected account's real state.
