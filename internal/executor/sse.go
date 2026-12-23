@@ -2,7 +2,11 @@ package executor
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -227,11 +231,109 @@ func (s *streamState) observe(payload map[string]any) {
 	}
 }
 
+type streamToolKey struct {
+	choice int
+	index  int
+}
+
+type streamToolState struct {
+	id       string
+	nameSent bool
+}
+
+// newToolCallID generates a stable non-empty tool_call id for streams where
+// upstream omits or blanks the initial id (strict clients abort on empty call_id).
+func newToolCallID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return "call_wb_" + hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("call_wb_%016x", time.Now().UnixNano())
+}
+
+// normalizeStreamToolCalls enforces OpenAI tool_call delta identity invariants:
+//   - First chunk per (choice, index): fill missing/blank id with call_wb_<hex>
+//     and missing/blank type with "function"; omit blank function.name so a later
+//     chunk can still populate it.
+//   - Subsequent chunks: delete id (preventing empty-string follow-up ids from
+//     wiping the client's cached call_id), delete blank type, and keep function.name
+//     only once (allowing late arrival when the first chunk had no name).
+func normalizeStreamToolCalls(obj map[string]any, state map[streamToolKey]*streamToolState) {
+	choices, _ := obj["choices"].([]any)
+	for _, ci := range choices {
+		c, _ := ci.(map[string]any)
+		if c == nil {
+			continue
+		}
+		choiceIdx := 0
+		if v, ok := c["index"].(float64); ok {
+			choiceIdx = int(v)
+		}
+		delta, _ := c["delta"].(map[string]any)
+		if delta == nil {
+			continue
+		}
+		tcs, _ := delta["tool_calls"].([]any)
+		for _, tci := range tcs {
+			tc, _ := tci.(map[string]any)
+			if tc == nil {
+				continue
+			}
+			idx := 0
+			if v, ok := tc["index"].(float64); ok {
+				idx = int(v)
+			}
+			key := streamToolKey{choice: choiceIdx, index: idx}
+			st := state[key]
+			fn, _ := tc["function"].(map[string]any)
+			if st == nil {
+				id, _ := tc["id"].(string)
+				id = strings.TrimSpace(id)
+				if id == "" {
+					id = newToolCallID()
+				}
+				tc["id"] = id
+				typ, _ := tc["type"].(string)
+				typ = strings.TrimSpace(typ)
+				if typ == "" {
+					typ = "function"
+				}
+				tc["type"] = typ
+				st = &streamToolState{id: id}
+				state[key] = st
+				if fn != nil {
+					if name, ok := fn["name"].(string); ok {
+						if strings.TrimSpace(name) != "" {
+							st.nameSent = true
+						} else {
+							delete(fn, "name")
+						}
+					}
+				}
+				continue
+			}
+			delete(tc, "id")
+			if typ, ok := tc["type"].(string); ok && strings.TrimSpace(typ) == "" {
+				delete(tc, "type")
+			}
+			if fn != nil {
+				name, _ := fn["name"].(string)
+				if st.nameSent || strings.TrimSpace(name) == "" {
+					delete(fn, "name")
+				} else {
+					st.nameSent = true
+				}
+			}
+		}
+	}
+}
+
 // StreamNormalizer converts raw upstream chunks into normalized SSE frames for
 // a single chat completion stream.
 type StreamNormalizer struct {
 	parser             *sseParser
 	state              streamState
+	toolCallState      map[streamToolKey]*streamToolState
 	externalModel      string
 	reasoningAsContent bool
 	sawFrame           bool
@@ -245,6 +347,7 @@ type StreamNormalizer struct {
 func NewStreamNormalizer(externalModel string, reasoningAsContent bool) *StreamNormalizer {
 	return &StreamNormalizer{
 		parser:             &sseParser{},
+		toolCallState:      map[streamToolKey]*streamToolState{},
 		externalModel:      externalModel,
 		reasoningAsContent: reasoningAsContent,
 	}
@@ -295,6 +398,7 @@ func (n *StreamNormalizer) handleFrames(frames []sseFrame) ([][]byte, *pluginabi
 				f.payload["model"] = n.externalModel
 			}
 		}
+		normalizeStreamToolCalls(f.payload, n.toolCallState)
 		n.state.observe(f.payload)
 		hasFinish := false
 		if choices, ok := f.payload["choices"].([]any); ok {
@@ -380,6 +484,8 @@ func AggregateSSE(rawStream []byte, externalModel string, reasoningAsContent boo
 		reasoningContent strings.Builder
 		toolCalls        []map[string]any
 		toolCallIndex    = map[int]map[string]any{}
+		toolCallIDIndex  = map[string]int{}
+		nextToolCallIdx  int
 		finishReason     string
 		usage            map[string]any
 		model            = externalModel
@@ -448,31 +554,59 @@ func AggregateSSE(rawStream []byte, externalModel string, reasoningAsContent boo
 						if !ok {
 							continue
 						}
-						idx := 0
+						cid := ""
+						if v, ok := tcm["id"].(string); ok {
+							cid = strings.TrimSpace(v)
+						}
+						idx := -1
 						if fi, ok := tcm["index"].(float64); ok {
 							idx = int(fi)
+						} else if cid != "" {
+							if seenIdx, seen := toolCallIDIndex[cid]; seen {
+								idx = seenIdx
+							}
+						}
+						if idx < 0 {
+							for {
+								if _, exists := toolCallIndex[nextToolCallIdx]; !exists {
+									break
+								}
+								nextToolCallIdx++
+							}
+							idx = nextToolCallIdx
+							nextToolCallIdx++
 						}
 						acc, ok := toolCallIndex[idx]
 						if !ok {
 							acc = map[string]any{
 								"id":       "",
-								"type":     "function",
+								"type":     "",
 								"function": map[string]any{"name": "", "arguments": ""},
 							}
 							toolCallIndex[idx] = acc
 						}
-						if v, ok := tcm["id"].(string); ok && v != "" {
-							acc["id"] = v
+						if cid != "" {
+							toolCallIDIndex[cid] = idx
+							if cur, _ := acc["id"].(string); strings.TrimSpace(cur) == "" {
+								acc["id"] = cid
+							}
 						}
-						if v, ok := tcm["type"].(string); ok && v != "" {
-							acc["type"] = v
+						if cur, _ := acc["id"].(string); strings.TrimSpace(cur) != "" {
+							toolCallIDIndex[strings.TrimSpace(cur)] = idx
+						}
+						if v, ok := tcm["type"].(string); ok && strings.TrimSpace(v) != "" {
+							if cur, _ := acc["type"].(string); strings.TrimSpace(cur) == "" {
+								acc["type"] = strings.TrimSpace(v)
+							}
 						}
 						if fn, ok := tcm["function"].(map[string]any); ok {
 							afn := acc["function"].(map[string]any)
-							if v, ok := fn["name"].(string); ok {
-								afn["name"] = afn["name"].(string) + v
+							if v, ok := fn["name"].(string); ok && strings.TrimSpace(v) != "" {
+								if cur, _ := afn["name"].(string); strings.TrimSpace(cur) == "" {
+									afn["name"] = v
+								}
 							}
-							if v, ok := fn["arguments"].(string); ok {
+							if v, ok := fn["arguments"].(string); ok && v != "" {
 								afn["arguments"] = afn["arguments"].(string) + v
 							}
 						}
@@ -492,18 +626,22 @@ func AggregateSSE(rawStream []byte, externalModel string, reasoningAsContent boo
 		return nil, nil, StreamTruncatedError("upstream stream ended without finish_reason")
 	}
 
-	// Assemble tool_calls in index order.
+	// Assemble tool_calls in index order and ensure non-empty id/type.
 	if len(toolCallIndex) > 0 {
-		maxIdx := 0
+		indices := make([]int, 0, len(toolCallIndex))
 		for idx := range toolCallIndex {
-			if idx > maxIdx {
-				maxIdx = idx
-			}
+			indices = append(indices, idx)
 		}
-		for i := 0; i <= maxIdx; i++ {
-			if tc, ok := toolCallIndex[i]; ok {
-				toolCalls = append(toolCalls, tc)
+		sort.Ints(indices)
+		for _, idx := range indices {
+			tc := toolCallIndex[idx]
+			if v, _ := tc["id"].(string); strings.TrimSpace(v) == "" {
+				tc["id"] = newToolCallID()
 			}
+			if v, _ := tc["type"].(string); strings.TrimSpace(v) == "" {
+				tc["type"] = "function"
+			}
+			toolCalls = append(toolCalls, tc)
 		}
 	}
 

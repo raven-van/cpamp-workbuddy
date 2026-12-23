@@ -2140,3 +2140,168 @@ func TestQuotaObserverCalledOn14018(t *testing.T) {
 		})
 	}
 }
+
+func decodeNormalizerFrames(t *testing.T, chunks [][]byte) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, ch := range chunks {
+		for _, line := range strings.Split(string(ch), "\n") {
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			payload := strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+			if payload == "" || payload == "[DONE]" {
+				continue
+			}
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(payload), &obj); err != nil {
+				t.Fatalf("unmarshal normalized frame %q: %v", payload, err)
+			}
+			out = append(out, obj)
+		}
+	}
+	return out
+}
+
+func TestStreamNormalizerToolCallIDStability(t *testing.T) {
+	t.Run("subsequent empty id and repeated name stripped", func(t *testing.T) {
+		raw := "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_real\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]}}]}\n\n" +
+			"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"type\":\"\",\"function\":{\"name\":\"lookup\",\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+			"data: [DONE]\n\n"
+		n := NewStreamNormalizer("glm-5", false)
+		ch1, err := n.Push([]byte(raw))
+		if err != nil {
+			t.Fatalf("Push error: %+v", err)
+		}
+		ch2, err := n.Finish()
+		if err != nil {
+			t.Fatalf("Finish error: %+v", err)
+		}
+		frames := decodeNormalizerFrames(t, append(ch1, ch2...))
+		if len(frames) != 2 {
+			t.Fatalf("frames = %d, want 2", len(frames))
+		}
+		tc0 := frames[0]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+		if tc0["id"] != "call_real" || tc0["type"] != "function" {
+			t.Fatalf("first chunk = %#v, want id=call_real type=function", tc0)
+		}
+		tc1 := frames[1]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+		if _, hasID := tc1["id"]; hasID {
+			t.Fatalf("second chunk must omit id, got %#v", tc1)
+		}
+		if _, hasType := tc1["type"]; hasType {
+			t.Fatalf("second chunk must omit empty type, got %#v", tc1)
+		}
+		fn1 := tc1["function"].(map[string]any)
+		if _, hasName := fn1["name"]; hasName {
+			t.Fatalf("second chunk must strip repeated name, got %#v", fn1)
+		}
+		if fn1["arguments"] != "}" {
+			t.Fatalf("arguments = %#v, want }", fn1["arguments"])
+		}
+	})
+
+	t.Run("blank first id synthesized and late name preserved", func(t *testing.T) {
+		raw := "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"   \",\"function\":{\"name\":\"\",\"arguments\":\"{\"}}]}}]}\n\n" +
+			"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"lookup\",\"arguments\":\"\\\"k\\\":1\"}}]}}]}\n\n" +
+			"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"lookup\",\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+			"data: [DONE]\n\n"
+		n := NewStreamNormalizer("glm-5", false)
+		ch1, err := n.Push([]byte(raw))
+		if err != nil {
+			t.Fatalf("Push error: %+v", err)
+		}
+		ch2, err := n.Finish()
+		if err != nil {
+			t.Fatalf("Finish error: %+v", err)
+		}
+		frames := decodeNormalizerFrames(t, append(ch1, ch2...))
+		if len(frames) != 3 {
+			t.Fatalf("frames = %d, want 3", len(frames))
+		}
+		tc0 := frames[0]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+		id0, _ := tc0["id"].(string)
+		if !strings.HasPrefix(id0, "call_wb_") || len(id0) != len("call_wb_")+16 {
+			t.Fatalf("synthesized id = %q, want call_wb_<16 hex>", id0)
+		}
+		if tc0["type"] != "function" {
+			t.Fatalf("type = %v, want function", tc0["type"])
+		}
+		if _, hasName := tc0["function"].(map[string]any)["name"]; hasName {
+			t.Fatalf("blank first name should be omitted: %#v", tc0["function"])
+		}
+		tc1 := frames[1]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+		if tc1["function"].(map[string]any)["name"] != "lookup" {
+			t.Fatalf("late name should be preserved: %#v", tc1)
+		}
+		tc2 := frames[2]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+		if _, hasName := tc2["function"].(map[string]any)["name"]; hasName {
+			t.Fatalf("third chunk should strip repeated name: %#v", tc2)
+		}
+	})
+}
+
+func TestAggregateSSEToolCallIDStability(t *testing.T) {
+	t.Run("fills missing id and avoids name duplication or id overwrite", func(t *testing.T) {
+		raw := "data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"arguments\":\"{\"}}]}}]}\n\n" +
+			"data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"Bash\",\"arguments\":\"\\\"cmd\\\":\"}}]}}]}\n\n" +
+			"data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"Bash\",\"arguments\":\"\\\"ls\\\"}\"}}]}}]}\n\n" +
+			"data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_keep\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"p\\\":\\\"a\\\"\"}}]}}]}\n\n" +
+			"data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_other\",\"function\":{\"name\":\"Read\",\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+			"data: [DONE]\n\n"
+		out, _, err := AggregateSSE([]byte(raw), "glm-5", false)
+		if err != nil {
+			t.Fatalf("AggregateSSE: %v", err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(out, &resp); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		tcs := resp["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)["tool_calls"].([]any)
+		if len(tcs) != 2 {
+			t.Fatalf("tool_calls len = %d, want 2", len(tcs))
+		}
+		tc0 := tcs[0].(map[string]any)
+		id0, _ := tc0["id"].(string)
+		if !strings.HasPrefix(id0, "call_wb_") || len(id0) != len("call_wb_")+16 {
+			t.Fatalf("tc0 id = %q, want call_wb_<16 hex>", id0)
+		}
+		if tc0["type"] != "function" {
+			t.Fatalf("tc0 type = %v, want function", tc0["type"])
+		}
+		fn0 := tc0["function"].(map[string]any)
+		if fn0["name"] != "Bash" || fn0["arguments"] != "{\"cmd\":\"ls\"}" {
+			t.Fatalf("tc0 function = %#v", fn0)
+		}
+		tc1 := tcs[1].(map[string]any)
+		if tc1["id"] != "call_keep" {
+			t.Fatalf("tc1 id = %v, want call_keep (must not overwrite)", tc1["id"])
+		}
+		fn1 := tc1["function"].(map[string]any)
+		if fn1["name"] != "Read" || fn1["arguments"] != "{\"p\":\"a\"}" {
+			t.Fatalf("tc1 function = %#v", fn1)
+		}
+	})
+
+	t.Run("merges chunks without index by matching id", func(t *testing.T) {
+		raw := "data: {\"id\":\"x2\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"call_noidx\",\"function\":{\"name\":\"ping\",\"arguments\":\"{\"}}]}}]}\n\n" +
+			"data: {\"id\":\"x2\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"call_noidx\",\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+			"data: [DONE]\n\n"
+		out, _, err := AggregateSSE([]byte(raw), "glm-5", false)
+		if err != nil {
+			t.Fatalf("AggregateSSE: %v", err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(out, &resp); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		tcs := resp["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)["tool_calls"].([]any)
+		if len(tcs) != 1 {
+			t.Fatalf("tool_calls len = %d, want 1 (%#v)", len(tcs), tcs)
+		}
+		fn := tcs[0].(map[string]any)["function"].(map[string]any)
+		if fn["name"] != "ping" || fn["arguments"] != "{}" {
+			t.Fatalf("fn = %#v", fn)
+		}
+	})
+}

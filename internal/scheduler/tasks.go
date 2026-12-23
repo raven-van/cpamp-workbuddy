@@ -835,6 +835,68 @@ func (s *Scheduler) poolEmptyGuard(ctx context.Context, acct loadedAccount) (poo
 	return poolGuardSafe, true
 }
 
+// ensureFreshCredential proactively refreshes a near-expiry or expired credential
+// before running an upstream maintenance task. On failure it populates res and
+// returns ok=false unless the token is still valid and the error is transient.
+func (s *Scheduler) ensureFreshCredential(
+	ctx context.Context,
+	cfg config.Config,
+	acct loadedAccount,
+	taskLabel string,
+	res *AccountTaskResult,
+) (loadedAccount, bool) {
+	cred := acct.Cred
+	now := s.now()
+	if !cred.NeedsRefresh(now, checkinProactiveRefreshSkew) || s.refresher == nil {
+		return acct, true
+	}
+	refreshed, err := s.refresher.RefreshCredential(ctx, cred)
+	if err != nil {
+		kind := s.classifyRefreshError(err)
+		switch kind {
+		case RefreshErrorRateLimit:
+			res.Status = "skipped_rate_limited"
+			res.Error = err.Error()
+			return acct, false
+		case RefreshErrorSessionDead, RefreshErrorAuthRejected:
+			_, autoDisabled, _ := s.handleAuthFailure(ctx, cfg, acct, cred, kind, err)
+			if autoDisabled {
+				res.Status = "auto_disabled"
+			} else {
+				res.Status = "auth_failed"
+			}
+			res.Error = err.Error()
+			return acct, false
+		default:
+			if cred.NeedsRefresh(now, 0) {
+				res.Status = "failed"
+				res.Error = fmt.Sprintf("proactive refresh failed: %v", err)
+				return acct, false
+			}
+			s.log(ctx, "warn", "proactive pre-"+taskLabel+" refresh failed; continuing with valid token", map[string]any{
+				"account": acct.Key,
+				"error":   err.Error(),
+			})
+			return acct, true
+		}
+	}
+	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) {
+		applyRefreshedToken(latest, acct.Cred, refreshed, now.Unix())
+	})
+	if saveErr != nil {
+		s.log(ctx, "warn", "failed to persist proactively refreshed credential", map[string]any{
+			"account": acct.Key,
+			"error":   saveErr.Error(),
+		})
+	}
+	if updated.AccessToken != "" {
+		acct.Cred = updated
+	} else {
+		acct.Cred = refreshed
+	}
+	return acct, true
+}
+
 // runCheckinAccount executes TaskCheckin for one account.
 func (s *Scheduler) runCheckinAccount(
 	ctx context.Context,
@@ -893,54 +955,12 @@ func (s *Scheduler) runCheckinAccount(
 		return res
 	}
 
-	cred := acct.Cred
-	now := s.now()
-	if cred.NeedsRefresh(now, checkinProactiveRefreshSkew) && s.refresher != nil {
-		refreshed, err := s.refresher.RefreshCredential(ctx, cred)
-		if err != nil {
-			kind := s.classifyRefreshError(err)
-			switch kind {
-			case RefreshErrorRateLimit:
-				res.Status = "skipped_rate_limited"
-				res.Error = err.Error()
-				return res
-			case RefreshErrorSessionDead, RefreshErrorAuthRejected:
-				_, autoDisabled, _ := s.handleAuthFailure(ctx, cfg, acct, cred, kind, err)
-				if autoDisabled {
-					res.Status = "auto_disabled"
-				} else {
-					res.Status = "auth_failed"
-				}
-				res.Error = err.Error()
-				return res
-			default:
-				if cred.NeedsRefresh(now, 0) {
-					res.Status = "failed"
-					res.Error = fmt.Sprintf("proactive refresh failed: %v", err)
-					return res
-				}
-				s.log(ctx, "warn", "proactive pre-checkin refresh failed; continuing with valid token", map[string]any{
-					"account": acct.Key,
-					"error":   err.Error(),
-				})
-			}
-		} else {
-			updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) {
-				applyRefreshedToken(latest, acct.Cred, refreshed, now.Unix())
-			})
-			if saveErr != nil {
-				s.log(ctx, "warn", "failed to persist proactively refreshed credential", map[string]any{
-					"account": acct.Key,
-					"error":   saveErr.Error(),
-				})
-			}
-			if updated.AccessToken != "" {
-				cred = updated
-			} else {
-				cred = refreshed
-			}
-		}
+	var ok bool
+	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "checkin", &res)
+	if !ok {
+		return res
 	}
+	cred := acct.Cred
 
 	if s.httpClient == nil {
 		res.Status = "failed"
@@ -1427,6 +1447,12 @@ func (s *Scheduler) runActivityAccount(
 	if err := pacer.WaitNext(ctx); err != nil {
 		res.Status = "cancelled"
 		res.Error = err.Error()
+		return res
+	}
+
+	var ok bool
+	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "activity", &res)
+	if !ok {
 		return res
 	}
 
@@ -2116,6 +2142,12 @@ func (s *Scheduler) runTravelAccount(
 		return res
 	}
 
+	var ok bool
+	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "travel", &res)
+	if !ok {
+		return res
+	}
+
 	ep := cfg.Endpoints(acct.Region)
 	headers := region.BillingHeaders(acct.Region, ep, cfg.HeaderOptions(), acct.Cred.AccountContext())
 
@@ -2454,6 +2486,12 @@ func (s *Scheduler) runExperimentalAccount(
 	if err := pacer.WaitNext(ctx); err != nil {
 		res.Status = "cancelled"
 		res.Error = err.Error()
+		return res
+	}
+
+	var ok bool
+	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "experimental", &res)
+	if !ok {
 		return res
 	}
 
