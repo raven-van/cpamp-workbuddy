@@ -123,7 +123,7 @@ jobs:
   build-darwin:
     name: Build darwin/amd64 & darwin/arm64
     needs: prepare
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
