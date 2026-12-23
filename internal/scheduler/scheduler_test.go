@@ -4214,3 +4214,124 @@ func TestCheckinHTTP400AlreadyCheckedInUpdatesGrowth(t *testing.T) {
 		})
 	}
 }
+
+func TestProactiveRefreshForActivityTravelExperimental(t *testing.T) {
+	now := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
+	nearExpiry := now.Add(2 * time.Minute).Unix()
+	expiredAt := now.Add(-5 * time.Minute).Unix()
+	refreshedExpiry := now.Add(24 * time.Hour).Unix()
+
+	tasks := []struct {
+		kind TaskKind
+		url  string
+		body string
+	}{
+		{TaskActivity, "/v2/plugin/report/chat", `{"code":0}`},
+		{TaskTravel, "/activity/growth/buddy/travel/status", `{"code":0,"data":{"status":1}}`},
+		{TaskExperimental, "/v2/activity/growth/tasks", `{"code":0,"data":{"tasks":[]}}`},
+	}
+
+	for _, tc := range tasks {
+		t.Run(string(tc.kind)+"/refreshes_before_upstream_call", func(t *testing.T) {
+			authHost := newFakeAuthHost()
+			cred := cnCred("uid-prerefresh-"+string(tc.kind), nearExpiry)
+			cred.AccessToken = "old-token"
+			authHost.addCredential("idx-"+string(tc.kind), "", cred, nil)
+
+			var refreshCalls atomic.Int32
+			refresher := &fakeRefresher{
+				fn: func(_ context.Context, c authstore.Credential) (authstore.Credential, error) {
+					refreshCalls.Add(1)
+					c.AccessToken = "fresh-token"
+					c.ExpiresAt = refreshedExpiry
+					c.LastRefreshAt = now.Unix()
+					return c, nil
+				},
+			}
+			var seenAuth []string
+			httpClient := &fakeHTTPClient{
+				handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+					seenAuth = append(seenAuth, req.Headers.Get("Authorization"))
+					if strings.Contains(req.URL, tc.url) {
+						return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(tc.body)}, nil
+					}
+					return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{}}`)}, nil
+				},
+			}
+			cfg := config.Default()
+			cfg.ExperimentalActivityTasksEnabled = true
+			cfg.ActivityReportCount = 1
+			cfg.AccountDelayMinSeconds = 0
+			cfg.AccountDelayMaxSeconds = 0
+			sched := New(authHost, httpClient, refresher, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+			sched.SetClock(func() time.Time { return now })
+
+			rec, err := sched.TriggerAccountTask(context.Background(), "idx-"+string(tc.kind), tc.kind)
+			if err != nil {
+				t.Fatalf("TriggerAccountTask(%s) error: %v", tc.kind, err)
+			}
+			if refreshCalls.Load() != 1 {
+				t.Fatalf("refreshCalls = %d, want 1", refreshCalls.Load())
+			}
+			if len(seenAuth) == 0 {
+				t.Fatalf("expected at least 1 upstream HTTP call")
+			}
+			for i, hdr := range seenAuth {
+				if hdr != "Bearer fresh-token" {
+					t.Fatalf("call %d Authorization = %q, want Bearer fresh-token", i, hdr)
+				}
+			}
+			if rec.Failed != 0 {
+				t.Fatalf("unexpected task failure: %+v", rec.Results)
+			}
+			savedResp, _ := authHost.AuthGet(context.Background(), "idx-"+string(tc.kind))
+			saved, _, _ := authstore.Parse(savedResp.JSON, region.ProviderCN)
+			if saved.AccessToken != "fresh-token" {
+				t.Fatalf("persisted AccessToken = %q, want fresh-token", saved.AccessToken)
+			}
+		})
+
+		t.Run(string(tc.kind)+"/expired_transient_refresh_fail_skips_upstream", func(t *testing.T) {
+			authHost := newFakeAuthHost()
+			cred := cnCred("uid-expired-"+string(tc.kind), expiredAt)
+			cred.AccessToken = "expired-token"
+			authHost.addCredential("idx-exp-"+string(tc.kind), "", cred, nil)
+
+			refresher := &fakeRefresher{
+				fn: func(_ context.Context, _ authstore.Credential) (authstore.Credential, error) {
+					return authstore.Credential{}, errors.New("temporary network timeout")
+				},
+			}
+			var upstreamCalls atomic.Int32
+			httpClient := &fakeHTTPClient{
+				handler: func(_ context.Context, _ pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+					upstreamCalls.Add(1)
+					return pluginapi.HTTPResponse{StatusCode: 401}, nil
+				},
+			}
+			cfg := config.Default()
+			cfg.ExperimentalActivityTasksEnabled = true
+			cfg.ActivityReportCount = 1
+			cfg.AccountDelayMinSeconds = 0
+			cfg.AccountDelayMaxSeconds = 0
+			sched := New(authHost, httpClient, refresher, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+			sched.SetClock(func() time.Time { return now })
+
+			rec, err := sched.TriggerAccountTask(context.Background(), "idx-exp-"+string(tc.kind), tc.kind)
+			if err != nil {
+				t.Fatalf("TriggerAccountTask(%s) error: %v", tc.kind, err)
+			}
+			if upstreamCalls.Load() != 0 {
+				t.Fatalf("upstreamCalls = %d, want 0 (must not send expired token and trigger false 401)", upstreamCalls.Load())
+			}
+			if len(rec.Results) != 1 || rec.Results[0].Status != "failed" {
+				t.Fatalf("results = %+v, want status=failed", rec.Results)
+			}
+			savedResp, _ := authHost.AuthGet(context.Background(), "idx-exp-"+string(tc.kind))
+			saved, _, _ := authstore.Parse(savedResp.JSON, region.ProviderCN)
+			if saved.ConsecutiveAuthFailures != 0 {
+				t.Fatalf("ConsecutiveAuthFailures = %d, want 0 on transient refresh error", saved.ConsecutiveAuthFailures)
+			}
+		})
+	}
+}
