@@ -24,8 +24,11 @@ func TestDefaultValues(t *testing.T) {
 	if def.ExperimentalActivityTasksEnabled {
 		t.Error("experimental_activity_tasks_enabled must default false")
 	}
-	if def.RandomDelayMinutes != 0 {
-		t.Errorf("random_delay_minutes = %d, want 0", def.RandomDelayMinutes)
+	if def.RandomDelayMinutes != 15 {
+		t.Errorf("random_delay_minutes = %d, want 15", def.RandomDelayMinutes)
+	}
+	if def.AccountDelayMinSeconds != 3 || def.AccountDelayMaxSeconds != 10 {
+		t.Errorf("account_delay = [%d, %d], want [3, 10]", def.AccountDelayMinSeconds, def.AccountDelayMaxSeconds)
 	}
 	if !reflect.DeepEqual(def.CheckinHours, []int{9, 21}) {
 		t.Errorf("checkin_hours = %v", def.CheckinHours)
@@ -179,6 +182,33 @@ func TestValidateAcceptsBoundaryValues(t *testing.T) {
 	cfg.GlobalModelPrefix = ""
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("empty equal prefixes must validate: %v", err)
+	}
+}
+
+func TestParseSingleAccountDelayOverrideKeepsValidRange(t *testing.T) {
+	// Setting only account_delay_max_seconds: 0 cleanly disables pacing.
+	cfg, err := Parse([]byte("account_delay_max_seconds: 0\n"))
+	if err != nil {
+		t.Fatalf("Parse(max=0) error: %v", err)
+	}
+	if cfg.AccountDelayMinSeconds != 0 || cfg.AccountDelayMaxSeconds != 0 {
+		t.Fatalf("max=0 => [%d, %d], want [0, 0]", cfg.AccountDelayMinSeconds, cfg.AccountDelayMaxSeconds)
+	}
+	// Setting only account_delay_max_seconds: 2 clamps default min=3 down to 2.
+	cfg, err = Parse([]byte("account_delay_max_seconds: 2\n"))
+	if err != nil {
+		t.Fatalf("Parse(max=2) error: %v", err)
+	}
+	if cfg.AccountDelayMinSeconds != 2 || cfg.AccountDelayMaxSeconds != 2 {
+		t.Fatalf("max=2 => [%d, %d], want [2, 2]", cfg.AccountDelayMinSeconds, cfg.AccountDelayMaxSeconds)
+	}
+	// Setting only account_delay_min_seconds: 30 raises default max=10 up to 30.
+	cfg, err = Parse([]byte("account_delay_min_seconds: 30\n"))
+	if err != nil {
+		t.Fatalf("Parse(min=30) error: %v", err)
+	}
+	if cfg.AccountDelayMinSeconds != 30 || cfg.AccountDelayMaxSeconds != 30 {
+		t.Fatalf("min=30 => [%d, %d], want [30, 30]", cfg.AccountDelayMinSeconds, cfg.AccountDelayMaxSeconds)
 	}
 }
 

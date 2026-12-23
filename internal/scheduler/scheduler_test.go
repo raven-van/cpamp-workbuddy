@@ -1666,11 +1666,11 @@ func TestLifecycleStartReconfigureQuiesceShutdownAndNoGoroutineLeak(t *testing.T
 	cfg := config.Default()
 	cfg.SchedulerEnabled = true
 	cfg.CheckinEnabled = true
-	cfg.CheckinHours = []int{9} // current hour -> fires immediately on Start!
+	cfg.CheckinHours = []int{9} // current hour -> fires immediately on Start when random delay is 0
+	cfg.RandomDelayMinutes = 0
 	cfg.KeepaliveEnabled = false
 	cfg.ActivityEnabled = false
 	cfg.TravelEnabled = false
-
 	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
 	sched.SetClock(func() time.Time { return now })
 
@@ -1811,6 +1811,70 @@ func TestLifecycleStartReconfigureQuiesceShutdownAndNoGoroutineLeak(t *testing.T
 	}
 	if after := runtime.NumGoroutine(); after > baseline {
 		t.Fatalf("goroutine leak detected: baseline=%d after=%d", baseline, after)
+	}
+}
+
+func TestScheduledRunShufflesAccountsAndAppliesDefaultStagger(t *testing.T) {
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	farExpiry := now.Add(30 * 24 * time.Hour).Unix()
+	authHost := newFakeAuthHost()
+	for _, id := range []string{"idx-a", "idx-b", "idx-c", "idx-d"} {
+		authHost.addCredential(id, "", cnCred("uid-"+id, farExpiry), nil)
+	}
+
+	httpClient := &fakeHTTPClient{
+		handler: func(_ context.Context, _ pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0}`)}, nil
+		},
+	}
+
+	var sleeps []time.Duration
+	cfg := config.Default() // uses default AccountDelayMinSeconds=3, AccountDelayMaxSeconds=10
+	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
+	sched.SetClock(func() time.Time { return now })
+	sched.SetSleepFunc(func(_ context.Context, d time.Duration) error {
+		sleeps = append(sleeps, d)
+		return nil
+	})
+	// Deterministic RNG picking index 0 in Fisher-Yates rotates [a,b,c,d] -> [b,c,d,a].
+	sched.SetRandIntn(func(_ int) int { return 0 })
+
+	rec := sched.executeTask(context.Background(), cfg, TaskCheckin, true, "2026-12-16-09")
+	if rec.Succeeded != 4 || rec.Failed != 0 {
+		t.Fatalf("scheduled checkin failed: %+v", rec)
+	}
+	gotScheduled := make([]string, 0, len(rec.Results))
+	for _, r := range rec.Results {
+		gotScheduled = append(gotScheduled, r.AuthIndex)
+	}
+	if got := strings.Join(gotScheduled, ","); got != "idx-b,idx-c,idx-d,idx-a" {
+		t.Fatalf("scheduled order = %q, want shuffled \"idx-b,idx-c,idx-d,idx-a\"", got)
+	}
+	// Default [3s, 10s] stagger with randIntn=0 -> 3 sleeps of 3s for 4 active accounts.
+	if len(sleeps) != 3 {
+		t.Fatalf("default scheduled stagger sleeps = %v, want 3 delays", sleeps)
+	}
+	for i, d := range sleeps {
+		if d != 3*time.Second {
+			t.Fatalf("sleep[%d] = %v, want 3s", i, d)
+		}
+	}
+
+	// Manual TriggerNow (scheduled=false) preserves deterministic enumeration order and zero stagger.
+	sleeps = nil
+	manualRec, err := sched.TriggerNow(context.Background(), TaskCheckin)
+	if err != nil {
+		t.Fatalf("TriggerNow: %v", err)
+	}
+	gotManual := make([]string, 0, len(manualRec.Results))
+	for _, r := range manualRec.Results {
+		gotManual = append(gotManual, r.AuthIndex)
+	}
+	if got := strings.Join(gotManual, ","); got != "idx-a,idx-b,idx-c,idx-d" {
+		t.Fatalf("manual order = %q, want unshuffled \"idx-a,idx-b,idx-c,idx-d\"", got)
+	}
+	if len(sleeps) != 0 {
+		t.Fatalf("manual run must not sleep, got %v", sleeps)
 	}
 }
 
