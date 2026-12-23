@@ -2769,7 +2769,7 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
     var skipBlocks = skipTasks || isAutoDisabled || isRuntimeOnly;
     if (refreshBtn) {
       refreshBtn.disabled = !(canProbe && routeDeclared("POST", declaredRoutePath("/account/growth/refresh")));
-      refreshBtn.textContent = growthRefreshingAuth === currentAuth ? t("action.running") : t("action.refreshGrowth");
+      refreshBtn.textContent = (!!growthRefreshingAuth && growthRefreshingAuth === currentAuth) ? t("action.running") : t("action.refreshGrowth");
     }
     if (runBtn) {
       var isRunningThis = runningTask === "activity" && runningTaskAuth === currentAuth;
@@ -3019,6 +3019,8 @@ if (typeof window !== "undefined") { window.WB_SNAPSHOT = WB_SNAPSHOT; }
       var nextIso = canonicalNextRuns[taskName];
       var autoBlocksTask = isAutoDisabled && taskName !== "keepalive";
       var taskSkipped = isRuntimeOnly || autoBlocksTask || (skipTasks && taskName !== "keepalive");
+
+      var tr = document.createElement("tr");
       var tdTask = document.createElement("td");
       var tdTaskStack = document.createElement("span");
       tdTaskStack.className = "wb-cell-stack";
