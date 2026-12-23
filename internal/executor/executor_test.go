@@ -477,10 +477,102 @@ func TestPrepareRequestNormalizesMessagesAndTools(t *testing.T) {
 	if mode["type"] != "string" {
 		t.Fatalf("mode.type = %v, want string", mode["type"])
 	}
-	// tool_choice name moved into function.
-	tc := body["tool_choice"].(map[string]any)
-	if fn, ok := tc["function"].(map[string]any); !ok || fn["name"] != "f" {
-		t.Fatalf("tool_choice not normalized: %+v", tc)
+	// tool_choice object must be normalized to string "required" with tools filtered to "f".
+	if got, ok := body["tool_choice"].(string); !ok || got != "required" {
+		t.Fatalf("tool_choice = %#v, want string \"required\"", body["tool_choice"])
+	}
+	if gotTools, ok := body["tools"].([]any); !ok || len(gotTools) != 1 {
+		t.Fatalf("tools = %#v, want 1 matched tool", body["tools"])
+	}
+}
+
+func TestNormalizeToolChoiceObjectsToString(t *testing.T) {
+	cases := []struct {
+		name          string
+		raw           string
+		wantChoice    string
+		wantToolCount int
+		wantFirstTool string
+	}{
+		{
+			name:          "responses function object filters matching tool",
+			raw:           `{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"respond"}}],"tool_choice":{"type":"function","name":"respond"}}`,
+			wantChoice:    "required",
+			wantToolCount: 1,
+			wantFirstTool: "respond",
+		},
+		{
+			name:          "chat completions function object filters matching tool",
+			raw:           `{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"b"}}],"tool_choice":{"type":"function","function":{"name":"a"}}}`,
+			wantChoice:    "required",
+			wantToolCount: 1,
+			wantFirstTool: "a",
+		},
+		{
+			name:          "named function absent from tools falls back to auto",
+			raw:           `{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}}],"tool_choice":{"type":"function","name":"missing"}}`,
+			wantChoice:    "auto",
+			wantToolCount: 1,
+			wantFirstTool: "a",
+		},
+		{
+			name:       "type auto object becomes string auto",
+			raw:        `{"messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"auto"}}`,
+			wantChoice: "auto",
+		},
+		{
+			name:       "type none object becomes string none",
+			raw:        `{"messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"none"}}`,
+			wantChoice: "none",
+		},
+		{
+			name:       "type required object becomes string required",
+			raw:        `{"messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"required"}}`,
+			wantChoice: "required",
+		},
+		{
+			name:       "type any object becomes string required",
+			raw:        `{"messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"any"}}`,
+			wantChoice: "required",
+		},
+		{
+			name:       "unknown object falls back to auto",
+			raw:        `{"messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"custom"}}`,
+			wantChoice: "auto",
+		},
+		{
+			name:       "plain string preserved",
+			raw:        `{"messages":[{"role":"user","content":"hi"}],"tool_choice":"none"}`,
+			wantChoice: "none",
+		},
+	}
+	res := ModelResolution{ExternalID: "deepseek-v4.1-flash", UpstreamID: "deepseek-v4.1-flash", SupportedEfforts: []string{"high", "max"}, DefaultEffort: "high"}
+	cfg := testCfg()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, _, err := PrepareRequest([]byte(tc.raw), region.RegionGlobal, res, cfg)
+			if err != nil {
+				t.Fatalf("PrepareRequest: %v", err)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(out, &body); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			got, ok := body["tool_choice"].(string)
+			if !ok || got != tc.wantChoice {
+				t.Fatalf("tool_choice = %#v, want string %q", body["tool_choice"], tc.wantChoice)
+			}
+			if tc.wantToolCount > 0 {
+				tools, ok := body["tools"].([]any)
+				if !ok || len(tools) != tc.wantToolCount {
+					t.Fatalf("tools len = %d (%#v), want %d", len(tools), body["tools"], tc.wantToolCount)
+				}
+				fn := tools[0].(map[string]any)["function"].(map[string]any)
+				if fn["name"] != tc.wantFirstTool {
+					t.Fatalf("first tool = %v, want %q", fn["name"], tc.wantFirstTool)
+				}
+			}
+		})
 	}
 }
 
