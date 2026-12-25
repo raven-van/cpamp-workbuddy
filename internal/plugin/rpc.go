@@ -168,7 +168,6 @@ func New(hostClient *hostclient.Client) *Runtime {
 	cfgFn := rt.Config
 
 	rt.oauth = oauth.New(hostClient, hostClient, cfgFn)
-	rt.oauth.SetRevocationPersister(oauth.NewAuthHostRevocationPersister(hostClient, hostClient))
 	rt.models = models.New(hostClient, hostClient, cfgFn)
 	rt.executor = executor.New(hostClient, hostClient, modelResolverAdapter{catalog: rt.models}, hostClient, cfgFn)
 	rt.quota = quota.New(hostClient, hostClient, cfgFn)
@@ -217,6 +216,15 @@ func (r *Runtime) Config() config.Config {
 // Scheduler returns the underlying background scheduler (primarily for tests).
 func (r *Runtime) Scheduler() *scheduler.Scheduler {
 	return r.scheduler
+}
+
+func (r *Runtime) observeHostAuthDir(dir string) {
+	if r == nil || r.scheduler == nil {
+		return
+	}
+	if trimmed := strings.TrimSpace(dir); trimmed != "" {
+		r.scheduler.SetHostAuthDir(trimmed)
+	}
 }
 
 // HandleCall dispatches a single CPA v8 RPC method and always returns a JSON pluginabi.Envelope.
@@ -295,26 +303,29 @@ func (r *Runtime) dispatch(ctx context.Context, method string, raw []byte) (any,
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.oauth.ParseAuth(ctx, req)
 	case pluginabi.MethodAuthLoginStart:
 		var req rpcAuthLoginStartRequest
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.oauth.StartLogin(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.AuthLoginStartRequest)
 	case pluginabi.MethodAuthLoginPoll:
 		var req rpcAuthLoginPollRequest
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.oauth.PollLogin(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.AuthLoginPollRequest)
 	case pluginabi.MethodAuthRefresh:
 		var req rpcAuthRefreshRequest
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.oauth.RefreshAuth(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.AuthRefreshRequest)
-
 	case pluginabi.MethodModelStatic:
 		var req pluginapi.StaticModelRequest
 		if err := decodeRequest(raw, &req); err != nil {

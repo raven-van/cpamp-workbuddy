@@ -20,28 +20,35 @@ import (
 
 // Credential is the canonical WorkBuddy credential persisted in CPA auth JSON files.
 type Credential struct {
-	Type                    string         `json:"type"`
-	Realm                   string         `json:"realm"`
-	AccessToken             string         `json:"access_token"`
-	RefreshToken            string         `json:"refresh_token"`
-	ExpiresAt               int64          `json:"expires_at,omitempty"`
-	RefreshExpiresAt        int64          `json:"refresh_expires_at,omitempty"`
-	Domain                  string         `json:"domain,omitempty"`
-	UID                     string         `json:"uid"`
-	EnterpriseID            string         `json:"enterprise_id,omitempty"`
-	Nickname                string         `json:"nickname,omitempty"`
-	DeviceToken             string         `json:"device_token,omitempty"`
-	Region                  string         `json:"region,omitempty"`
-	CNProfile               string         `json:"cn_profile,omitempty"`
-	SkipTasks               bool           `json:"skip_tasks,omitempty"`
-	Disabled                bool           `json:"disabled,omitempty"`
-	DisabledReason          string         `json:"disabled_reason,omitempty"`
-	DisabledBy              string         `json:"disabled_by,omitempty"`
-	ConsecutiveAuthFailures int            `json:"consecutive_auth_failures,omitempty"`
-	LastRefreshAt           int64          `json:"last_refresh_at,omitempty"`
-	RevokedRTFingerprint    string         `json:"revoked_rt_fp,omitempty"`
-	SessionRevokedAt        int64          `json:"session_revoked_at,omitempty"`
-	Extra                   map[string]any `json:"-"`
+	Type                    string `json:"type"`
+	Realm                   string `json:"realm"`
+	AccessToken             string `json:"access_token"`
+	RefreshToken            string `json:"refresh_token"`
+	ExpiresAt               int64  `json:"expires_at,omitempty"`
+	RefreshExpiresAt        int64  `json:"refresh_expires_at,omitempty"`
+	Domain                  string `json:"domain,omitempty"`
+	UID                     string `json:"uid"`
+	EnterpriseID            string `json:"enterprise_id,omitempty"`
+	Nickname                string `json:"nickname,omitempty"`
+	DeviceToken             string `json:"device_token,omitempty"`
+	Region                  string `json:"region,omitempty"`
+	CNProfile               string `json:"cn_profile,omitempty"`
+	SkipTasks               bool   `json:"skip_tasks,omitempty"`
+	Disabled                bool   `json:"disabled,omitempty"`
+	DisabledReason          string `json:"disabled_reason,omitempty"`
+	DisabledBy              string `json:"disabled_by,omitempty"`
+	ConsecutiveAuthFailures int    `json:"consecutive_auth_failures,omitempty"`
+	LastRefreshAt           int64  `json:"last_refresh_at,omitempty"`
+	RevokedRTFingerprint    string `json:"revoked_rt_fp,omitempty"`
+	SessionRevokedAt        int64  `json:"session_revoked_at,omitempty"`
+	// ClearAutoDisabled is an in-memory-only signal set when a credential
+	// explicitly recovers from scheduler_auth auto-disable. When true (and
+	// Disabled is false), ToAuthData emits disabled=false and empty
+	// disabled_by/disabled_reason so CPA's MergeExistingAuthMetadata clears
+	// the prior auto-disable state; otherwise ToAuthData omits those keys so
+	// CPA preserves user-managed manual disables.
+	ClearAutoDisabled bool           `json:"-"`
+	Extra             map[string]any `json:"-"`
 }
 
 // DisabledBy provenance values. Legacy files with disabled=true and no
@@ -79,54 +86,93 @@ func Parse(rawJSON []byte, hintProvider string) (Credential, bool, error) {
 		return Credential{}, false, nil
 	}
 
-	// Support legacy workbuddy2api nested shape: {"auth": {...}, "account": {...}}
-	authObj := mapField(obj, "auth")
-	acctObj := mapField(obj, "account")
+	// Canonical top-level WorkBuddy files (explicit workbuddy-cn / workbuddy-global
+	// type plus canonical top-level token/metadata keys) must NEVER fall back to
+	// legacy camelCase aliases (expiresAt, enterpriseId, ...) or nested auth/account
+	// maps, preventing CPA re-login metadata merge from resurrecting stale legacy fields.
+	_, hasCanonicalType := region.FromProvider(rawType)
+	_, hasExpiresAtKey := obj["expires_at"]
+	_, hasEnterpriseIDKey := obj["enterprise_id"]
+	_, hasDomainKey := obj["domain"]
+	isCanonicalTopLevel := hasCanonicalType &&
+		(stringField(obj, "access_token") != "" || hasExpiresAtKey || hasEnterpriseIDKey || hasDomainKey)
 
-	accessToken := firstNonEmpty(
-		stringField(obj, "access_token"),
-		stringField(obj, "accessToken"),
-		stringField(authObj, "accessToken"),
-		stringField(authObj, "access_token"),
-	)
-	refreshToken := firstNonEmpty(
-		stringField(obj, "refresh_token"),
-		stringField(obj, "refreshToken"),
-		stringField(authObj, "refreshToken"),
-		stringField(authObj, "refresh_token"),
-	)
-	uid := firstNonEmpty(
-		stringField(obj, "uid"),
-		stringField(acctObj, "uid"),
-		stringField(obj, "user_id"),
-	)
-	domain := firstNonEmpty(
-		stringField(obj, "domain"),
-		stringField(authObj, "domain"),
-	)
-	rawRealm := firstNonEmpty(
-		stringField(obj, "realm"),
-		stringField(authObj, "realm"),
-	)
-	enterpriseID := firstNonEmpty(
-		stringField(obj, "enterprise_id"),
-		stringField(obj, "enterpriseId"),
-		stringField(acctObj, "enterpriseId"),
-		stringField(acctObj, "enterprise_id"),
-	)
-	nickname := firstNonEmpty(
-		stringField(obj, "nickname"),
-		stringField(acctObj, "nickname"),
-	)
-	deviceToken := firstNonEmpty(
-		stringField(obj, "device_token"),
-		stringField(obj, "deviceToken"),
-	)
-	countryRegion := strings.ToUpper(strings.TrimSpace(firstNonEmpty(
-		stringField(obj, "region"),
-		stringField(acctObj, "region"),
-	)))
+	var authObj, acctObj map[string]any
+	if !isCanonicalTopLevel {
+		// Support legacy workbuddy2api nested shape: {"auth": {...}, "account": {...}}
+		authObj = mapField(obj, "auth")
+		acctObj = mapField(obj, "account")
+	}
 
+	var (
+		accessToken   string
+		refreshToken  string
+		uid           string
+		domain        string
+		rawRealm      string
+		enterpriseID  string
+		nickname      string
+		deviceToken   string
+		countryRegion string
+	)
+	if isCanonicalTopLevel {
+		accessToken = stringField(obj, "access_token")
+		refreshToken = stringField(obj, "refresh_token")
+		uid = firstNonEmpty(
+			stringField(obj, "uid"),
+			stringField(obj, "user_id"),
+		)
+		domain = stringField(obj, "domain")
+		rawRealm = stringField(obj, "realm")
+		enterpriseID = stringField(obj, "enterprise_id")
+		nickname = stringField(obj, "nickname")
+		deviceToken = stringField(obj, "device_token")
+		countryRegion = strings.ToUpper(strings.TrimSpace(stringField(obj, "region")))
+	} else {
+		accessToken = firstNonEmpty(
+			stringField(obj, "access_token"),
+			stringField(obj, "accessToken"),
+			stringField(authObj, "accessToken"),
+			stringField(authObj, "access_token"),
+		)
+		refreshToken = firstNonEmpty(
+			stringField(obj, "refresh_token"),
+			stringField(obj, "refreshToken"),
+			stringField(authObj, "refreshToken"),
+			stringField(authObj, "refresh_token"),
+		)
+		uid = firstNonEmpty(
+			stringField(obj, "uid"),
+			stringField(acctObj, "uid"),
+			stringField(obj, "user_id"),
+		)
+		domain = firstNonEmpty(
+			stringField(obj, "domain"),
+			stringField(authObj, "domain"),
+		)
+		rawRealm = firstNonEmpty(
+			stringField(obj, "realm"),
+			stringField(authObj, "realm"),
+		)
+		enterpriseID = firstNonEmpty(
+			stringField(obj, "enterprise_id"),
+			stringField(obj, "enterpriseId"),
+			stringField(acctObj, "enterpriseId"),
+			stringField(acctObj, "enterprise_id"),
+		)
+		nickname = firstNonEmpty(
+			stringField(obj, "nickname"),
+			stringField(acctObj, "nickname"),
+		)
+		deviceToken = firstNonEmpty(
+			stringField(obj, "device_token"),
+			stringField(obj, "deviceToken"),
+		)
+		countryRegion = strings.ToUpper(strings.TrimSpace(firstNonEmpty(
+			stringField(obj, "region"),
+			stringField(acctObj, "region"),
+		)))
+	}
 	// Verify this file actually looks like a WorkBuddy credential before claiming it.
 	isExplicitWB := rawType == region.ProviderCN || rawType == region.ProviderGlobal || rawType == "workbuddy"
 	_, hintValid := region.FromProvider(hintProvider)
@@ -144,39 +190,54 @@ func Parse(rawJSON []byte, hintProvider string) (Credential, bool, error) {
 	}
 
 	reg := resolveCredentialRegion(rawType, rawRealm, hintProvider, domain)
-	expiresAt := normalizeUnixSeconds(firstInt64(
-		int64Field(obj, "expires_at"),
-		int64Field(obj, "expiresAt"),
-		int64Field(authObj, "expiresAt"),
-		int64Field(authObj, "expires_at"),
-	))
+	var (
+		expiresAt        int64
+		refreshExpiresAt int64
+		lastRefreshAt    int64
+	)
+	if isCanonicalTopLevel {
+		expiresAt = normalizeUnixSeconds(int64Field(obj, "expires_at"))
+		refreshExpiresAt = normalizeUnixSeconds(int64Field(obj, "refresh_expires_at"))
+		lastRefreshAt = normalizeUnixSeconds(firstInt64(
+			int64Field(obj, "last_refresh_at"),
+			parseTimeFieldUnix(obj, "last_refresh"),
+			parseTimeFieldUnix(obj, "last_refreshed_at"),
+		))
+	} else {
+		expiresAt = normalizeUnixSeconds(firstInt64(
+			int64Field(obj, "expires_at"),
+			int64Field(obj, "expiresAt"),
+			int64Field(authObj, "expiresAt"),
+			int64Field(authObj, "expires_at"),
+		))
+		refreshExpiresAt = normalizeUnixSeconds(firstInt64(
+			int64Field(obj, "refresh_expires_at"),
+			int64Field(obj, "refreshExpiresAt"),
+			int64Field(authObj, "refresh_expires_at"),
+			int64Field(authObj, "refreshExpiresAt"),
+		))
+		lastRefreshAt = normalizeUnixSeconds(firstInt64(
+			int64Field(obj, "last_refresh_at"),
+			int64Field(obj, "lastRefreshAt"),
+			parseTimeFieldUnix(obj, "last_refresh"),
+			parseTimeFieldUnix(obj, "lastRefresh"),
+			parseTimeFieldUnix(obj, "last_refreshed_at"),
+			parseTimeFieldUnix(obj, "lastRefreshedAt"),
+		))
+	}
 	if expiresAt <= 0 && accessToken != "" {
 		expiresAt = JWTExpiry(accessToken)
 	}
-	refreshExpiresAt := normalizeUnixSeconds(firstInt64(
-		int64Field(obj, "refresh_expires_at"),
-		int64Field(obj, "refreshExpiresAt"),
-		int64Field(authObj, "refresh_expires_at"),
-		int64Field(authObj, "refreshExpiresAt"),
-	))
-	lastRefreshAt := normalizeUnixSeconds(firstInt64(
-		int64Field(obj, "last_refresh_at"),
-		int64Field(obj, "lastRefreshAt"),
-		parseTimeFieldUnix(obj, "last_refresh"),
-		parseTimeFieldUnix(obj, "lastRefresh"),
-		parseTimeFieldUnix(obj, "last_refreshed_at"),
-		parseTimeFieldUnix(obj, "lastRefreshedAt"),
-	))
 	consecutiveFails := int(firstInt64(
 		int64Field(obj, "consecutive_auth_failures"),
 	))
 
 	cnProfile := ""
 	if reg == region.RegionCN {
-		rawProfile := firstNonEmpty(
-			stringField(obj, "cn_profile"),
-			stringField(obj, "cnProfile"),
-		)
+		rawProfile := stringField(obj, "cn_profile")
+		if !isCanonicalTopLevel && rawProfile == "" {
+			rawProfile = stringField(obj, "cnProfile")
+		}
 		if rawProfile != "" {
 			if parsedProfile, ok := region.ParseCNProfile(rawProfile); ok {
 				cnProfile = parsedProfile
@@ -268,6 +329,9 @@ func (c Credential) canonicalize() Credential {
 		} else {
 			out.CNProfile = ""
 		}
+	}
+	if out.Disabled {
+		out.ClearAutoDisabled = false
 	}
 	if out.RevokedRTFingerprint != "" && out.RefreshToken != "" && TokenFingerprint(out.RefreshToken) != out.RevokedRTFingerprint {
 		out.RevokedRTFingerprint = ""
@@ -549,9 +613,6 @@ func (c Credential) ToAuthData(existingFileName string, now time.Time) (pluginap
 		"realm":                     canon.Realm,
 		"uid":                       canon.UID,
 		"oauth_provider":            provider,
-		"disabled":                  canon.Disabled,
-		"disabled_reason":           canon.DisabledReason,
-		"disabled_by":               canon.DisabledBy,
 		"consecutive_auth_failures": canon.ConsecutiveAuthFailures,
 		"nickname":                  canon.Nickname,
 		"domain":                    canon.Domain,
@@ -559,10 +620,29 @@ func (c Credential) ToAuthData(existingFileName string, now time.Time) (pluginap
 		"cn_profile":                canon.CNProfile,
 		"revoked_rt_fp":             canon.RevokedRTFingerprint,
 	}
+	// Three-state disabled emission:
+	//  1. Disabled == true: emit disabled=true plus provenance/reason.
+	//  2. Disabled == false && ClearAutoDisabled == true: explicitly clear a
+	//     scheduler_auth auto-disable (disabled=false + empty provenance/reason).
+	//  3. Disabled == false && !ClearAutoDisabled (normal login/refresh): omit
+	//     disabled/disabled_by/disabled_reason so CPA's MergeExistingAuthMetadata
+	//     preserves user-managed manual disables on re-login.
+	if canon.Disabled {
+		meta["disabled"] = true
+		meta["disabled_reason"] = canon.DisabledReason
+		meta["disabled_by"] = canon.DisabledBy
+	} else if canon.ClearAutoDisabled {
+		meta["disabled"] = false
+		meta["disabled_reason"] = ""
+		meta["disabled_by"] = ""
+	}
 	if canon.ExpiresAt > 0 {
 		meta["expires_at"] = canon.ExpiresAt
 	} else {
 		meta["expires_at"] = ""
+		// Also block legacy camelCase expiresAt resurrection on CPA re-login merge:
+		// CPA's expirationFromMap skips empty expires_at and falls through to expiresAt.
+		meta["expiresAt"] = ""
 	}
 	if canon.SessionRevokedAt > 0 {
 		meta["session_revoked_at"] = canon.SessionRevokedAt

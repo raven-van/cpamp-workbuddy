@@ -57,8 +57,8 @@ func TestDefaultValues(t *testing.T) {
 	if def.CNProfile != region.CNProfileLegacy {
 		t.Errorf("CNProfile default = %q, want %q", def.CNProfile, region.CNProfileLegacy)
 	}
-	if def.ActivityReportCount != 5 || def.AuthFailureDisableThreshold != 3 || !def.AutoDisableOnAuthRejected {
-		t.Error("activity/auth failure defaults mismatch")
+	if def.ActivityReportCount != 5 || def.AuthFailureDisableThreshold != 3 || def.AutoDisableOnAuthRejected {
+		t.Error("activity/auth failure defaults mismatch (AutoDisableOnAuthRejected must default to false)")
 	}
 }
 

@@ -1,8 +1,10 @@
 package authstore
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -88,9 +90,10 @@ func ClassifyChallenge(headers http.Header) ChallengeKind {
 //  3. Auth401TokenRejected: any other HTTP 401.
 func ClassifyAuth401(status int, headers http.Header, body []byte, upstreamCode string) Auth401Classification {
 	challenge := ClassifyChallenge(headers)
-	code := normalizeDigits(upstreamCode)
-	if code == "" && len(body) > 0 {
-		code, _ = extractJSONCode(body)
+	code, _ := parseStrictIntCode(upstreamCode)
+	jsonCode, isJSON := strictJSONCode(body)
+	if code == "" {
+		code = jsonCode
 	}
 
 	if status >= http.StatusInternalServerError {
@@ -101,11 +104,16 @@ func ClassifyAuth401(status int, headers http.Header, body []byte, upstreamCode 
 		}
 	}
 
-	if status >= 200 && status < 300 && code == "0" {
-		return Auth401Classification{
-			Kind:         Auth401None,
-			Challenge:    challenge,
-			UpstreamCode: "",
+	if status >= 200 && status < 300 {
+		// HTTP 2xx must be a valid JSON business envelope with a non-zero
+		// structured error code to trigger revocation classification. Malformed
+		// or non-JSON 2xx payloads are never classified as SessionRevoked.
+		if !isJSON || code == "" || code == "0" {
+			return Auth401Classification{
+				Kind:         Auth401None,
+				Challenge:    challenge,
+				UpstreamCode: "",
+			}
 		}
 	}
 
@@ -113,16 +121,19 @@ func ClassifyAuth401(status int, headers http.Header, body []byte, upstreamCode 
 		code = ""
 	}
 
-	// Non-JSON responses must never be classified as SessionRevoked from a bare
-	// numeric "12153" substring (e.g. gateway/proxy error pages); require either
-	// a structured JSON code 12153, an explicit revocation phrase, or a
-	// WWW-Authenticate "session has been revoked" challenge.
+	// Only allow SessionRevoked on HTTP 401/403 (challenge or structured JSON /
+	// explicit revocation marker) or on a structured JSON business error envelope
+	// carrying a non-zero exact integer code. Non-JSON 400/2xx bodies or loose
+	// digit substrings never trigger SessionRevoked.
+	allowRevocation := status == http.StatusUnauthorized ||
+		status == http.StatusForbidden ||
+		(isJSON && code != "")
 	lowerBody := strings.ToLower(string(body))
-	isRevoked := code == "12153" ||
+	isRevoked := allowRevocation && (code == "12153" ||
 		challenge == ChallengeSessionRevoked ||
 		strings.Contains(lowerBody, "invalid_grant") ||
 		strings.Contains(lowerBody, "refresh token revoked") ||
-		strings.Contains(lowerBody, "offline user session not found")
+		strings.Contains(lowerBody, "offline user session not found"))
 
 	if isRevoked {
 		return Auth401Classification{
@@ -138,7 +149,6 @@ func ClassifyAuth401(status int, headers http.Header, body []byte, upstreamCode 
 			UpstreamCode: code,
 		}
 	}
-
 	contentType := strings.ToLower(strings.TrimSpace(strings.Join(headerValuesFold(headers, "Content-Type"), ", ")))
 	if strings.Contains(contentType, "text/html") ||
 		strings.Contains(lowerBody, "<html") ||
@@ -208,80 +218,98 @@ func SafeAuthDisabledReason(failures int, kind, upstreamCode string, httpStatus 
 	if k == "" {
 		k = "auth_rejected"
 	}
-	code := normalizeDigits(upstreamCode)
+	code, _ := parseStrictIntCode(upstreamCode)
 	if code == "" {
 		code = "none"
 	}
 	return fmt.Sprintf("auto-disabled after %d consecutive auth failures (kind=%s code=%s http_status=%d)", failures, k, code, httpStatus)
 }
 
-func extractJSONCode(body []byte) (string, bool) {
-	trimmed := strings.TrimSpace(string(body))
-	if trimmed == "" || trimmed[0] != '{' {
+// strictJSONCode decodes body as a single valid JSON object (no trailing tokens)
+// and extracts an exact integer business code from code/error_code/errorCode
+// (top-level, error.data, error, or data). Fractional floats (14018.5) and
+// decorated strings ("err-12153-x") are rejected.
+func strictJSONCode(body []byte) (string, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return "", false
 	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
 	var obj map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil || obj == nil {
+	if err := dec.Decode(&obj); err != nil || obj == nil {
 		return "", false
 	}
-	for _, key := range []string{"code", "error_code", "errorCode"} {
-		if c := anyCodeDigits(obj[key]); c != "" {
-			return c, true
-		}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return "", false
 	}
 	if errObj, ok := obj["error"].(map[string]any); ok {
 		if dataObj, ok := errObj["data"].(map[string]any); ok {
 			for _, key := range []string{"code", "error_code", "errorCode"} {
-				if c := anyCodeDigits(dataObj[key]); c != "" {
+				if c, ok := strictAnyIntCode(dataObj[key]); ok {
 					return c, true
 				}
 			}
 		}
 		for _, key := range []string{"code", "error_code", "errorCode"} {
-			if c := anyCodeDigits(errObj[key]); c != "" {
+			if c, ok := strictAnyIntCode(errObj[key]); ok {
 				return c, true
 			}
 		}
 	}
 	if dataObj, ok := obj["data"].(map[string]any); ok {
 		for _, key := range []string{"code", "error_code", "errorCode"} {
-			if c := anyCodeDigits(dataObj[key]); c != "" {
+			if c, ok := strictAnyIntCode(dataObj[key]); ok {
 				return c, true
 			}
+		}
+	}
+	for _, key := range []string{"code", "error_code", "errorCode"} {
+		if c, ok := strictAnyIntCode(obj[key]); ok {
+			return c, true
 		}
 	}
 	return "", true
 }
 
-func anyCodeDigits(v any) string {
+func strictAnyIntCode(v any) (string, bool) {
 	switch c := v.(type) {
 	case nil:
-		return ""
-	case string:
-		return normalizeDigits(c)
-	case float64:
-		return strconv.FormatInt(int64(c), 10)
-	case int64:
-		return strconv.FormatInt(c, 10)
-	case int:
-		return strconv.Itoa(c)
+		return "", false
 	case json.Number:
-		return normalizeDigits(c.String())
+		return parseStrictIntCode(c.String())
+	case string:
+		return parseStrictIntCode(c)
+	case int64:
+		return strconv.FormatInt(c, 10), true
+	case int:
+		return strconv.Itoa(c), true
 	default:
-		return ""
+		return "", false
 	}
 }
 
-func normalizeDigits(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
+func parseStrictIntCode(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
 	}
-	var b strings.Builder
-	for _, r := range raw {
-		if r >= '0' && r <= '9' {
-			b.WriteRune(r)
+	start := 0
+	if s[0] == '-' {
+		if len(s) == 1 {
+			return "", false
+		}
+		start = 1
+	}
+	for i := start; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return "", false
 		}
 	}
-	return b.String()
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return "", false
+	}
+	return strconv.FormatInt(n, 10), true
 }

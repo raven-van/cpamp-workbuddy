@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,8 +44,10 @@ var (
 	ErrSchedulerStopped = errors.New("scheduler is stopped")
 	// ErrAccountNotFound is returned when a single-account operation names an unknown auth_index.
 	ErrAccountNotFound = errors.New("scheduler: account not found")
-	// ErrAccountReadOnly is returned when a single-account mutation targets a runtime-only credential.
+	// ErrAccountReadOnly is returned when a single-account mutation targets a runtime-only or subdirectory credential.
 	ErrAccountReadOnly = errors.New("scheduler: account is runtime-only")
+	// ErrSubdirectoryAuthReadOnly is returned when opt-in host.auth.save refuses to blind-write a subdirectory auth file.
+	ErrSubdirectoryAuthReadOnly = errors.New("scheduler: cannot safely save subdirectory auth file via host.auth.save")
 )
 
 var defaultCheckinRetryDelays = []time.Duration{
@@ -631,12 +634,44 @@ func cloneCredential(cred authstore.Credential) authstore.Credential {
 	return cred.Clone()
 }
 
+// isSubdirectoryAuthFile reports whether acct/resp points to a credential stored
+// inside a subdirectory of AuthDir (which CPA's host.auth.save cannot target
+// safely because host.auth.save always writes to AuthDir/<basename>).
+func (s *Scheduler) isSubdirectoryAuthFile(acct loadedAccount, resp pluginapi.HostAuthGetResponse) bool {
+	for _, candidate := range []string{acct.RuntimeEntry.ID, resp.Name, acct.FileName} {
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed != "" && strings.ContainsAny(trimmed, "/\\") {
+			return true
+		}
+	}
+	filePath := strings.TrimSpace(firstNonEmpty(resp.Path, acct.RuntimeEntry.Path))
+	if filePath == "" {
+		return false
+	}
+	cleanPath := filepath.Clean(filePath)
+	if !filepath.IsAbs(cleanPath) {
+		return filepath.Dir(cleanPath) != "."
+	}
+	authDir := s.getHostAuthDir()
+	if authDir == "" {
+		return false
+	}
+	cleanDir := filepath.Clean(authDir)
+	if !filepath.IsAbs(cleanDir) {
+		if absDir, err := filepath.Abs(cleanDir); err == nil {
+			cleanDir = absDir
+		}
+	}
+	return filepath.Clean(filepath.Dir(cleanPath)) != cleanDir
+}
+
 // mutateCredential serializes credential read-modify-write updates per account.
 // It reloads the latest persisted credential JSON, applies mutate to that copy,
 // and persists the result ONLY when mutate returns changed=true, so concurrent
 // token rotation or user Extra edits are never clobbered by a stale in-memory
-// snapshot. If AuthGet or authstore.Parse fails, it returns an error immediately
-// and aborts saving (never overwriting the physical file with a stale snapshot).
+// snapshot. If AuthGet or authstore.Parse fails, or if the credential lives in
+// a subdirectory that host.auth.save cannot safely address, it returns an error
+// immediately and aborts saving.
 func (s *Scheduler) mutateCredential(
 	ctx context.Context,
 	acct loadedAccount,
@@ -668,6 +703,13 @@ func (s *Scheduler) mutateCredential(
 		}
 		return authstore.Credential{}, fmt.Errorf("parse latest credential %s before save: unrecognized payload", acct.AuthIndex)
 	}
+	if s.isSubdirectoryAuthFile(acct, resp) {
+		s.log(ctx, "warn", "scheduler refused blind host.auth.save for subdirectory auth file", map[string]any{
+			"account":    acct.Key,
+			"auth_index": acct.AuthIndex,
+		})
+		return latest, ErrSubdirectoryAuthReadOnly
+	}
 
 	changed := true
 	if mutate != nil {
@@ -676,7 +718,8 @@ func (s *Scheduler) mutateCredential(
 	if !changed {
 		return latest, nil
 	}
-	if err := s.persistCredential(ctx, acct.FileName, latest); err != nil {
+	saveName := firstNonEmpty(resp.Name, acct.FileName)
+	if err := s.persistCredential(ctx, saveName, latest); err != nil {
 		return latest, err
 	}
 	return latest, nil
@@ -770,6 +813,31 @@ func (s *Scheduler) handleAuthFailureMeta(
 	upstreamCode string,
 	httpStatus int,
 ) (authstore.Credential, bool, error) {
+	now := s.now()
+	// Default Option A contract: when AutoDisableOnAuthRejected is false, the
+	// scheduler MUST NEVER write physical auth JSON via host.auth.save. Track
+	// consecutive auth failures and confirmed session revocations strictly in
+	// bounded per-(account, rtFP) in-memory state instead.
+	if !cfg.AutoDisableOnAuthRejected {
+		latest := cred.Clone()
+		if reloaded, ok := s.reloadAccountCredential(ctx, acct); ok {
+			if strings.TrimSpace(reloaded.AccessToken) != strings.TrimSpace(cred.AccessToken) ||
+				strings.TrimSpace(reloaded.RefreshToken) != strings.TrimSpace(cred.RefreshToken) {
+				return reloaded, false, nil
+			}
+			latest = reloaded
+		}
+		rtFP := authstore.TokenFingerprint(latest.RefreshToken)
+		mem := s.recordMemoryAuthFailure(acct.Key, rtFP, latest.ConsecutiveAuthFailures, kind, now)
+		if mem.consecutiveAuthFailures > latest.ConsecutiveAuthFailures {
+			latest.ConsecutiveAuthFailures = mem.consecutiveAuthFailures
+		}
+		if kind == RefreshErrorSessionDead {
+			latest.MarkSessionRevoked(now)
+		}
+		return latest, false, nil
+	}
+
 	threshold := cfg.AuthFailureDisableThreshold
 	if threshold <= 0 {
 		threshold = 3
@@ -780,14 +848,11 @@ func (s *Scheduler) handleAuthFailureMeta(
 	s.disableMu.Lock()
 	defer s.disableMu.Unlock()
 
-	guardStatus, guardOK := poolGuardSafe, true
-	if cfg.AutoDisableOnAuthRejected {
-		guardStatus, guardOK = s.poolEmptyGuard(ctx, acct)
-	}
+	guardStatus, guardOK := s.poolEmptyGuard(ctx, acct)
 
-	now := s.now()
 	autoDisabled := false
 	poolEmptyProtected := false
+	sameGeneration := false
 	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) bool {
 		// Strict generation isolation: if another writer (e.g. CPA host or re-login)
 		// already replaced AT or RT, never penalize, revoke, disable, or save over it.
@@ -795,6 +860,7 @@ func (s *Scheduler) handleAuthFailureMeta(
 			strings.TrimSpace(latest.RefreshToken) != strings.TrimSpace(cred.RefreshToken) {
 			return false
 		}
+		sameGeneration = true
 		latest.ConsecutiveAuthFailures++
 		if kind == RefreshErrorSessionDead {
 			// Record confirmed revocation bound to current RT even if the pool-empty
@@ -806,7 +872,7 @@ func (s *Scheduler) handleAuthFailureMeta(
 		if latest.Disabled && !latest.IsAutoDisabled() {
 			return true
 		}
-		if !cfg.AutoDisableOnAuthRejected || latest.ConsecutiveAuthFailures < threshold {
+		if latest.ConsecutiveAuthFailures < threshold {
 			return true
 		}
 		if !guardOK {
@@ -830,6 +896,9 @@ func (s *Scheduler) handleAuthFailureMeta(
 		autoDisabled = true
 		return true
 	})
+	if sameGeneration {
+		s.recordMemoryAuthFailure(acct.Key, authstore.TokenFingerprint(updated.RefreshToken), max(0, updated.ConsecutiveAuthFailures-1), kind, now)
+	}
 	if saveErr != nil {
 		autoDisabled = false
 		s.log(ctx, "error", "scheduler failed to persist auth failure state", map[string]any{
@@ -941,7 +1010,7 @@ func (s *Scheduler) poolEmptyGuard(ctx context.Context, acct loadedAccount) (poo
 			(acct.FileName != "" && other.FileName == acct.FileName) {
 			continue
 		}
-		if other.Disabled || other.Cred.IsRevokedForCurrentRT() {
+		if other.Disabled || s.isSessionRevoked(other.Key, other.Cred) {
 			continue
 		}
 		if other.Provider == acct.Provider && other.Region == acct.Region {
@@ -972,7 +1041,7 @@ func (s *Scheduler) ensureFreshCredential(
 		acct.Cred = latest
 	}
 	cred := acct.Cred
-	if cred.IsRevokedForCurrentRT() {
+	if s.isSessionRevoked(acct.Key, cred) {
 		res.Status = "skipped_session_revoked"
 		res.Message = "session revoked for current refresh token; re-login required"
 		return acct, false
@@ -1025,6 +1094,7 @@ func (s *Scheduler) ensureFreshCredential(
 			"error":   saveErr.Error(),
 		})
 	}
+	s.clearMemoryAuthState(acct.Key)
 	if updated.AccessToken != "" {
 		acct.Cred = updated
 	} else {
@@ -1251,7 +1321,7 @@ func (s *Scheduler) runKeepaliveAccount(
 	// Confirmed session-revoked guard: scheduled keepalive never probes a known
 	// dead RT repeatedly (even if auto-disabled or kept enabled by pool-empty guard).
 	// Only a manual single-account trigger or a new RT (re-login) lifts this skip.
-	if !manual && acct.Cred.IsRevokedForCurrentRT() {
+	if !manual && s.isSessionRevoked(acct.Key, acct.Cred) {
 		res.Status = "skipped_session_revoked"
 		res.Message = "session revoked for current refresh token; re-login required"
 		return res
@@ -1285,7 +1355,7 @@ func (s *Scheduler) runKeepaliveAccount(
 		// Reload latest credential after pacer wait so we never replay a stale RT.
 		if latest, ok := s.reloadAccountCredential(ctx, acct); ok {
 			acct.Cred = latest
-			if !manual && acct.Cred.IsRevokedForCurrentRT() {
+			if !manual && s.isSessionRevoked(acct.Key, acct.Cred) {
 				res.Status = "skipped_session_revoked"
 				res.Message = "session revoked for current refresh token; re-login required"
 				return res
@@ -1315,14 +1385,17 @@ func (s *Scheduler) runKeepaliveAccount(
 		if refreshErr != nil {
 			if s.classifyRefreshError(refreshErr) == RefreshErrorSessionDead {
 				now := s.now()
-				_, _ = s.mutateCredential(ctx, acct, func(latest *authstore.Credential) bool {
-					if strings.TrimSpace(latest.AccessToken) != strings.TrimSpace(acct.Cred.AccessToken) ||
-						strings.TrimSpace(latest.RefreshToken) != strings.TrimSpace(acct.Cred.RefreshToken) {
-						return false
-					}
-					latest.MarkSessionRevoked(now)
-					return true
-				})
+				s.recordMemoryAuthFailure(acct.Key, authstore.TokenFingerprint(acct.Cred.RefreshToken), acct.Cred.ConsecutiveAuthFailures, RefreshErrorSessionDead, now)
+				if cfg.AutoDisableOnAuthRejected {
+					_, _ = s.mutateCredential(ctx, acct, func(latest *authstore.Credential) bool {
+						if strings.TrimSpace(latest.AccessToken) != strings.TrimSpace(acct.Cred.AccessToken) ||
+							strings.TrimSpace(latest.RefreshToken) != strings.TrimSpace(acct.Cred.RefreshToken) {
+							return false
+						}
+						latest.MarkSessionRevoked(now)
+						return true
+					})
+				}
 			}
 			res.Status = "skipped_disabled_probe_failed"
 			res.Message = "auto-disabled recovery probe failed"
@@ -1344,6 +1417,7 @@ func (s *Scheduler) runKeepaliveAccount(
 			res.Message = "credential was disabled externally during recovery probe"
 			return res
 		}
+		s.clearMemoryAuthState(acct.Key)
 		s.mu.Lock()
 		delete(s.autoDisabledProbeAt, acct.Key)
 		if s.keyDisabled != nil {
@@ -1381,7 +1455,7 @@ func (s *Scheduler) runKeepaliveAccount(
 	// so a concurrent host refresh never causes stale RT replay.
 	if latest, ok := s.reloadAccountCredential(ctx, acct); ok {
 		acct.Cred = latest
-		if !manual && acct.Cred.IsRevokedForCurrentRT() {
+		if !manual && s.isSessionRevoked(acct.Key, acct.Cred) {
 			res.Status = "skipped_session_revoked"
 			res.Message = "session revoked for current refresh token; re-login required"
 			return res
@@ -1456,6 +1530,7 @@ func (s *Scheduler) runKeepaliveAccount(
 		res.Error = saveErr.Error()
 		return res
 	}
+	s.clearMemoryAuthState(acct.Key)
 
 	res.Status = "refreshed"
 	res.Message = reason
@@ -1832,7 +1907,7 @@ func (s *Scheduler) checkActivityStreak(
 		})
 		return nil, ""
 	}
-	code, msg := parseAPICodeMessage(streakResp.Body)
+	code, _ := parseAPICodeMessage(streakResp.Body)
 	if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "activity streak", ep.ChatBase+"/activity/growth/streak", streakResp, code); matched {
 		details["auth_error"] = authErrMsg
 		return nil, authStatus
@@ -1841,15 +1916,15 @@ func (s *Scheduler) checkActivityStreak(
 		s.log(ctx, "warn", "activity streak check non-2xx (report OK)", map[string]any{
 			"account": acct.Key,
 			"status":  streakResp.StatusCode,
-			"msg":     msg,
+			"code":    code,
 		})
 		return nil, ""
 	}
 	if code != 0 {
 		s.log(ctx, "warn", "activity streak check business failure (report OK)", map[string]any{
 			"account": acct.Key,
+			"status":  streakResp.StatusCode,
 			"code":    code,
-			"msg":     msg,
 		})
 		return nil, ""
 	}

@@ -48,6 +48,17 @@ type accountRuntimeMeta struct {
 	growth         *AccountGrowthSnapshot
 }
 
+type accountMemAuthState struct {
+	rtFP                    string
+	consecutiveAuthFailures int
+	revokedRTFP             string
+	sessionRevokedAt        int64
+}
+
+type revocationChecker interface {
+	IsSessionRevoked(cred authstore.Credential) bool
+}
+
 // Scheduler orchestrates periodic and manual background tasks for WorkBuddy CN and Global accounts.
 type Scheduler struct {
 	authHost   hostclient.AuthHost
@@ -135,6 +146,13 @@ type Scheduler struct {
 	// host.routing.reset_cooldown. ExecutorRequest.AuthID is auth.ID, not
 	// auth.Index, so 14018 markers must be translated through this map.
 	authIDToIndex map[string]string
+	// memAuthState tracks per-account auth failure counts and confirmed
+	// session revocations in memory keyed by accountKey + RT fingerprint so
+	// default mode (AutoDisableOnAuthRejected=false) never writes physical auth JSON.
+	memAuthState map[string]accountMemAuthState
+	// hostAuthDir records the CPA host AuthDir when observed via RPC so opt-in
+	// host.auth.save paths can refuse blind writes to subdirectory auth files.
+	hostAuthDir string
 	// unsupportedResetLogged guards the one-time "older host" warning.
 	unsupportedResetLogged bool
 }
@@ -187,7 +205,111 @@ func New(
 		keyToAuthIndex:      make(map[string]string),
 		keyDisabled:         make(map[string]bool),
 		authIDToIndex:       make(map[string]string),
+		memAuthState:        make(map[string]accountMemAuthState),
 	}
+}
+
+// SetHostAuthDir records the resolved CPA AuthDir for opt-in write-path validation.
+func (s *Scheduler) SetHostAuthDir(dir string) {
+	if s == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return
+	}
+	s.mu.Lock()
+	s.hostAuthDir = trimmed
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) getHostAuthDir() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	dir := s.hostAuthDir
+	s.mu.Unlock()
+	return dir
+}
+
+func (s *Scheduler) recordMemoryAuthFailure(acctKey, rtFP string, baseDiskFailures int, kind RefreshErrorKind, now time.Time) accountMemAuthState {
+	if s == nil || strings.TrimSpace(acctKey) == "" {
+		return accountMemAuthState{}
+	}
+	rtFP = strings.ToLower(strings.TrimSpace(rtFP))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.memAuthState == nil {
+		s.memAuthState = make(map[string]accountMemAuthState)
+	}
+	st := s.memAuthState[acctKey]
+	if st.rtFP != "" && rtFP != "" && !strings.EqualFold(st.rtFP, rtFP) {
+		st = accountMemAuthState{}
+	}
+	if rtFP != "" {
+		st.rtFP = rtFP
+	}
+	if st.consecutiveAuthFailures < baseDiskFailures {
+		st.consecutiveAuthFailures = baseDiskFailures
+	}
+	st.consecutiveAuthFailures++
+	if kind == RefreshErrorSessionDead && rtFP != "" {
+		st.revokedRTFP = rtFP
+		if now.IsZero() {
+			now = time.Now()
+		}
+		st.sessionRevokedAt = now.Unix()
+	}
+	s.memAuthState[acctKey] = st
+	return st
+}
+
+func (s *Scheduler) clearMemoryAuthState(acctKey string) {
+	if s == nil || strings.TrimSpace(acctKey) == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.memAuthState, acctKey)
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) isRevokedInMemoryLocked(acctKey, refreshToken string) bool {
+	if s == nil || strings.TrimSpace(acctKey) == "" {
+		return false
+	}
+	fp := authstore.TokenFingerprint(refreshToken)
+	if fp == "" {
+		return false
+	}
+	st, ok := s.memAuthState[acctKey]
+	return ok && st.revokedRTFP != "" && strings.EqualFold(st.revokedRTFP, fp)
+}
+
+func (s *Scheduler) isRevokedInMemory(acctKey, refreshToken string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	revoked := s.isRevokedInMemoryLocked(acctKey, refreshToken)
+	s.mu.Unlock()
+	return revoked
+}
+
+func (s *Scheduler) isSessionRevoked(acctKey string, cred authstore.Credential) bool {
+	if cred.IsRevokedForCurrentRT() {
+		return true
+	}
+	if s == nil {
+		return false
+	}
+	if s.isRevokedInMemory(acctKey, cred.RefreshToken) {
+		return true
+	}
+	if rc, ok := s.refresher.(revocationChecker); ok && rc != nil && rc.IsSessionRevoked(cred) {
+		return true
+	}
+	return false
 }
 
 // quotaResetMaxAttemptsPerDay bounds how many host.routing.reset_cooldown
@@ -1086,6 +1208,10 @@ func (s *Scheduler) SetAccountSkipTasks(ctx context.Context, authIndex string, s
 		unlock()
 		return AccountSnapshot{}, ErrAccountReadOnly
 	}
+	if s.isSubdirectoryAuthFile(acct, resp) {
+		unlock()
+		return AccountSnapshot{}, ErrAccountReadOnly
+	}
 	// Never fall back to cred.FileName(): that would synthesize a new physical
 	// auth file for a credential that had no backing file name.
 	fileName := firstNonEmpty(resp.Name, acct.FileName)
@@ -1123,10 +1249,10 @@ func findAccountByAuthIndex(accounts []loadedAccount, authIndex string) (loadedA
 // AccountSnapshot.Growth. It only issues HTTP GET requests: it never mutates
 // check-in, buddy adoption, travel depart/claim, lottery, or task claims.
 //
-// Global and CN enterprise accounts make zero upstream growth calls and simply
-// return their current snapshot. Disabled accounts return their current
-// snapshot without calling upstream. An unknown auth_index yields
-// ErrAccountNotFound; a quiesced or shut down scheduler yields
+// Global, CN enterprise, and CN desktop accounts make zero upstream growth
+// calls and simply return their current snapshot. Disabled accounts return
+// their current snapshot without calling upstream. An unknown auth_index
+// yields ErrAccountNotFound; a quiesced or shut down scheduler yields
 // ErrSchedulerStopped.
 func (s *Scheduler) RefreshAccountGrowth(ctx context.Context, authIndex string) (AccountSnapshot, error) {
 	authIndex = strings.TrimSpace(authIndex)
@@ -1161,9 +1287,11 @@ func (s *Scheduler) RefreshAccountGrowth(ctx context.Context, authIndex string) 
 		return AccountSnapshot{}, ErrAccountNotFound
 	}
 
-	// Global and CN enterprise accounts have no personal growth surface:
-	// zero upstream calls, just the current snapshot.
-	if acct.Region != region.RegionCN || strings.TrimSpace(acct.Cred.EnterpriseID) != "" {
+	// Global, CN enterprise, and CN desktop accounts have no verified personal
+	// growth surface: zero upstream calls, just the current snapshot.
+	if acct.Region != region.RegionCN ||
+		strings.TrimSpace(acct.Cred.EnterpriseID) != "" ||
+		acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
 		return s.buildAccountSnapshot(acct), nil
 	}
 	if s.httpClient == nil {
@@ -1742,8 +1870,26 @@ func (s *Scheduler) Accounts(ctx context.Context) []AccountSnapshot {
 // buildAccountSnapshot overlays cached runtime metadata (balance, last task
 // outcomes, growth) onto an enumerated account without exposing secrets.
 func (s *Scheduler) buildAccountSnapshot(acct loadedAccount) AccountSnapshot {
+	refresherRevoked := false
+	if rc, ok := s.refresher.(revocationChecker); ok && rc != nil {
+		refresherRevoked = rc.IsSessionRevoked(acct.Cred)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	consecutiveFailures := acct.Cred.ConsecutiveAuthFailures
+	rtFP := authstore.TokenFingerprint(acct.Cred.RefreshToken)
+	if mem, ok := s.memAuthState[acct.Key]; ok {
+		if mem.rtFP == "" || (rtFP != "" && strings.EqualFold(mem.rtFP, rtFP)) {
+			if mem.consecutiveAuthFailures > consecutiveFailures {
+				consecutiveFailures = mem.consecutiveAuthFailures
+			}
+		}
+	}
+	sessionRevoked := acct.Cred.IsRevokedForCurrentRT() ||
+		s.isRevokedInMemoryLocked(acct.Key, acct.Cred.RefreshToken) ||
+		refresherRevoked
 
 	snap := AccountSnapshot{
 		AccountKey:              acct.Key,
@@ -1761,9 +1907,9 @@ func (s *Scheduler) buildAccountSnapshot(acct loadedAccount) AccountSnapshot {
 		DisabledBy:              acct.Cred.DisabledBy,
 		IsEnterprise:            strings.TrimSpace(acct.Cred.EnterpriseID) != "",
 		CNProfile:               acct.Cred.EffectiveCNProfile(),
-		SessionRevoked:          acct.Cred.IsRevokedForCurrentRT(),
+		SessionRevoked:          sessionRevoked,
 		SkipTasks:               acct.Cred.SkipTasks,
-		ConsecutiveAuthFailures: acct.Cred.ConsecutiveAuthFailures,
+		ConsecutiveAuthFailures: consecutiveFailures,
 	}
 	if bal, ok := s.balanceCache[acct.Key]; ok {
 		balCopy := bal

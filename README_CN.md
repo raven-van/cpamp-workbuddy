@@ -63,16 +63,17 @@ plugins:
       enabled: true
       # 国内版新登录出站身份档位（legacy | desktop | cli-linux），不影响国际版
       cn_profile: legacy
-      # 令牌保活与任务前预刷新默认关闭，由 CPA 宿主统一自动刷新
+      # 令牌保活、任务前预刷新与自动停用写盘默认关闭，默认模式下由 CPA 宿主独占物理 auth JSON 写权
       keepalive_enabled: false
       proactive_refresh_enabled: false
+      auto_disable_on_auth_rejected: false
 ```
 
 ## 已知边界
 
 1. **凭证列表额度文案语言**：受当前 `QuotaFetchRequest` ABI 未携带界面语言及 CPAMP `v2.0.0-rc.1` 通用额度直出机制限制，凭证列表中的套餐与额度文案默认展示简体中文；「WorkBuddy」抽屉 Tab 支持 `zh-CN` / `zh-TW` / `en` 动态切换。
 2. **成长活动任务（`experimental_activity_tasks_enabled`）**：默认关闭，可在国内版「WorkBuddy」抽屉中直接开启（全局插件配置，对所有国内版账号生效）；当前采用保守策略，仅自动扫描并领取已完成活动奖励，不模拟前置交互事件。
-
+3. **子目录凭据文件与 opt-in `host.auth.save`**：默认模式下（`keepalive_enabled=false`、`proactive_refresh_enabled=false`、`auto_disable_on_auth_rejected=false`）插件对 CPA 物理 auth JSON 严格零写入（`host.auth.save` 调用次数为 0）。仅在显式开启上述 opt-in 写盘开关或手工切换 `skip_tasks` 时才会调用 CPA `host.auth.save`；由于 CPA `host.auth.save` 仅接受 `AuthDir` 根目录文件名，插件在检测到凭据位于子目录时会拒绝盲写以防止覆盖根目录同名文件。
 ## 许可证
 
 MIT — 详见 [`LICENSE`](LICENSE)（包含上游 `workbuddy2api` 的 MIT 致谢声明）。

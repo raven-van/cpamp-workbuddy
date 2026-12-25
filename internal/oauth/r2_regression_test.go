@@ -429,19 +429,21 @@ func TestRefreshUncertainCasesBlockReplayAndReturnSafe503(t *testing.T) {
 // P1-4: End-to-end RefreshAuth confirms revocation -> persists revoked_rt_fp ->
 // new Provider instance (restart) makes 0 upstream calls -> re-login RT2 recovers ->
 // ForceRefreshCredential allows explicit manual probe.
-func TestRefreshAuthPersistsRevocationSurvivesRestartAndAllowsManualProbe(t *testing.T) {
+// R3 P1-1/P1-2: RefreshAuth records confirmed revocation strictly in bounded
+// in-process generation state (zero host.auth.save writes), short-circuits
+// subsequent automatic refreshes for the same RT, recovers on new RT, respects
+// pre-existing disk revoked_rt_fp (read-only backward compatibility), and allows
+// manual single-account ForceRefreshCredential probes.
+func TestRefreshAuthInProcessRevocationGuardReadOnlyDiskCompatAndManualProbe(t *testing.T) {
 	now := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
-	host := newMemoryAuthHost()
 	cred1 := authstore.Credential{
 		Type:         region.ProviderCN,
 		Realm:        string(region.RegionCN),
-		UID:          "uid-revoked-persist",
+		UID:          "uid-rev-persist",
 		AccessToken:  "at-1",
 		RefreshToken: "rt-1",
+		ExpiresAt:    now.Add(time.Hour).Unix(),
 		CNProfile:    region.CNProfileDesktop,
-	}
-	if err := host.put("idx-rev-1", cred1.FileName(), region.ProviderCN, cred1); err != nil {
-		t.Fatalf("put cred1: %v", err)
 	}
 
 	var calls atomic.Int32
@@ -463,7 +465,6 @@ func TestRefreshAuthPersistsRevocationSurvivesRestartAndAllowsManualProbe(t *tes
 
 	p1 := New(httpClient, &r2CaptureLogger{}, config.Default)
 	p1.SetClock(func() time.Time { return now })
-	p1.SetRevocationPersister(NewAuthHostRevocationPersister(host, &r2CaptureLogger{}))
 
 	raw1, _ := authstore.Marshal(cred1)
 	_, err := p1.RefreshAuth(context.Background(), pluginapi.AuthRefreshRequest{
@@ -478,28 +479,42 @@ func TestRefreshAuthPersistsRevocationSurvivesRestartAndAllowsManualProbe(t *tes
 	if calls.Load() != 1 {
 		t.Fatalf("calls after first refresh = %d, want 1", calls.Load())
 	}
-
-	persisted := host.getCred(t, cred1.FileName(), region.ProviderCN)
-	if !persisted.IsRevokedForCurrentRT() || persisted.SessionRevokedAt != now.Unix() {
-		t.Fatalf("expected persisted revoked_rt_fp for rt-1, got fp=%q at=%d", persisted.RevokedRTFingerprint, persisted.SessionRevokedAt)
+	if !p1.IsSessionRevoked(cred1) {
+		t.Fatal("expected in-process IsSessionRevoked(cred1) == true after confirmed 12153")
 	}
 
-	// Simulate plugin restart: brand-new Provider with empty in-memory gen map.
+	// Second automatic RefreshAuth with same RT1 short-circuits with 0 upstream calls.
+	if _, err := p1.RefreshAuth(context.Background(), pluginapi.AuthRefreshRequest{
+		AuthID:       cred1.FileName(),
+		AuthProvider: region.ProviderCN,
+		StorageJSON:  raw1,
+	}); !errors.As(err, &pe) || pe.HTTPStatus != http.StatusUnauthorized {
+		t.Fatalf("second RefreshAuth err = %#v, want 401", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("repeat automatic refresh for same RT must make 0 upstream calls, total=%d", calls.Load())
+	}
+
+	// Pre-existing disk credential carrying revoked_rt_fp (read-only backward
+	// compatibility across restart) still short-circuits with 0 upstream calls.
+	persisted := cred1.Clone()
+	persisted.MarkSessionRevoked(now)
 	p2 := New(httpClient, &r2CaptureLogger{}, config.Default)
 	p2.SetClock(func() time.Time { return now.Add(time.Hour) })
-	p2.SetRevocationPersister(NewAuthHostRevocationPersister(host, &r2CaptureLogger{}))
-
 	if _, err := p2.RefreshCredential(context.Background(), persisted); !errors.Is(err, ErrSessionDead) {
 		t.Fatalf("post-restart RefreshCredential err = %v, want ErrSessionDead", err)
 	}
 	if calls.Load() != 1 {
-		t.Fatalf("post-restart automatic refresh must make 0 upstream calls, total calls=%d", calls.Load())
+		t.Fatalf("pre-existing disk revoked_rt_fp must make 0 upstream calls, total calls=%d", calls.Load())
 	}
 
 	// Re-login with RT2 clears revocation guard automatically.
 	relogged := persisted.Clone()
 	relogged.RefreshToken = "rt-2"
-	got2, err := p2.RefreshCredential(context.Background(), relogged)
+	if p1.IsSessionRevoked(relogged) {
+		t.Fatal("IsSessionRevoked must return false for rotated RT2")
+	}
+	got2, err := p1.RefreshCredential(context.Background(), relogged)
 	if err != nil {
 		t.Fatalf("relogged RT2 refresh error: %v", err)
 	}
@@ -510,21 +525,12 @@ func TestRefreshAuthPersistsRevocationSurvivesRestartAndAllowsManualProbe(t *tes
 		t.Fatalf("expected 1 call for RT2, total calls=%d", calls.Load())
 	}
 
-	// Explicit manual single-account probe on revoked persisted cred1 IS allowed to hit upstream.
+	// Explicit manual single-account probe on revoked cred1 IS allowed to hit upstream.
 	if _, err := p2.ForceRefreshCredential(context.Background(), persisted); !errors.Is(err, ErrSessionDead) {
 		t.Fatalf("ForceRefreshCredential err = %v, want ErrSessionDead", err)
 	}
 	if calls.Load() != 3 {
 		t.Fatalf("manual ForceRefreshCredential must probe upstream once, total calls=%d", calls.Load())
-	}
-
-	// Generation guard in persister: if disk already has RT2, persisting revocation for RT1 must be skipped.
-	savesBefore := host.saves
-	_ = host.put("idx-rev-1", cred1.FileName(), region.ProviderCN, relogged)
-	persister := NewAuthHostRevocationPersister(host, &r2CaptureLogger{})
-	persister(context.Background(), cred1.FileName(), region.ProviderCN, authstore.TokenFingerprint("rt-1"), now)
-	if host.saves != savesBefore {
-		t.Fatalf("persister overwrote disk after RT rotation: saves before=%d after=%d", savesBefore, host.saves)
 	}
 }
 

@@ -1163,14 +1163,24 @@ func TestRefreshAuthSessionDead12153(t *testing.T) {
 
 func TestRefreshAuthSessionDeadBodyOnly(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
-	client := &fakeHTTPClient{handler: func(_ context.Context, _ pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	// Structured JSON HTTP 200 with non-zero code and revocation message -> ErrSessionDead.
+	clientStructured := &fakeHTTPClient{handler: func(_ context.Context, _ pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		return jsonResp(200, envCode(4001, "Offline user session not found", nil)), nil
+	}}
+	pStructured := newTestProvider(clientStructured, config.Default(), &now)
+	cred1 := makeCred(t, region.ProviderCN, "dead-rt-json")
+	if _, err := pStructured.RefreshCredential(context.Background(), cred1); !errors.Is(err, ErrSessionDead) {
+		t.Errorf("structured JSON 200 err = %v, want ErrSessionDead", err)
+	}
+
+	// Malformed/non-JSON HTTP 200 containing revocation text -> ErrRefreshUncertain (NEVER ErrSessionDead).
+	clientMalformed := &fakeHTTPClient{handler: func(_ context.Context, _ pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		return jsonResp(200, "Offline user session not found"), nil
 	}}
-	p := newTestProvider(client, config.Default(), &now)
-	cred := makeCred(t, region.ProviderCN, "dead-rt")
-	_, err := p.RefreshCredential(context.Background(), cred)
-	if !errors.Is(err, ErrSessionDead) {
-		t.Errorf("err = %v, want ErrSessionDead", err)
+	pMalformed := newTestProvider(clientMalformed, config.Default(), &now)
+	cred2 := makeCred(t, region.ProviderCN, "dead-rt-raw")
+	if _, err := pMalformed.RefreshCredential(context.Background(), cred2); !errors.Is(err, ErrRefreshUncertain) {
+		t.Errorf("malformed non-JSON 200 err = %v, want ErrRefreshUncertain", err)
 	}
 }
 

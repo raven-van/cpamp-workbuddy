@@ -1,8 +1,10 @@
 package executor
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"regexp"
@@ -182,6 +184,95 @@ func businessCode(raw string) string {
 	return c
 }
 
+// parseStrictJSONCode decodes raw as a single valid JSON object (no trailing
+// tokens) and extracts a non-zero exact integer business code from
+// error.data.code, error.code, data.code, or top-level code/error_code/errorCode.
+// Fractional floats (e.g. 14018.5), decorated strings (e.g. "err-12153-x"), and
+// non-JSON or truncated payloads are rejected.
+func parseStrictJSONCode(raw []byte) (int, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return 0, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return 0, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return 0, false
+	}
+	checkMap := func(m map[string]any) (int, bool) {
+		for _, k := range codeKeys {
+			v, exists := m[k]
+			if !exists || v == nil {
+				continue
+			}
+			if n, ok := strictIntFromJSONValue(v); ok && n != 0 {
+				return n, true
+			}
+		}
+		return 0, false
+	}
+	if errObj, ok := obj["error"].(map[string]any); ok {
+		if sub, ok := errObj["data"].(map[string]any); ok {
+			if n, ok := checkMap(sub); ok {
+				return n, true
+			}
+		}
+		if n, ok := checkMap(errObj); ok {
+			return n, true
+		}
+	}
+	if sub, ok := obj["data"].(map[string]any); ok {
+		if n, ok := checkMap(sub); ok {
+			return n, true
+		}
+	}
+	return checkMap(obj)
+}
+
+func strictIntFromJSONValue(v any) (int, bool) {
+	switch c := v.(type) {
+	case json.Number:
+		return parseStrictInt(c.String())
+	case string:
+		return parseStrictInt(c)
+	case int:
+		return c, true
+	case int64:
+		return int(c), true
+	default:
+		return 0, false
+	}
+}
+
+func parseStrictInt(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	start := 0
+	if s[0] == '-' {
+		if len(s) == 1 {
+			return 0, false
+		}
+		start = 1
+	}
+	for i := start; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
 func collectMessages(obj map[string]any) string {
 	var parts []string
 	add := func(v any) {
@@ -256,7 +347,12 @@ func ClassifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 
 func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*pluginabi.Error, bool) {
 	body := parseErrorBody(rawBody)
-	status = normalizeStatus(status, body)
+	strictCode, hasStrictCode := parseStrictJSONCode(rawBody)
+	strictCodeStr := ""
+	if hasStrictCode {
+		strictCodeStr = strconv.Itoa(strictCode)
+	}
+	status = normalizeStatus(status, body, strictCode, hasStrictCode)
 	msg := strings.TrimSpace(body.messageText)
 	if msg == "" {
 		msg = fmt.Sprintf("upstream returned HTTP %d", status)
@@ -266,22 +362,22 @@ func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 	lowerRaw := strings.ToLower(string(rawBody))
 
 	// HTTP 401 strict whitelist boundary:
-	// Only exact structured JSON business codes 11128 / 14018 / 6004 keep their
-	// specific classification/retry/fallback semantics, and EVERY 401 ABI error
-	// emits a fixed secret-free message (never raw body or free-form upstream msg).
-	// Free-text keywords such as "quota exceeded", "official client", or
-	// "frequency limit" on an HTTP 401 never override 3-state 401 classification.
+	// Only exact structured JSON integer business codes 11128 / 14018 / 6004 keep
+	// their specific classification/retry/fallback semantics, and EVERY 401 ABI
+	// error emits a fixed secret-free message (never raw body or free-form msg).
+	// Loose businessCode (digit-stripping, float truncation, regex extraction) is
+	// NEVER passed into the 401 whitelist or ClassifyAuth401.
 	if status == http.StatusUnauthorized {
-		if body.isJSON {
-			switch code {
-			case "11128":
+		if hasStrictCode {
+			switch strictCode {
+			case 11128:
 				return &pluginabi.Error{
 					Code:       "channel_check_failed",
 					Message:    "workbuddy channel verification failed (code 11128)",
 					HTTPStatus: http.StatusBadGateway,
 					Retryable:  true,
 				}, true
-			case "14018":
+			case 14018:
 				return &pluginabi.Error{
 					Code:              pluginabi.ErrorCodeCredentialQuota,
 					Message:           "workbuddy credential quota exhausted (code 14018)",
@@ -290,7 +386,7 @@ func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 					Retryable:         true,
 					RetryAfterSeconds: parseRetryAfter(headers, msg, rawBody),
 				}, false
-			case "6004":
+			case 6004:
 				return &pluginabi.Error{
 					Code:              pluginabi.ErrorCodeTransientRateLimit,
 					Message:           "workbuddy upstream rate limited (code 6004)",
@@ -301,7 +397,7 @@ func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 				}, false
 			}
 		}
-		cls := authstore.ClassifyAuth401(status, headers, rawBody, code)
+		cls := authstore.ClassifyAuth401(status, headers, rawBody, strictCodeStr)
 		switch cls.Kind {
 		case authstore.Auth401SessionRevoked:
 			return &pluginabi.Error{
@@ -413,7 +509,7 @@ func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 	// Non-401 (and < 500) 12153 / explicit session-revoked auth classification.
 	// Fixed secret-free ABI messages: never copy raw upstream bodies or WWW-Authenticate headers.
 	if status < http.StatusInternalServerError {
-		if cls := authstore.ClassifyAuth401(status, headers, rawBody, code); cls.Kind != authstore.Auth401None {
+		if cls := authstore.ClassifyAuth401(status, headers, rawBody, strictCodeStr); cls.Kind != authstore.Auth401None {
 			switch cls.Kind {
 			case authstore.Auth401SessionRevoked:
 				return &pluginabi.Error{
@@ -503,11 +599,15 @@ func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 	}, false
 }
 
-func normalizeStatus(status int, body parsedBody) int {
+func normalizeStatus(status int, body parsedBody, strictCode int, hasStrictCode bool) int {
 	if status > 0 && !(status >= 200 && status < 300) {
 		return status
 	}
 	// Some upstreams deliver business errors on HTTP 200; infer a status from code.
+	// 12153 (session revoked) requires a strict exact-integer JSON business code.
+	if hasStrictCode && strictCode == 12153 {
+		return http.StatusUnauthorized
+	}
 	switch body.codeText {
 	case "11102":
 		return http.StatusNotFound
@@ -515,8 +615,6 @@ func normalizeStatus(status int, body parsedBody) int {
 		return http.StatusNotFound
 	case "14018", "6020", "6004":
 		return http.StatusTooManyRequests
-	case "12153":
-		return http.StatusUnauthorized
 	case "11140":
 		return http.StatusForbidden
 	case "11115", "11135", "11148", "11151", "11133", "11101":

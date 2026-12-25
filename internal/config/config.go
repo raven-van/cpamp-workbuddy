@@ -88,7 +88,7 @@ func Default() Config {
 		RandomDelayMinutes:               15,
 		AccountDelayMinSeconds:           3,
 		AccountDelayMaxSeconds:           10,
-		AutoDisableOnAuthRejected:        true,
+		AutoDisableOnAuthRejected:        false,
 		AuthFailureDisableThreshold:      3,
 		ExperimentalActivityTasksEnabled: false,
 		ExperimentalHours:                []int{12},
@@ -436,7 +436,7 @@ func ConfigFields() []pluginapi.ConfigField {
 			Name:        "auto_disable_on_auth_rejected",
 			Type:        pluginapi.ConfigFieldTypeBoolean,
 			Default:     def.AutoDisableOnAuthRejected,
-			Description: "账号连续触发 401/12153 鉴权拒绝达到阈值后，自动持久化写入 disabled=true 停用凭据。",
+			Description: "默认关闭（遵循选项 A，默认模式下由 CPA 宿主独占物理 auth JSON 写权）。显式开启后，账号连续触发 401/12153 鉴权拒绝达到阈值时才会通过 host.auth.save 持久化写入 disabled=true 停用根目录凭据。",
 		},
 		{
 			Name:        "auth_failure_disable_threshold",

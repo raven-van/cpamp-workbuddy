@@ -473,23 +473,24 @@ func TestCPAReLoginMergeClearsEnterpriseAndRevokedPreservesProxyURL(t *testing.T
 		t.Fatalf("marshal oldFile: %v", err)
 	}
 
-	// Re-login as personal CN desktop account with opaque AT (ExpiresAt == 0).
+	// Re-login as personal CN desktop account with opaque AT (ExpiresAt == 0)
+	// explicitly clearing a prior scheduler_auth auto-disable.
 	newCred := Credential{
-		Type:         region.ProviderCN,
-		Realm:        string(region.RegionCN),
-		UID:          "uid-relogin-merge",
-		AccessToken:  "new-desktop-opaque-at",
-		RefreshToken: "new-desktop-rt",
-		ExpiresAt:    0,
-		Domain:       "www.workbuddy.cn",
-		EnterpriseID: "",
-		CNProfile:    region.CNProfileDesktop,
+		Type:              region.ProviderCN,
+		Realm:             string(region.RegionCN),
+		UID:               "uid-relogin-merge",
+		AccessToken:       "new-desktop-opaque-at",
+		RefreshToken:      "new-desktop-rt",
+		ExpiresAt:         0,
+		Domain:            "www.workbuddy.cn",
+		EnterpriseID:      "",
+		CNProfile:         region.CNProfileDesktop,
+		ClearAutoDisabled: true,
 	}
 	ad, err := newCred.ToAuthData(region.ProviderCN, time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC))
 	if err != nil {
 		t.Fatalf("ToAuthData error: %v", err)
 	}
-
 	// Simulate CPA's MergeExistingAuthMetadata + mergedStorageJSON pipeline.
 	mergedMeta := simulateCPAMergeExistingAuthMetadata(ad.Metadata, oldRaw)
 	if ts, ok := simulateCPAExpirationFromMap(mergedMeta); ok {

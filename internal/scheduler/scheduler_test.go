@@ -920,10 +920,17 @@ func TestKeepaliveRateLimitAutoDisableAndOptOut(t *testing.T) {
 	if recND.Results[0].Status != "auth_failed" {
 		t.Fatalf("expected auth_failed when auto-disable is off, got %q", recND.Results[0].Status)
 	}
+	if len(authHost2.savedCalls()) != 0 {
+		t.Fatalf("expected 0 AuthSave calls when auto_disable_on_auth_rejected=false, got %d", len(authHost2.savedCalls()))
+	}
 	ndResp, _ := authHost2.AuthGet(context.Background(), "idx-nodisable")
 	ndParsed, _, _ := authstore.Parse(ndResp.JSON, region.ProviderCN)
-	if ndParsed.Disabled || ndParsed.ConsecutiveAuthFailures != 6 {
-		t.Fatalf("expected disabled=false and failures=6, got disabled=%v failures=%d", ndParsed.Disabled, ndParsed.ConsecutiveAuthFailures)
+	if ndParsed.Disabled || ndParsed.ConsecutiveAuthFailures != 5 {
+		t.Fatalf("expected disk untouched (disabled=false, failures=5), got disabled=%v failures=%d", ndParsed.Disabled, ndParsed.ConsecutiveAuthFailures)
+	}
+	snapsND := sched2.Accounts(context.Background())
+	if len(snapsND) != 1 || snapsND[0].Disabled || snapsND[0].ConsecutiveAuthFailures != 6 {
+		t.Fatalf("expected in-memory snapshot disabled=false failures=6, got %+v", snapsND)
 	}
 }
 
@@ -2175,10 +2182,12 @@ func TestActivityForcedAdoptionAuthFailureSurfacesInResult(t *testing.T) {
 	if res.Status != "auth_failed" {
 		t.Fatalf("status=%q, want auth_failed (forced adoption auth rejection must surface)", res.Status)
 	}
-	resp, _ := authHost.AuthGet(context.Background(), "idx-cn-act-adopt-auth")
-	parsed, _, _ := authstore.Parse(resp.JSON, region.ProviderCN)
-	if parsed.ConsecutiveAuthFailures != 1 {
-		t.Fatalf("ConsecutiveAuthFailures=%d, want 1", parsed.ConsecutiveAuthFailures)
+	if len(authHost.savedCalls()) != 0 {
+		t.Fatalf("default mode must make 0 AuthSave calls, got %d", len(authHost.savedCalls()))
+	}
+	snaps := sched.Accounts(context.Background())
+	if len(snaps) != 1 || snaps[0].ConsecutiveAuthFailures != 1 || !snaps[0].SessionRevoked {
+		t.Fatalf("expected in-memory ConsecutiveAuthFailures=1 and SessionRevoked=true, got %+v", snaps)
 	}
 }
 
@@ -2263,17 +2272,16 @@ func TestTravelClaimAndDepartAuthFailuresIncrementFailureCount(t *testing.T) {
 			t.Fatalf("%s status=%q, want auth_failed", key, res[key].Status)
 		}
 	}
+	if len(authHost.savedCalls()) != 0 {
+		t.Fatalf("default mode must make 0 AuthSave calls, got %d", len(authHost.savedCalls()))
+	}
+	snapsByIdx := make(map[string]AccountSnapshot)
+	for _, s := range sched.Accounts(context.Background()) {
+		snapsByIdx[s.AuthIndex] = s
+	}
 	for _, authIndex := range []string{"idx-cn-claim-auth", "idx-cn-depart-auth"} {
-		resp, err := authHost.AuthGet(context.Background(), authIndex)
-		if err != nil {
-			t.Fatalf("AuthGet %s: %v", authIndex, err)
-		}
-		parsed, handled, err := authstore.Parse(resp.JSON, region.ProviderCN)
-		if err != nil || !handled {
-			t.Fatalf("Parse %s: handled=%v err=%v", authIndex, handled, err)
-		}
-		if parsed.ConsecutiveAuthFailures != 1 {
-			t.Fatalf("%s ConsecutiveAuthFailures=%d, want 1", authIndex, parsed.ConsecutiveAuthFailures)
+		if snapsByIdx[authIndex].ConsecutiveAuthFailures != 1 {
+			t.Fatalf("%s snapshot ConsecutiveAuthFailures=%d, want 1", authIndex, snapsByIdx[authIndex].ConsecutiveAuthFailures)
 		}
 	}
 }
@@ -2663,10 +2671,12 @@ func TestTravelAdoptionAuthFailureSurfacesStatus(t *testing.T) {
 	if res.Error == "" {
 		t.Fatalf("error empty, want upstream auth rejection detail")
 	}
-	resp, _ := authHost.AuthGet(context.Background(), "idx-cn-travel-adopt-auth")
-	parsed, _, _ := authstore.Parse(resp.JSON, region.ProviderCN)
-	if parsed.ConsecutiveAuthFailures != 1 {
-		t.Fatalf("ConsecutiveAuthFailures=%d, want 1", parsed.ConsecutiveAuthFailures)
+	if len(authHost.savedCalls()) != 0 {
+		t.Fatalf("default mode must make 0 AuthSave calls, got %d", len(authHost.savedCalls()))
+	}
+	snaps := sched.Accounts(context.Background())
+	if len(snaps) != 1 || snaps[0].ConsecutiveAuthFailures != 1 || !snaps[0].SessionRevoked {
+		t.Fatalf("expected in-memory ConsecutiveAuthFailures=1 and SessionRevoked=true, got %+v", snaps)
 	}
 }
 

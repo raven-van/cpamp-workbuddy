@@ -115,7 +115,7 @@ plugins:
       random_delay_minutes: 0
       account_delay_min_seconds: 0
       account_delay_max_seconds: 0
-      auto_disable_on_auth_rejected: true
+      auto_disable_on_auth_rejected: false
       auth_failure_disable_threshold: 3
       experimental_activity_tasks_enabled: false
 ```

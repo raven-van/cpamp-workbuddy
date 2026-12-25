@@ -115,22 +115,31 @@ func TestRuntimeBare401NeverPenalizesOrDisablesAccount(t *testing.T) {
 	}
 }
 
-// P1-4 + P2-3 + P1-7: Production Runtime RefreshAuth persists revocation across restart,
-// management /status & /account/snapshot expose cn_profile/keepalive/proactive/session_revoked,
-// and growth error 500 never leaks synthetic secrets.
+// R3 P1-1/P1-2 + P2-2 + P2-3 + P1-7: Under default Option A config, RefreshAuth
+// and maintenance tasks make ZERO host.auth.save calls; in-process revocation
+// guard reflects session_revoked in /account/snapshot and short-circuits repeat
+// refreshes; CN Desktop growth refresh short-circuits with 0 upstream calls;
+// CN Legacy growth error 500 never leaks synthetic secrets.
 func TestRuntimeRevocationPersistenceManagementObservabilityAndSecretRedaction(t *testing.T) {
 	const secretAT = "SYNTHETIC_SECRET_AT_9981"
 	var refreshCalls atomic.Int32
+	var growthCalls atomic.Int32
 
 	host := newFakeHost()
 	host.httpHandler = func(method, rawURL string, headers http.Header, body []byte) (int, http.Header, []byte) {
 		if strings.Contains(rawURL, "/auth/token/refresh") {
 			refreshCalls.Add(1)
+			if headers.Get("X-Refresh-Token") == "rt-obs-2" {
+				return http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, []byte(`{"code":0,"data":{"accessToken":"at-obs-2","refreshToken":"rt-obs-3","expiresIn":3600}}`)
+			}
 			return http.StatusUnauthorized, http.Header{"Content-Type": []string{"application/json"}}, []byte(`{"code":12153,"msg":"offline user session not found ` + secretAT + `"}`)
+		}
+		if strings.Contains(rawURL, "/activity/growth/") {
+			growthCalls.Add(1)
 		}
 		return http.StatusInternalServerError, http.Header{"Content-Type": []string{"application/json"}}, []byte(`{"code":500,"msg":"growth secret ` + secretAT + `"}`)
 	}
-	cred := authstore.Credential{
+	desktopCred := authstore.Credential{
 		Type:         region.ProviderCN,
 		Realm:        string(region.RegionCN),
 		UID:          "uid-rt-obs",
@@ -139,70 +148,68 @@ func TestRuntimeRevocationPersistenceManagementObservabilityAndSecretRedaction(t
 		ExpiresAt:    time.Now().Add(48 * time.Hour).Unix(),
 		CNProfile:    region.CNProfileDesktop,
 	}
-	addHostCred(host, "idx-rt-obs", cred)
+	legacyCred := authstore.Credential{
+		Type:         region.ProviderCN,
+		Realm:        string(region.RegionCN),
+		UID:          "uid-rt-legacy",
+		AccessToken:  secretAT,
+		RefreshToken: "rt-legacy-1",
+		ExpiresAt:    time.Now().Add(48 * time.Hour).Unix(),
+		CNProfile:    region.CNProfileLegacy,
+	}
+	addHostCred(host, "idx-rt-obs", desktopCred)
+	addHostCred(host, "idx-rt-legacy", legacyCred)
 
-	cfgYAML := []byte("enabled: true\nscheduler_enabled: true\ncn_profile: desktop\nkeepalive_enabled: false\nproactive_refresh_enabled: false\n")
+	cfgYAML := []byte("enabled: true\nscheduler_enabled: true\ncn_profile: desktop\nkeepalive_enabled: false\nproactive_refresh_enabled: false\nauto_disable_on_auth_rejected: false\n")
 
-	rt1 := wbplugin.New(hostclient.New(host))
-	if _, abiErr := callRPC[map[string]any](t, rt1, pluginabi.MethodPluginRegister, map[string]any{
+	rt := wbplugin.New(hostclient.New(host))
+	if _, abiErr := callRPC[map[string]any](t, rt, pluginabi.MethodPluginRegister, map[string]any{
 		"config_yaml":          cfgYAML,
 		"schema_version":       pluginabi.SchemaVersion,
 		"multi_auth_providers": true,
 	}); abiErr != nil {
-		t.Fatalf("rt1 register failed: %+v", abiErr)
+		t.Fatalf("rt register failed: %+v", abiErr)
 	}
+	defer func() {
+		_, _ = callRPC[map[string]any](t, rt, pluginabi.MethodPluginShutdown, nil)
+	}()
 
-	rawCred, _ := authstore.Marshal(cred)
-	_, refreshErr := callRPC[pluginapi.AuthRefreshResponse](t, rt1, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
-		AuthID:       cred.FileName(),
+	rawCred, _ := authstore.Marshal(desktopCred)
+	_, refreshErr := callRPC[pluginapi.AuthRefreshResponse](t, rt, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
+		AuthID:       desktopCred.FileName(),
 		AuthProvider: region.ProviderCN,
 		StorageJSON:  rawCred,
 	})
 	if refreshErr == nil || refreshErr.HTTPStatus != http.StatusUnauthorized {
-		t.Fatalf("rt1 RefreshAuth err = %+v, want 401", refreshErr)
+		t.Fatalf("RefreshAuth err = %+v, want 401", refreshErr)
 	}
 	if refreshCalls.Load() != 1 {
 		t.Fatalf("refreshCalls = %d, want 1", refreshCalls.Load())
 	}
-	_, _ = callRPC[map[string]any](t, rt1, pluginabi.MethodPluginShutdown, nil)
 
-	// Simulate CPA saving persisted file into host authPayloads for restart.
-	persistedCred := latestHostCred(t, host, "idx-rt-obs", cred.FileName(), region.ProviderCN)
-	if !persistedCred.IsRevokedForCurrentRT() {
-		t.Fatalf("expected persisted revoked_rt_fp on disk, got %+v", persistedCred)
-	}
-	persistedRaw, _ := authstore.Marshal(persistedCred)
+	// Default Option A: ZERO host.auth.save calls!
 	host.mu.Lock()
-	host.authPayloads["idx-rt-obs"] = json.RawMessage(persistedRaw)
+	savedCount := len(host.savedFiles)
 	host.mu.Unlock()
-
-	// Brand-new Runtime instance (simulating restart).
-	rt2 := wbplugin.New(hostclient.New(host))
-	if _, abiErr := callRPC[map[string]any](t, rt2, pluginabi.MethodPluginRegister, map[string]any{
-		"config_yaml":          cfgYAML,
-		"schema_version":       pluginabi.SchemaVersion,
-		"multi_auth_providers": true,
-	}); abiErr != nil {
-		t.Fatalf("rt2 register failed: %+v", abiErr)
+	if savedCount != 0 {
+		t.Fatalf("default mode RefreshAuth must make 0 host.auth.save calls, got %d", savedCount)
 	}
-	defer func() {
-		_, _ = callRPC[map[string]any](t, rt2, pluginabi.MethodPluginShutdown, nil)
-	}()
 
-	_, refreshErr2 := callRPC[pluginapi.AuthRefreshResponse](t, rt2, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
-		AuthID:       cred.FileName(),
+	// Second automatic RefreshAuth with same RT1 short-circuits with 0 upstream calls.
+	_, refreshErr2 := callRPC[pluginapi.AuthRefreshResponse](t, rt, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
+		AuthID:       desktopCred.FileName(),
 		AuthProvider: region.ProviderCN,
-		StorageJSON:  persistedRaw,
+		StorageJSON:  rawCred,
 	})
 	if refreshErr2 == nil || refreshErr2.HTTPStatus != http.StatusUnauthorized {
-		t.Fatalf("rt2 RefreshAuth err = %+v, want 401", refreshErr2)
+		t.Fatalf("repeat RefreshAuth err = %+v, want 401", refreshErr2)
 	}
 	if refreshCalls.Load() != 1 {
-		t.Fatalf("post-restart RefreshAuth must make 0 upstream calls, got total=%d", refreshCalls.Load())
+		t.Fatalf("repeat RefreshAuth must make 0 upstream calls, got total=%d", refreshCalls.Load())
 	}
 
-	// P2-3: /status exposes cn_profile, keepalive_enabled, proactive_refresh_enabled.
-	statusResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt2, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+	// /status exposes cn_profile, keepalive_enabled, proactive_refresh_enabled.
+	statusResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
 		Method: http.MethodGet,
 		Path:   "/v0/management/cpamp-workbuddy/status",
 	})
@@ -218,8 +225,8 @@ func TestRuntimeRevocationPersistenceManagementObservabilityAndSecretRedaction(t
 		t.Fatalf("/status keepalive/proactive = %v/%v, want false/false", statusBody["keepalive_enabled"], statusBody["proactive_refresh_enabled"])
 	}
 
-	// P2-3: /account/snapshot exposes config flags + per-account cn_profile & session_revoked.
-	snapResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt2, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+	// /account/snapshot reflects in-memory session_revoked=true for desktopCred without disk writes.
+	snapResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
 		Method: http.MethodGet,
 		Path:   "/v0/management/cpamp-workbuddy/account/snapshot",
 	})
@@ -231,7 +238,7 @@ func TestRuntimeRevocationPersistenceManagementObservabilityAndSecretRedaction(t
 		KeepaliveEnabled        bool   `json:"keepalive_enabled"`
 		ProactiveRefreshEnabled bool   `json:"proactive_refresh_enabled"`
 		Accounts                []struct {
-			Key            string `json:"key"`
+			AuthIndex      string `json:"auth_index"`
 			CNProfile      string `json:"cn_profile"`
 			SessionRevoked bool   `json:"session_revoked"`
 		} `json:"accounts"`
@@ -240,15 +247,53 @@ func TestRuntimeRevocationPersistenceManagementObservabilityAndSecretRedaction(t
 	if snapBody.CNProfile != region.CNProfileDesktop || snapBody.KeepaliveEnabled || snapBody.ProactiveRefreshEnabled {
 		t.Fatalf("/account/snapshot flags unexpected: %+v", snapBody)
 	}
-	if len(snapBody.Accounts) != 1 || snapBody.Accounts[0].CNProfile != region.CNProfileDesktop || !snapBody.Accounts[0].SessionRevoked {
-		t.Fatalf("/account/snapshot accounts unexpected: %+v", snapBody.Accounts)
+	foundDesktop := false
+	for _, a := range snapBody.Accounts {
+		if a.AuthIndex == "idx-rt-obs" {
+			foundDesktop = true
+			if a.CNProfile != region.CNProfileDesktop || !a.SessionRevoked {
+				t.Fatalf("/account/snapshot desktop account unexpected: %+v", a)
+			}
+		}
+	}
+	if !foundDesktop {
+		t.Fatalf("idx-rt-obs missing from /account/snapshot: %+v", snapBody.Accounts)
 	}
 
-	// P1-7: Management growth refresh 500 error never leaks synthetic secret.
-	growthResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt2, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+	// Rotating to RT2 clears revocation guard automatically.
+	relogged := desktopCred.Clone()
+	relogged.RefreshToken = "rt-obs-2"
+	reloggedRaw, _ := authstore.Marshal(relogged)
+	refResp, refErr := callRPC[pluginapi.AuthRefreshResponse](t, rt, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
+		AuthID:       desktopCred.FileName(),
+		AuthProvider: region.ProviderCN,
+		StorageJSON:  reloggedRaw,
+	})
+	if refErr != nil {
+		t.Fatalf("relogged RT2 RefreshAuth err = %+v", refErr)
+	}
+	if refResp.Auth.Metadata["access_token"] != "at-obs-2" {
+		t.Fatalf("relogged RT2 access_token = %v, want at-obs-2", refResp.Auth.Metadata["access_token"])
+	}
+
+	// Neon P2-2: CN Desktop growth refresh short-circuits with 0 upstream HTTP calls.
+	growthDesktopResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
 		Method: http.MethodPost,
 		Path:   "/v0/management/cpamp-workbuddy/account/growth/refresh",
 		Body:   []byte(`{"auth_index":"idx-rt-obs"}`),
+	})
+	if abiErr != nil || growthDesktopResp.StatusCode != http.StatusOK {
+		t.Fatalf("desktop growth refresh = (%+v, %+v), want 200 snapshot", growthDesktopResp, abiErr)
+	}
+	if growthCalls.Load() != 0 {
+		t.Fatalf("CN Desktop growth refresh must make 0 upstream calls, got %d", growthCalls.Load())
+	}
+
+	// P1-7: Management growth refresh 500 error on CN Legacy never leaks synthetic secret.
+	growthResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/cpamp-workbuddy/account/growth/refresh",
+		Body:   []byte(`{"auth_index":"idx-rt-legacy"}`),
 	})
 	if abiErr != nil {
 		t.Fatalf("growth refresh ABI err: %+v", abiErr)
