@@ -1193,8 +1193,14 @@ func TestRefreshAuthPlain401(t *testing.T) {
 	if !errors.As(err, &abiErr) {
 		t.Fatalf("err type = %T", err)
 	}
-	if abiErr.HTTPStatus != 401 || abiErr.Code != "authentication_error" || !abiErr.CredentialScoped {
-		t.Errorf("abi error = %+v", abiErr)
+	if abiErr.HTTPStatus != http.StatusServiceUnavailable || abiErr.Code != ErrorCodeUpstreamTemporary || !abiErr.Retryable || abiErr.CredentialScoped {
+		t.Fatalf("plain 401 without revocation must map to 503 retryable non-credential-scoped upstream_temporary, got %+v", abiErr)
+	}
+	lowerMsg := strings.ToLower(abiErr.Message)
+	for _, forbidden := range []string{"401", "unauthorized", "revoked", "invalid_grant"} {
+		if strings.Contains(lowerMsg, forbidden) {
+			t.Fatalf("503 refresh error message %q must not contain terminal trigger %q", abiErr.Message, forbidden)
+		}
 	}
 	_, err = p.RefreshCredential(context.Background(), cred)
 	if !errors.Is(err, ErrAuthRejected) {

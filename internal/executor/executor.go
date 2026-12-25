@@ -260,7 +260,7 @@ func modelNotFoundErr(msg string) *pluginabi.Error {
 
 func (e *Executor) buildRequest(reg region.Region, cred authstore.Credential, prepared []byte, conversationID string, path string) pluginapi.HTTPRequest {
 	cfg := e.cfg()
-	ep := cfg.Endpoints(reg)
+	ep := cfg.EndpointsForProfile(reg, cred.EffectiveCNProfile())
 	opts := cfg.HeaderOptions()
 	acct := cred.AccountContext()
 	headers := region.ChatHeaders(reg, ep, opts, acct, conversationID)
@@ -273,11 +273,41 @@ func (e *Executor) buildRequest(reg region.Region, cred authstore.Credential, pr
 	}
 }
 
-func conversationIDFor(req pluginapi.ExecutorRequest, bodyConv string) string {
+func (e *Executor) logAuth401(ctx context.Context, status int, headers http.Header, body []byte, reqURL string, reg region.Region, cred authstore.Credential, eErr *pluginabi.Error) {
+	if e == nil || e.logger == nil || eErr == nil || eErr.HTTPStatus != http.StatusUnauthorized {
+		return
+	}
+	cls := authstore.ClassifyAuth401(status, headers, body, "")
+	if cls.Kind == authstore.Auth401None {
+		return
+	}
+	e.logger.Log(ctx, "warn", "workbuddy executor upstream auth rejected", authstore.Auth401DiagnosticFields(
+		status,
+		cls,
+		len(body),
+		reqURL,
+		reg,
+		cred.EffectiveCNProfile(),
+		cred.UID,
+		cred.RefreshToken,
+		cred.AccessToken,
+	))
+}
+
+func conversationIDFor(req pluginapi.ExecutorRequest, bodyConv string, reg region.Region, cred authstore.Credential) string {
 	if strings.TrimSpace(bodyConv) != "" {
 		return bodyConv
 	}
-	return ExtractConversationIDFromHeaders(req.Headers)
+	if id := ExtractConversationIDFromHeaders(req.Headers); id != "" {
+		return id
+	}
+	if reg == region.RegionCN {
+		switch cred.EffectiveCNProfile() {
+		case region.CNProfileDesktop, region.CNProfileCLILinux:
+			return region.NewUUIDv4()
+		}
+	}
+	return ""
 }
 
 // Execute performs a non-streaming completion by always streaming upstream and
@@ -295,16 +325,18 @@ func (e *Executor) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (
 	if perr != nil {
 		return pluginapi.ExecutorResponse{}, perr
 	}
-	conversationID := conversationIDFor(req, bodyConv)
+	conversationID := conversationIDFor(req, bodyConv, reg, cred)
 
-	paths := region.ChatPaths(reg)
+	paths := region.ChatPathsForProfile(reg, cred.EffectiveCNProfile())
 	var (
 		status  int
 		headers http.Header
 		body    []byte
+		lastURL string
 	)
 	for i, path := range paths {
 		hreq := e.buildRequest(reg, cred, prepared, conversationID, path)
+		lastURL = hreq.URL
 		resp, err := e.doHTTPWithRetry(ctx, hreq)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -320,12 +352,14 @@ func (e *Executor) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (
 		if isChannelCheck && i < len(paths)-1 {
 			continue
 		}
+		e.logAuth401(ctx, status, headers, body, hreq.URL, reg, cred, eErr)
 		e.observeQuotaClassified(req.AuthID, eErr)
 		return pluginapi.ExecutorResponse{}, eErr
 	}
 
 	if status < 200 || status >= 300 {
 		eErr, _ := ClassifyHTTPError(status, headers, body)
+		e.logAuth401(ctx, status, headers, body, lastURL, reg, cred, eErr)
 		e.observeQuotaClassified(req.AuthID, eErr)
 		return pluginapi.ExecutorResponse{}, eErr
 	}
@@ -388,9 +422,9 @@ func (e *Executor) ExecuteStreamWithID(ctx context.Context, req pluginapi.Execut
 	if perr != nil {
 		return StreamStartResult{}, perr
 	}
-	conversationID := conversationIDFor(req, bodyConv)
+	conversationID := conversationIDFor(req, bodyConv, reg, cred)
 
-	paths := region.ChatPaths(reg)
+	paths := region.ChatPathsForProfile(reg, cred.EffectiveCNProfile())
 	var upstream *hostclient.HTTPStream
 	for i, path := range paths {
 		hreq := e.buildRequest(reg, cred, prepared, conversationID, path)
@@ -411,6 +445,7 @@ func (e *Executor) ExecuteStreamWithID(ctx context.Context, req pluginapi.Execut
 		if isChannelCheck && i < len(paths)-1 {
 			continue
 		}
+		e.logAuth401(ctx, stream.StatusCode, stream.Headers, errBody, hreq.URL, reg, cred, eErr)
 		e.observeQuotaClassified(req.AuthID, eErr)
 		return StreamStartResult{}, eErr
 	}

@@ -681,6 +681,9 @@ func classifyOAuthRefreshError(err error) scheduler.RefreshErrorKind {
 	if errors.As(err, &rl) {
 		return scheduler.RefreshErrorRateLimit
 	}
+	if errors.Is(err, oauth.ErrRefreshUncertain) {
+		return scheduler.RefreshErrorOther
+	}
 	if errors.Is(err, oauth.ErrSessionDead) {
 		return scheduler.RefreshErrorSessionDead
 	}

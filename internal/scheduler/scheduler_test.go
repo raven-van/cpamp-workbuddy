@@ -660,8 +660,9 @@ func TestCheckinCNThrottleRetryAlreadyIdempotentAndGlobalReadOnlyBalance(t *test
 			return BalanceSnapshot{Remaining: rem, Total: 500, ActivePackages: 1, FetchedAt: now}, nil
 		},
 	}
-
-	sched := New(authHost, httpClient, refresher, balances, &fakeLogger{}, config.Default())
+	cfgCheckin := config.Default()
+	cfgCheckin.ProactiveRefreshEnabled = true
+	sched := New(authHost, httpClient, refresher, balances, &fakeLogger{}, cfgCheckin)
 	sched.SetClock(func() time.Time { return now })
 	sched.SetCheckinRetryDelays([]time.Duration{1 * time.Millisecond, 2 * time.Millisecond, 3 * time.Millisecond})
 
@@ -811,9 +812,9 @@ func TestKeepaliveRateLimitAutoDisableAndOptOut(t *testing.T) {
 				return authstore.Credential{}, customRateLimitErr{retryAfter: 60 * time.Second}
 			case "uid-fail":
 				return authstore.Credential{}, &pluginabi.Error{
-					Code:       "session_dead",
+					Code:       "authentication_error",
 					HTTPStatus: 401,
-					Message:    "code 12153 Offline user session not found",
+					Message:    "HTTP 401 access rejected",
 				}
 			case "uid-ok":
 				cred.AccessToken = "new-ok-token"
@@ -937,9 +938,9 @@ func TestAutoDisablePoolEmptyGuardSingleAccount(t *testing.T) {
 	ref := &fakeRefresher{
 		fn: func(_ context.Context, _ authstore.Credential) (authstore.Credential, error) {
 			return authstore.Credential{}, &pluginabi.Error{
-				Code:       "session_dead",
+				Code:       "authentication_error",
 				HTTPStatus: 401,
-				Message:    "code 12153 Offline user session not found",
+				Message:    "HTTP 401 access rejected",
 			}
 		},
 	}
@@ -980,9 +981,9 @@ func TestAutoDisablePoolEmptyGuardTwoAccountsAndIsolation(t *testing.T) {
 	ref := &fakeRefresher{
 		fn: func(_ context.Context, _ authstore.Credential) (authstore.Credential, error) {
 			return authstore.Credential{}, &pluginabi.Error{
-				Code:       "session_dead",
+				Code:       "authentication_error",
 				HTTPStatus: 401,
-				Message:    "code 12153 Offline user session not found",
+				Message:    "HTTP 401 access rejected",
 			}
 		},
 	}
@@ -1037,9 +1038,9 @@ func TestAutoDisablePoolEmptyGuardConcurrentRace(t *testing.T) {
 	ref := &fakeRefresher{
 		fn: func(_ context.Context, _ authstore.Credential) (authstore.Credential, error) {
 			return authstore.Credential{}, &pluginabi.Error{
-				Code:       "session_dead",
+				Code:       "authentication_error",
 				HTTPStatus: 401,
-				Message:    "code 12153 Offline user session not found",
+				Message:    "HTTP 401 access rejected",
 			}
 		},
 	}
@@ -1273,9 +1274,9 @@ func TestKeepaliveAutoDisabledProbeFailureCooldown(t *testing.T) {
 	ref := &fakeRefresher{
 		fn: func(_ context.Context, _ authstore.Credential) (authstore.Credential, error) {
 			return authstore.Credential{}, &pluginabi.Error{
-				Code:       "session_dead",
+				Code:       "authentication_error",
 				HTTPStatus: 401,
-				Message:    "code 12153 Offline user session not found",
+				Message:    "HTTP 401 access rejected",
 			}
 		},
 	}
@@ -2763,21 +2764,11 @@ func TestExperimentalClaim400FallsBackToWebDomain(t *testing.T) {
 		t.Fatalf("TriggerNow(experimental) error: %v", err)
 	}
 	res := indexResultsByKey(rec.Results)["workbuddy-cn:uid-cn-exp-web"]
-	if got, _ := res.Details["growth_claimed"].(int); got != 1 {
-		t.Fatalf("growth_claimed=%v want 1 via web fallback", res.Details["growth_claimed"])
+	if got, _ := res.Details["growth_claimed"].(int); got != 0 {
+		t.Fatalf("growth_claimed=%v want 0 (HTTP 400 must skip without web UA fallback)", res.Details["growth_claimed"])
 	}
-	if webReq == nil {
-		t.Fatal("expected web fallback claim request")
-	}
-	h := webReq.Headers
-	if h.Get("Origin") != "https://www.workbuddy.cn" ||
-		h.Get("Referer") != "https://www.workbuddy.cn/profile/growth-center" ||
-		h.Get("x-client-platform") != "web" ||
-		h.Get("X-Domain") != "https://www.workbuddy.cn" ||
-		h.Get("X-User-Id") != "uid-cn-exp-web" ||
-		h.Get("Authorization") != "Bearer cn-secret-access-uid-cn-exp-web" ||
-		h.Get("Content-Type") != "application/json" {
-		t.Fatalf("unexpected web claim headers: %v", h)
+	if webReq != nil {
+		t.Fatalf("unexpected web fallback claim request on HTTP 400: %+v", webReq)
 	}
 }
 
@@ -4259,6 +4250,7 @@ func TestProactiveRefreshForActivityTravelExperimental(t *testing.T) {
 				},
 			}
 			cfg := config.Default()
+			cfg.ProactiveRefreshEnabled = true
 			cfg.ExperimentalActivityTasksEnabled = true
 			cfg.ActivityReportCount = 1
 			cfg.AccountDelayMinSeconds = 0
@@ -4310,6 +4302,7 @@ func TestProactiveRefreshForActivityTravelExperimental(t *testing.T) {
 				},
 			}
 			cfg := config.Default()
+			cfg.ProactiveRefreshEnabled = true
 			cfg.ExperimentalActivityTasksEnabled = true
 			cfg.ActivityReportCount = 1
 			cfg.AccountDelayMinSeconds = 0

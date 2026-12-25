@@ -26,13 +26,24 @@ import (
 	"github.com/raven-van/cpamp-workbuddy/internal/region"
 )
 
+// ErrorCodeUpstreamTemporary is the plugin ABI error code for transient
+// upstream refresh rejections or uncertain outcomes that must not be treated
+// as terminal 401 sign-in failures by the CPA host.
+const ErrorCodeUpstreamTemporary = "upstream_temporary"
+
 // ErrSessionDead classifies an upstream refresh failure whose refresh token is
-// no longer usable (for example code 12153 / "Offline user session not found").
+// confirmed revoked/invalidated (for example code 12153 / invalid_grant /
+// "Offline user session not found" / WWW-Authenticate session revoked).
 var ErrSessionDead = errors.New("workbuddy session dead")
 
-// ErrAuthRejected classifies an upstream refresh rejection that requires the
-// user to sign in again (for example HTTP 401 without a session-dead marker).
-var ErrAuthRejected = errors.New("workbuddy auth rejected")
+// ErrAuthRejected classifies an upstream refresh HTTP 401 without confirmed
+// session revocation evidence (such as a bare APISIX/OpenResty HTML 401).
+var ErrAuthRejected = errors.New("workbuddy refresh edge rejected")
+
+// ErrRefreshUncertain classifies a refresh attempt whose HTTP request was sent
+// to upstream but failed with a network timeout, transport error, or 5xx,
+// leaving one-shot RT consumption uncertain.
+var ErrRefreshUncertain = errors.New("workbuddy refresh outcome uncertain")
 
 // RateLimitError classifies an upstream refresh throttling response (HTTP 429).
 type RateLimitError struct {
@@ -49,9 +60,11 @@ func (e *RateLimitError) Error() string {
 }
 
 const (
-	loginSessionTTL = 15 * time.Minute
-	maxExpiresIn    = int64(10 * 365 * 24 * 60 * 60) // 10 years
-	defaultRetry    = 60 * time.Second
+	loginSessionTTL        = 15 * time.Minute
+	maxExpiresIn           = int64(10 * 365 * 24 * 60 * 60) // 10 years
+	defaultRetry           = 60 * time.Second
+	refreshReuseWindow     = 20 * time.Second
+	refreshUncertainWindow = 60 * time.Second
 )
 
 // Provider implements CPA v8 AuthProvider/MultiAuthProvider/AuthProviderEntries
@@ -67,10 +80,23 @@ type Provider struct {
 
 	sessionsMu sync.Mutex
 	sessions   map[string]*loginSession
+
+	genMu sync.Mutex
+	gen   map[string]*refreshGenState
+}
+
+type refreshGenState struct {
+	lastOldRTFP    string
+	lastCred       authstore.Credential
+	lastSuccessAt  time.Time
+	uncertainRTFP  string
+	uncertainUntil time.Time
+	revokedRTFP    string
 }
 
 type loginSession struct {
 	provider      region.Region
+	cnProfile     string
 	upstreamState string
 	expiresAt     time.Time
 	countryRegion string
@@ -84,6 +110,7 @@ func New(httpClient hostclient.HTTPClient, logger hostclient.Logger, cfgFn func(
 		cfgFn:      cfgFn,
 		flight:     authstore.NewRefreshFlight(),
 		sessions:   make(map[string]*loginSession),
+		gen:        make(map[string]*refreshGenState),
 	}
 }
 
@@ -254,9 +281,15 @@ func (p *Provider) StartLogin(ctx context.Context, req pluginapi.AuthLoginStartR
 		return pluginapi.AuthLoginStartResponse{}, requestError(fmt.Sprintf("unknown workbuddy provider %q", req.Provider))
 	}
 	cfg := p.config()
-	ep := cfg.Endpoints(reg)
+	cnProfile := ""
+	if reg == region.RegionCN {
+		cnProfile = region.NormalizeCNProfile(cfg.CNProfile)
+	}
+	ep := cfg.EndpointsForProfile(reg, cnProfile)
+	statePath := region.AuthStatePathForProfile(reg, cnProfile)
+	headers := region.LoginHeadersForProfile(reg, cnProfile, ep)
 
-	resp, err := p.do(ctx, http.MethodPost, ep.ChatBase+region.AuthStatePath, region.LoginHeaders(reg, ep), []byte("{}"))
+	resp, err := p.do(ctx, http.MethodPost, ep.ChatBase+statePath, headers, []byte("{}"))
 	if err != nil {
 		return pluginapi.AuthLoginStartResponse{}, fmt.Errorf("start workbuddy login: %w", err)
 	}
@@ -279,6 +312,7 @@ func (p *Provider) StartLogin(ctx context.Context, req pluginapi.AuthLoginStartR
 	if upstreamState == "" || authURL == "" {
 		return pluginapi.AuthLoginStartResponse{}, fmt.Errorf("start workbuddy login: missing state or auth url")
 	}
+	authURL = region.DecorateAuthURLForProfile(reg, cnProfile, authURL)
 
 	cpaState := upstreamState
 	if !validOAuthState(cpaState) {
@@ -301,6 +335,7 @@ func (p *Provider) StartLogin(ctx context.Context, req pluginapi.AuthLoginStartR
 
 	p.storeSession(cpaState, &loginSession{
 		provider:      reg,
+		cnProfile:     cnProfile,
 		upstreamState: upstreamState,
 		expiresAt:     expiresAt,
 		countryRegion: countryRegion,
@@ -311,6 +346,9 @@ func (p *Provider) StartLogin(ctx context.Context, req pluginapi.AuthLoginStartR
 		"provider":       reg.ProviderID(),
 		"region":         string(reg),
 		"expires_at":     expiresAt.Unix(),
+	}
+	if cnProfile != "" {
+		meta["cn_profile"] = cnProfile
 	}
 	if countryRegion != "" {
 		meta["country_region"] = countryRegion
@@ -376,13 +414,13 @@ func isWorkBuddyRealmToken(s string) bool {
 // ---------------------------------------------------------------------------
 
 type authTokenData struct {
-	AccessToken  string `json:"accessToken"`
-	RefreshToken string `json:"refreshToken"`
-	ExpiresIn    int64  `json:"expiresIn"`
-	Domain       string `json:"domain"`
-	UID          string `json:"uid"`
+	AccessToken      string `json:"accessToken"`
+	RefreshToken     string `json:"refreshToken"`
+	ExpiresIn        int64  `json:"expiresIn"`
+	RefreshExpiresIn int64  `json:"refreshExpiresIn"`
+	Domain           string `json:"domain"`
+	UID              string `json:"uid"`
 }
-
 type accountData struct {
 	UID          string `json:"uid"`
 	EnterpriseID string `json:"enterpriseId"`
@@ -447,10 +485,20 @@ func (p *Provider) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollReq
 	}
 
 	cfg := p.config()
-	ep := cfg.Endpoints(reg)
+	cnProfile := ""
+	if reg == region.RegionCN {
+		if sess != nil && sess.cnProfile != "" {
+			cnProfile = region.NormalizeCNProfile(sess.cnProfile)
+		} else if mp := metadataString(req.Metadata, "cn_profile"); mp != "" {
+			cnProfile = region.NormalizeCNProfile(mp)
+		} else {
+			cnProfile = region.NormalizeCNProfile(cfg.CNProfile)
+		}
+	}
+	ep := cfg.EndpointsForProfile(reg, cnProfile)
 
 	tokenURL := ep.ChatBase + region.AuthTokenPath + "?state=" + url.QueryEscape(upstreamState)
-	resp, err := p.do(ctx, http.MethodGet, tokenURL, region.LoginHeaders(reg, ep), nil)
+	resp, err := p.do(ctx, http.MethodGet, tokenURL, region.LoginHeadersForProfile(reg, cnProfile, ep), nil)
 	if err != nil {
 		return pluginapi.AuthLoginPollResponse{}, fmt.Errorf("poll workbuddy login: %w", err)
 	}
@@ -498,8 +546,8 @@ func (p *Provider) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollReq
 		}
 	}
 
-	// Fetch account profile (non-fatal on failure).
-	acct, acctOK := p.fetchAccount(ctx, reg, ep, upstreamState, tok.AccessToken)
+	// Fetch account profile (non-fatal on failure) using the frozen login profile.
+	acct, acctOK := p.fetchAccount(ctx, reg, cnProfile, ep, upstreamState, tok.AccessToken, tok.Domain)
 
 	// Re-check domain from the account payload as well.
 	domain := strings.TrimSpace(tok.Domain)
@@ -527,22 +575,32 @@ func (p *Provider) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollReq
 		uid = fallbackUID(upstreamState, tok.AccessToken)
 	}
 
+	accessToken := strings.TrimSpace(tok.AccessToken)
+	refreshToken := strings.TrimSpace(tok.RefreshToken)
 	var expiresAtUnix int64
 	if tok.ExpiresIn > 0 && tok.ExpiresIn < maxExpiresIn {
 		expiresAtUnix = now.Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
+	} else if jwtExp := authstore.JWTExpiry(accessToken); jwtExp > 0 {
+		expiresAtUnix = jwtExp
+	}
+	var refreshExpiresAtUnix int64
+	if tok.RefreshExpiresIn > 0 && tok.RefreshExpiresIn < maxExpiresIn {
+		refreshExpiresAtUnix = now.Add(time.Duration(tok.RefreshExpiresIn) * time.Second).Unix()
 	}
 
 	cred := authstore.Credential{
-		Type:          reg.ProviderID(),
-		Realm:         string(reg),
-		AccessToken:   strings.TrimSpace(tok.AccessToken),
-		RefreshToken:  strings.TrimSpace(tok.RefreshToken),
-		ExpiresAt:     expiresAtUnix,
-		Domain:        domain,
-		UID:           uid,
-		EnterpriseID:  firstNonEmpty(acct.EnterpriseID),
-		Nickname:      firstNonEmpty(acct.Nickname),
-		LastRefreshAt: now.Unix(),
+		Type:             reg.ProviderID(),
+		Realm:            string(reg),
+		AccessToken:      accessToken,
+		RefreshToken:     refreshToken,
+		ExpiresAt:        expiresAtUnix,
+		RefreshExpiresAt: refreshExpiresAtUnix,
+		Domain:           domain,
+		UID:              uid,
+		EnterpriseID:     firstNonEmpty(acct.EnterpriseID),
+		Nickname:         firstNonEmpty(acct.Nickname),
+		CNProfile:        cnProfile,
+		LastRefreshAt:    now.Unix(),
 	}
 	if sess != nil && sess.countryRegion != "" {
 		cred.Region = sess.countryRegion
@@ -629,9 +687,16 @@ func isTerminalLoginMessage(msg string) bool {
 		strings.Contains(lower, "invalid state")
 }
 
-func (p *Provider) fetchAccount(ctx context.Context, reg region.Region, ep region.Endpoints, upstreamState, accessToken string) (accountData, bool) {
-	headers := region.LoginHeaders(reg, ep)
+func (p *Provider) fetchAccount(ctx context.Context, reg region.Region, cnProfile string, ep region.Endpoints, upstreamState, accessToken, tokenDomain string) (accountData, bool) {
+	headers := region.LoginHeadersForProfile(reg, cnProfile, ep)
 	headers.Set("Authorization", "Bearer "+accessToken)
+	if reg == region.RegionCN && region.NormalizeCNProfile(cnProfile) == region.CNProfileDesktop {
+		dom := strings.TrimSpace(tokenDomain)
+		if dom == "" {
+			dom = "www.workbuddy.cn"
+		}
+		headers.Set("X-Domain", dom)
+	}
 	accountURL := ep.ChatBase + region.AuthAccountPath + "?state=" + url.QueryEscape(upstreamState)
 	resp, err := p.do(ctx, http.MethodGet, accountURL, headers, nil)
 	if err != nil {
@@ -738,8 +803,8 @@ func (p *Provider) runCNPostLoginCheckin(ctx context.Context, ep region.Endpoint
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		p.log(ctx, "warn", "workbuddy post-login checkin failed", map[string]any{
-			"status": resp.StatusCode,
-			"detail": detailFrom(env, decoded, resp.Body, resp.StatusCode),
+			"status":   resp.StatusCode,
+			"body_len": len(resp.Body),
 		})
 		return
 	}
@@ -1003,87 +1068,245 @@ func (p *Provider) ParseAuth(ctx context.Context, req pluginapi.AuthParseRequest
 // ---------------------------------------------------------------------------
 
 type refreshTokenData struct {
-	AccessToken  string `json:"accessToken"`
-	RefreshToken string `json:"refreshToken"`
-	ExpiresIn    int64  `json:"expiresIn"`
-	Domain       string `json:"domain"`
+	AccessToken      string `json:"accessToken"`
+	RefreshToken     string `json:"refreshToken"`
+	ExpiresIn        int64  `json:"expiresIn"`
+	RefreshExpiresIn int64  `json:"refreshExpiresIn"`
+	Domain           string `json:"domain"`
+}
+
+func refreshAccountKey(reg region.Region, cred authstore.Credential) string {
+	if uid := strings.TrimSpace(cred.UID); uid != "" {
+		return string(reg) + ":" + uid
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(cred.RefreshToken)))
+	return string(reg) + ":rt:" + hex.EncodeToString(sum[:])[:16]
+}
+
+func (p *Provider) checkGenState(key, rtFP string, now time.Time) (authstore.Credential, error, bool) {
+	p.genMu.Lock()
+	defer p.genMu.Unlock()
+	if p.gen == nil {
+		return authstore.Credential{}, nil, false
+	}
+	st := p.gen[key]
+	if st == nil {
+		return authstore.Credential{}, nil, false
+	}
+	if st.lastOldRTFP == rtFP && !st.lastSuccessAt.IsZero() && now.Sub(st.lastSuccessAt) < refreshReuseWindow {
+		return st.lastCred.Clone(), nil, true
+	}
+	if st.revokedRTFP == rtFP {
+		return authstore.Credential{}, ErrSessionDead, true
+	}
+	if st.uncertainRTFP == rtFP && now.Before(st.uncertainUntil) {
+		return authstore.Credential{}, ErrRefreshUncertain, true
+	}
+	// A newer RT fingerprint clears stale revoked/uncertain guards automatically.
+	if st.revokedRTFP != "" && st.revokedRTFP != rtFP {
+		st.revokedRTFP = ""
+	}
+	if st.uncertainRTFP != "" && st.uncertainRTFP != rtFP {
+		st.uncertainRTFP = ""
+		st.uncertainUntil = time.Time{}
+	}
+	return authstore.Credential{}, nil, false
+}
+
+func (p *Provider) ensureGenStateLocked(key string) *refreshGenState {
+	if p.gen == nil {
+		p.gen = make(map[string]*refreshGenState)
+	}
+	st := p.gen[key]
+	if st == nil {
+		st = &refreshGenState{}
+		p.gen[key] = st
+	}
+	return st
+}
+
+func (p *Provider) markGenSuccess(key, oldRTFP string, updated authstore.Credential, now time.Time) {
+	p.genMu.Lock()
+	defer p.genMu.Unlock()
+	st := p.ensureGenStateLocked(key)
+	st.lastOldRTFP = oldRTFP
+	st.lastCred = updated.Clone()
+	st.lastSuccessAt = now
+	st.uncertainRTFP = ""
+	st.uncertainUntil = time.Time{}
+	st.revokedRTFP = ""
+}
+
+func (p *Provider) markGenUncertain(key, rtFP string, now time.Time) {
+	p.genMu.Lock()
+	defer p.genMu.Unlock()
+	st := p.ensureGenStateLocked(key)
+	st.uncertainRTFP = rtFP
+	st.uncertainUntil = now.Add(refreshUncertainWindow)
+}
+
+func (p *Provider) markGenRevoked(key, rtFP string) {
+	p.genMu.Lock()
+	defer p.genMu.Unlock()
+	st := p.ensureGenStateLocked(key)
+	st.revokedRTFP = rtFP
+	if st.uncertainRTFP == rtFP {
+		st.uncertainRTFP = ""
+		st.uncertainUntil = time.Time{}
+	}
 }
 
 // RefreshCredential refreshes a WorkBuddy credential through the single-flight
-// coordinator keyed by region and uid.
+// and in-process generation coordinator keyed by (region, uid) and RT fingerprint.
 func (p *Provider) RefreshCredential(ctx context.Context, cred authstore.Credential) (authstore.Credential, error) {
-	if strings.TrimSpace(cred.RefreshToken) == "" {
+	rt := strings.TrimSpace(cred.RefreshToken)
+	if rt == "" {
 		return authstore.Credential{}, fmt.Errorf("%w: missing refresh token", ErrSessionDead)
 	}
-	reg := cred.RegionEnum()
-	key := string(reg) + ":" + strings.TrimSpace(cred.UID)
-	if strings.TrimSpace(cred.UID) == "" {
-		sum := sha256.Sum256([]byte(strings.TrimSpace(cred.RefreshToken)))
-		key = string(reg) + ":rt:" + hex.EncodeToString(sum[:])[:16]
+	// Pre-send cancellation must fail immediately without marking the RT uncertain.
+	if ctx != nil && ctx.Err() != nil {
+		return authstore.Credential{}, ctx.Err()
 	}
+	reg := cred.RegionEnum()
+	key := refreshAccountKey(reg, cred)
+	rtFP := authstore.TokenFingerprint(rt)
+
+	if cached, err, hit := p.checkGenState(key, rtFP, p.now()); hit {
+		return cached, err
+	}
+
 	return p.flight.Do(key, func() (authstore.Credential, error) {
+		if cached, err, hit := p.checkGenState(key, rtFP, p.now()); hit {
+			return cached, err
+		}
 		baseCtx := ctx
 		if baseCtx == nil {
 			baseCtx = context.Background()
 		}
 		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 30*time.Second)
 		defer cancel()
-		return p.refreshOnce(refreshCtx, reg, cred)
+		return p.refreshOnce(refreshCtx, key, reg, cred, rtFP)
 	})
 }
 
-func (p *Provider) refreshOnce(ctx context.Context, reg region.Region, cred authstore.Credential) (authstore.Credential, error) {
+func (p *Provider) refreshOnce(ctx context.Context, key string, reg region.Region, cred authstore.Credential, rtFP string) (authstore.Credential, error) {
+	// Pre-send guards: never mark RT uncertain when no request was sent.
+	if p.httpClient == nil {
+		return authstore.Credential{}, errors.New("oauth http client is not configured")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return authstore.Credential{}, ctx.Err()
+	}
+
 	cfg := p.config()
-	ep := cfg.Endpoints(reg)
+	cnProfile := cred.EffectiveCNProfile()
+	ep := cfg.EndpointsForProfile(reg, cnProfile)
 	headers := region.RefreshHeaders(reg, ep, cfg.HeaderOptions(), cred.AccountContext(), cred.RefreshToken)
+	reqBody := region.RefreshBodyForProfile(reg, cnProfile)
 	refreshURL := ep.ChatBase + region.AuthRefreshPath
 
-	resp, err := p.do(ctx, http.MethodPost, refreshURL, headers, nil)
+	// Strictly a single attempt: never retry refresh on timeout or 5xx.
+	resp, err := p.do(ctx, http.MethodPost, refreshURL, headers, reqBody)
 	if err != nil {
-		return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: %w", err)
+		p.markGenUncertain(key, rtFP, p.now())
+		p.log(ctx, "warn", "workbuddy token refresh uncertain outcome", authstore.Auth401DiagnosticFields(
+			0,
+			authstore.Auth401Classification{Challenge: authstore.ChallengeNone},
+			0,
+			refreshURL,
+			reg,
+			cnProfile,
+			cred.UID,
+			cred.RefreshToken,
+			cred.AccessToken,
+		))
+		return authstore.Credential{}, ErrRefreshUncertain
 	}
+
 	body := bytes.TrimSpace(resp.Body)
 	env, decoded := decodeEnvelope(body)
 	success := resp.StatusCode >= 200 && resp.StatusCode < 300 && decoded && env.Code == 0
 
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return authstore.Credential{}, newRateLimitError(resp.Headers, env, body)
+		return authstore.Credential{}, newRateLimitError(resp.Headers)
 	}
 
-	if !success && isSessionDeadBody(body, decoded, env) {
-		return authstore.Credential{}, fmt.Errorf("%w: %s", ErrSessionDead, detailFrom(env, decoded, body, resp.StatusCode))
+	if !success {
+		upstreamCode := ""
+		if decoded && env.Code != 0 {
+			upstreamCode = strconv.Itoa(env.Code)
+		}
+		cls := authstore.ClassifyAuth401(resp.StatusCode, resp.Headers, body, upstreamCode)
+		diag := authstore.Auth401DiagnosticFields(
+			resp.StatusCode,
+			cls,
+			len(resp.Body),
+			refreshURL,
+			reg,
+			cnProfile,
+			cred.UID,
+			cred.RefreshToken,
+			cred.AccessToken,
+		)
+		switch cls.Kind {
+		case authstore.Auth401SessionRevoked:
+			p.markGenRevoked(key, rtFP)
+			p.log(ctx, "warn", "workbuddy token refresh session revoked", diag)
+			return authstore.Credential{}, ErrSessionDead
+		case authstore.Auth401GatewayHTML, authstore.Auth401TokenRejected:
+			p.log(ctx, "warn", "workbuddy token refresh edge rejected", diag)
+			return authstore.Credential{}, ErrAuthRejected
+		}
+		if resp.StatusCode >= http.StatusInternalServerError {
+			p.markGenUncertain(key, rtFP, p.now())
+			p.log(ctx, "warn", "workbuddy token refresh upstream 5xx uncertain", diag)
+			return authstore.Credential{}, ErrRefreshUncertain
+		}
+		p.log(ctx, "warn", "workbuddy token refresh failed", diag)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: upstream status %d", resp.StatusCode)
+		}
+		if !decoded {
+			return authstore.Credential{}, errors.New("refresh workbuddy token: invalid response body")
+		}
+		return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: upstream code %d", env.Code)
 	}
 
-	if resp.StatusCode == http.StatusUnauthorized {
-		return authstore.Credential{}, fmt.Errorf("%w: %s", ErrAuthRejected, detailFrom(env, decoded, body, resp.StatusCode))
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: upstream status %d: %s", resp.StatusCode, detailFrom(env, decoded, body, resp.StatusCode))
-	}
-	if !decoded {
-		return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: invalid response body")
-	}
-	if env.Code != 0 {
-		return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: upstream code %d: %s", env.Code, strings.TrimSpace(env.Msg))
-	}
 	var data refreshTokenData
 	if err := json.Unmarshal(env.Data, &data); err != nil {
 		return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: decode data: %w", err)
 	}
-	if strings.TrimSpace(data.AccessToken) == "" {
-		return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: missing access token")
+	newAT := strings.TrimSpace(data.AccessToken)
+	if newAT == "" {
+		return authstore.Credential{}, errors.New("refresh workbuddy token: missing access token")
 	}
 
 	now := p.now()
-	updated := cred
-	updated.AccessToken = strings.TrimSpace(data.AccessToken)
-	if rt := strings.TrimSpace(data.RefreshToken); rt != "" {
-		updated.RefreshToken = rt
+	oldAT := strings.TrimSpace(cred.AccessToken)
+	oldRT := strings.TrimSpace(cred.RefreshToken)
+	newRT := strings.TrimSpace(data.RefreshToken)
+
+	updated := cred.Clone()
+	updated.AccessToken = newAT
+	if newRT != "" {
+		updated.RefreshToken = newRT
 	}
+	// Known vs unknown expiry: never inherit old AT's ExpiresAt when a new AT was
+	// issued without expiresIn and without a decodable JWT exp.
 	if data.ExpiresIn > 0 && data.ExpiresIn < maxExpiresIn {
 		updated.ExpiresAt = now.Add(time.Duration(data.ExpiresIn) * time.Second).Unix()
+	} else if jwtExp := authstore.JWTExpiry(newAT); jwtExp > 0 {
+		updated.ExpiresAt = jwtExp
+	} else if newAT != oldAT {
+		updated.ExpiresAt = 0
 	}
+	// Optional refresh_expires_at: clear stale expiry when RT rotated without refreshExpiresIn.
+	if data.RefreshExpiresIn > 0 && data.RefreshExpiresIn < maxExpiresIn {
+		updated.RefreshExpiresAt = now.Add(time.Duration(data.RefreshExpiresIn) * time.Second).Unix()
+	} else if newRT != "" && newRT != oldRT {
+		updated.RefreshExpiresAt = 0
+	}
+
 	if dom := strings.TrimSpace(data.Domain); dom != "" {
 		if region.InferFromDomain(dom) != reg {
 			return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: cross-region mismatch: token domain %q does not belong to %s", dom, reg.ProviderID())
@@ -1092,72 +1315,17 @@ func (p *Provider) refreshOnce(ctx context.Context, reg region.Region, cred auth
 	}
 	updated.LastRefreshAt = now.Unix()
 	updated.ConsecutiveAuthFailures = 0
+	updated.ClearSessionRevoked()
 	if cred.IsAutoDisabled() {
 		updated.Disabled = false
 		updated.DisabledReason = ""
 		updated.DisabledBy = ""
 	}
+	p.markGenSuccess(key, rtFP, updated, now)
 	return updated, nil
 }
 
-func isSessionDeadBody(body []byte, decoded bool, env envelope) bool {
-	if decoded && env.Code == 12153 {
-		return true
-	}
-	if strings.Contains(strings.ToLower(env.Msg), "offline user session not found") ||
-		containsCodeToken(env.Msg, "12153") {
-		return true
-	}
-	bodyText := string(body)
-	if decoded {
-		// Never raw-match the numeric code inside a valid JSON response; only
-		// allow the distinctive phrase in a non-envelope error body.
-		return strings.TrimSpace(env.Msg) == "" &&
-			strings.Contains(strings.ToLower(bodyText), "offline user session not found")
-	}
-	if strings.Contains(strings.ToLower(bodyText), "offline user session not found") {
-		return true
-	}
-	return containsCodeToken(bodyText, "12153")
-}
-
-// containsCodeToken reports whether token occurs in text as a standalone
-// alphanumeric-bounded token (never as a substring of a larger identifier).
-func containsCodeToken(text, token string) bool {
-	if token == "" || text == "" {
-		return false
-	}
-	isAlnum := func(b byte) bool {
-		return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-	}
-	for offset := 0; offset < len(text); {
-		idx := strings.Index(text[offset:], token)
-		if idx < 0 {
-			return false
-		}
-		start := offset + idx
-		end := start + len(token)
-		beforeOK := start == 0 || !isAlnum(text[start-1])
-		afterOK := end >= len(text) || !isAlnum(text[end])
-		if beforeOK && afterOK {
-			return true
-		}
-		offset = start + 1
-	}
-	return false
-}
-
-func detailFrom(env envelope, decoded bool, body []byte, status int) string {
-	if decoded && strings.TrimSpace(env.Msg) != "" {
-		return strings.TrimSpace(env.Msg)
-	}
-	if trimmed := strings.TrimSpace(string(body)); trimmed != "" {
-		return trimmed
-	}
-	return fmt.Sprintf("HTTP %d", status)
-}
-
-func newRateLimitError(headers http.Header, env envelope, body []byte) *RateLimitError {
+func newRateLimitError(headers http.Header) *RateLimitError {
 	retry := defaultRetry
 	if headers != nil {
 		if raw := strings.TrimSpace(headers.Get("Retry-After-Ms")); raw != "" {
@@ -1170,13 +1338,7 @@ func newRateLimitError(headers http.Header, env envelope, body []byte) *RateLimi
 			}
 		}
 	}
-	msg := "upstream rate limited"
-	if strings.TrimSpace(env.Msg) != "" {
-		msg = strings.TrimSpace(env.Msg)
-	} else if trimmed := strings.TrimSpace(string(body)); trimmed != "" {
-		msg = trimmed
-	}
-	return &RateLimitError{RetryAfter: retry, Message: msg}
+	return &RateLimitError{RetryAfter: retry, Message: "workbuddy token refresh rate limited"}
 }
 
 // RefreshAuth refreshes a persisted auth record and maps failures to
@@ -1220,7 +1382,7 @@ func mapRefreshError(err error) error {
 		}
 		return &pluginabi.Error{
 			Code:              pluginabi.ErrorCodeTransientRateLimit,
-			Message:           rateErr.Error(),
+			Message:           "workbuddy token refresh rate limited",
 			HTTPStatus:        http.StatusTooManyRequests,
 			RetryAfterSeconds: seconds,
 			Retryable:         true,
@@ -1229,17 +1391,27 @@ func mapRefreshError(err error) error {
 	if errors.Is(err, ErrSessionDead) {
 		return &pluginabi.Error{
 			Code:             "authentication_error",
-			Message:          err.Error(),
+			Message:          "workbuddy session revoked; re-login required",
 			HTTPStatus:       http.StatusUnauthorized,
 			CredentialScoped: true,
 		}
 	}
 	if errors.Is(err, ErrAuthRejected) {
 		return &pluginabi.Error{
-			Code:             "authentication_error",
-			Message:          err.Error(),
-			HTTPStatus:       http.StatusUnauthorized,
-			CredentialScoped: true,
+			Code:             ErrorCodeUpstreamTemporary,
+			Message:          "workbuddy token refresh temporarily rejected by upstream edge",
+			HTTPStatus:       http.StatusServiceUnavailable,
+			Retryable:        true,
+			CredentialScoped: false,
+		}
+	}
+	if errors.Is(err, ErrRefreshUncertain) {
+		return &pluginabi.Error{
+			Code:             ErrorCodeUpstreamTemporary,
+			Message:          "workbuddy token refresh temporarily deferred after uncertain upstream outcome",
+			HTTPStatus:       http.StatusServiceUnavailable,
+			Retryable:        true,
+			CredentialScoped: false,
 		}
 	}
 	return err

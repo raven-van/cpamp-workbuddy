@@ -1174,9 +1174,8 @@ func (s *Scheduler) RefreshAccountGrowth(ctx context.Context, authIndex string) 
 	defer unlock()
 
 	cfg := s.snapshotConfig()
-	ep := cfg.Endpoints(acct.Region)
+	ep := cfg.EndpointsForProfile(acct.Region, acct.Cred.EffectiveCNProfile())
 	headers := region.BillingHeaders(acct.Region, ep, cfg.HeaderOptions(), acct.Cred.AccountContext())
-
 	probed := 0
 	lastErr := ""
 	get := func(url string) (pluginapi.HTTPResponse, bool) {

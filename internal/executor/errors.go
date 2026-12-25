@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+
+	"github.com/raven-van/cpamp-workbuddy/internal/authstore"
 )
 
 // shanghai is Asia/Shanghai (UTC+8) without requiring tzdata on the host.
@@ -347,14 +349,32 @@ func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 		}, false
 	}
 
-	// 401 / 12153 offline user session -> authentication error (credential-scoped).
-	if status == http.StatusUnauthorized || code == "12153" || containsAny(lowerMsg, "offline user session not found") || containsAny(lowerRaw, "offline user session not found") {
-		return &pluginabi.Error{
-			Code:             "authentication_error",
-			Message:          msg,
-			HTTPStatus:       http.StatusUnauthorized,
-			CredentialScoped: true,
-		}, false
+	// 3-state 401 / 12153 auth classification (always after 14018/6004/11128 priority branches).
+	// Fixed secret-free ABI messages: never copy raw upstream bodies or WWW-Authenticate headers.
+	if cls := authstore.ClassifyAuth401(status, headers, rawBody, code); cls.Kind != authstore.Auth401None {
+		switch cls.Kind {
+		case authstore.Auth401SessionRevoked:
+			return &pluginabi.Error{
+				Code:             "authentication_error",
+				Message:          "workbuddy session revoked; re-login required",
+				HTTPStatus:       http.StatusUnauthorized,
+				CredentialScoped: true,
+			}, false
+		case authstore.Auth401GatewayHTML:
+			return &pluginabi.Error{
+				Code:             pluginabi.ErrorCodeRequestScoped,
+				Message:          "workbuddy upstream edge gateway rejected request",
+				HTTPStatus:       http.StatusUnauthorized,
+				CredentialScoped: false,
+			}, false
+		default: // authstore.Auth401TokenRejected
+			return &pluginabi.Error{
+				Code:             "authentication_error",
+				Message:          "workbuddy access token rejected",
+				HTTPStatus:       http.StatusUnauthorized,
+				CredentialScoped: true,
+			}, false
+		}
 	}
 
 	// Request-scoped 400 conditions.

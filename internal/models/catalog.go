@@ -82,7 +82,19 @@ type discoverResult struct {
 	authErr bool
 }
 
-// Catalog discovers and serves WorkBuddy models strictly partitioned by region.
+type catalogCacheKey struct {
+	reg       region.Region
+	cnProfile string
+}
+
+func makeCatalogKey(reg region.Region, cnProfile string) catalogCacheKey {
+	if reg != region.RegionCN {
+		return catalogCacheKey{reg: reg}
+	}
+	return catalogCacheKey{reg: reg, cnProfile: region.NormalizeCNProfile(cnProfile)}
+}
+
+// Catalog discovers and serves WorkBuddy models strictly partitioned by region and CN profile.
 type Catalog struct {
 	httpClient hostclient.HTTPClient
 	logger     hostclient.Logger
@@ -90,8 +102,8 @@ type Catalog struct {
 
 	mu       sync.Mutex
 	clock    func() time.Time
-	cache    map[region.Region]cachedCatalog
-	inflight map[region.Region]*catalogCall
+	cache    map[catalogCacheKey]cachedCatalog
+	inflight map[catalogCacheKey]*catalogCall
 }
 
 // New constructs a Catalog. cfgFn may be nil (treated as config.Default()).
@@ -104,8 +116,8 @@ func New(httpClient hostclient.HTTPClient, logger hostclient.Logger, cfgFn func(
 		logger:     logger,
 		cfgFn:      cfgFn,
 		clock:      time.Now,
-		cache:      make(map[region.Region]cachedCatalog),
-		inflight:   make(map[region.Region]*catalogCall),
+		cache:      make(map[catalogCacheKey]cachedCatalog),
+		inflight:   make(map[catalogCacheKey]*catalogCall),
 	}
 }
 
@@ -233,9 +245,11 @@ func credentialRegion(typeVal, realm, regionVal, provider, domain string) (regio
 // being overwritten; static fallback happens only when no successful dynamic
 // discovery has ever been cached.
 func (c *Catalog) fetchRegion(ctx context.Context, reg region.Region, cfg config.Config, storageJSON []byte) ([]remoteModel, bool) {
+	acct := accountContextFromStorage(reg, storageJSON)
+	key := makeCatalogKey(reg, acct.CNProfile)
 	now := c.now()
 	c.mu.Lock()
-	cached, exists := c.cache[reg]
+	cached, exists := c.cache[key]
 	if exists {
 		ttl := cacheFailureTTL
 		if cached.ok {
@@ -251,25 +265,25 @@ func (c *Catalog) fetchRegion(ctx context.Context, reg region.Region, cfg config
 		}
 	}
 	if c.inflight == nil {
-		c.inflight = make(map[region.Region]*catalogCall)
+		c.inflight = make(map[catalogCacheKey]*catalogCall)
 	}
-	if call, ok := c.inflight[reg]; ok {
+	if call, ok := c.inflight[key]; ok {
 		c.mu.Unlock()
 		<-call.done
 		return call.models, call.ok
 	}
 	call := &catalogCall{done: make(chan struct{})}
-	c.inflight[reg] = call
+	c.inflight[key] = call
 	c.mu.Unlock()
 
-	res := c.discover(ctx, reg, cfg, storageJSON)
+	res := c.discover(ctx, reg, cfg, acct)
 	fetchedAt := c.now()
 
 	c.mu.Lock()
 	var staleModels []remoteModel
 	staleOK := false
 	var prevFetchedAt time.Time
-	if prev, ok := c.cache[reg]; ok && prev.ok {
+	if prev, ok := c.cache[key]; ok && prev.ok {
 		staleModels = prev.models
 		prevFetchedAt = prev.fetchedAt
 		staleOK = true
@@ -281,16 +295,16 @@ func (c *Catalog) fetchRegion(ctx context.Context, reg region.Region, cfg config
 			res.models, res.ok = staleModels, true
 		}
 	case res.ok:
-		c.cache[reg] = cachedCatalog{models: res.models, fetchedAt: fetchedAt, ok: true}
+		c.cache[key] = cachedCatalog{models: res.models, fetchedAt: fetchedAt, ok: true}
 	case staleOK:
 		// Keep last-known-good dynamic catalog; failedAt starts the 5m
 		// cooldown without resetting the success TTL for other regions/calls.
-		c.cache[reg] = cachedCatalog{models: staleModels, fetchedAt: prevFetchedAt, ok: true, failedAt: fetchedAt}
+		c.cache[key] = cachedCatalog{models: staleModels, fetchedAt: prevFetchedAt, ok: true, failedAt: fetchedAt}
 		res.models, res.ok = staleModels, true
 	default:
-		c.cache[reg] = cachedCatalog{models: res.models, fetchedAt: fetchedAt, ok: false}
+		c.cache[key] = cachedCatalog{models: res.models, fetchedAt: fetchedAt, ok: false}
 	}
-	delete(c.inflight, reg)
+	delete(c.inflight, key)
 	call.models = res.models
 	call.ok = res.ok
 	close(call.done)
@@ -298,15 +312,16 @@ func (c *Catalog) fetchRegion(ctx context.Context, reg region.Region, cfg config
 	return res.models, res.ok
 }
 
-func (c *Catalog) discover(ctx context.Context, reg region.Region, cfg config.Config, storageJSON []byte) discoverResult {
+func (c *Catalog) discover(ctx context.Context, reg region.Region, cfg config.Config, acct region.AccountContext) discoverResult {
 	if c.httpClient == nil {
 		return discoverResult{}
 	}
-	ep := cfg.Endpoints(reg)
+	ep := cfg.EndpointsForProfile(reg, acct.CNProfile)
 	opts := cfg.HeaderOptions()
-	acct := accountContextFromStorage(storageJSON)
-	if strings.TrimSpace(acct.DeviceToken) == "" {
-		acct.DeviceToken = opts.DeviceToken
+	if reg != region.RegionCN || region.NormalizeCNProfile(acct.CNProfile) == region.CNProfileLegacy {
+		if strings.TrimSpace(acct.DeviceToken) == "" {
+			acct.DeviceToken = opts.DeviceToken
+		}
 	}
 
 	v3Models, _, v3AuthErr := c.fetchV3Config(ctx, reg, ep, opts, acct)
@@ -322,9 +337,12 @@ func (c *Catalog) discover(ctx context.Context, reg region.Region, cfg config.Co
 	return discoverResult{models: merged, ok: true}
 }
 
-func accountContextFromStorage(storageJSON []byte) region.AccountContext {
+func accountContextFromStorage(reg region.Region, storageJSON []byte) region.AccountContext {
 	raw := strings.TrimSpace(string(storageJSON))
 	if raw == "" {
+		if reg == region.RegionCN {
+			return region.AccountContext{CNProfile: region.CNProfileLegacy}
+		}
 		return region.AccountContext{}
 	}
 	var obj struct {
@@ -333,9 +351,22 @@ func accountContextFromStorage(storageJSON []byte) region.AccountContext {
 		EnterpriseID string `json:"enterprise_id"`
 		Domain       string `json:"domain"`
 		DeviceToken  string `json:"device_token"`
+		CNProfile    string `json:"cn_profile"`
+		CNProfileAlt string `json:"cnProfile"`
 	}
 	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		if reg == region.RegionCN {
+			return region.AccountContext{CNProfile: region.CNProfileLegacy}
+		}
 		return region.AccountContext{}
+	}
+	cnProfile := ""
+	if reg == region.RegionCN {
+		rawProfile := strings.TrimSpace(obj.CNProfile)
+		if rawProfile == "" {
+			rawProfile = strings.TrimSpace(obj.CNProfileAlt)
+		}
+		cnProfile = region.NormalizeCNProfile(rawProfile)
 	}
 	return region.AccountContext{
 		UID:          strings.TrimSpace(obj.UID),
@@ -343,6 +374,7 @@ func accountContextFromStorage(storageJSON []byte) region.AccountContext {
 		Domain:       strings.TrimSpace(obj.Domain),
 		AccessToken:  strings.TrimSpace(obj.AccessToken),
 		DeviceToken:  strings.TrimSpace(obj.DeviceToken),
+		CNProfile:    cnProfile,
 	}
 }
 
@@ -378,28 +410,7 @@ func (c *Catalog) fetchEnterpriseModels(ctx context.Context, reg region.Region, 
 	authErr := false
 	for _, path := range region.EnterpriseModelPaths(reg) {
 		url := ep.ChatBase + path
-		headers := region.CommonHeaders(reg, ep, opts, acct)
-		if tok := strings.TrimSpace(acct.AccessToken); tok != "" {
-			headers.Set("Authorization", "Bearer "+tok)
-		}
-		if uid := strings.TrimSpace(acct.UID); uid != "" {
-			headers.Set("X-User-Id", uid)
-		}
-		if reg == region.RegionGlobal {
-			headers.Set("X-No-Enterprise-Id", "1")
-			headers.Set("X-Domain", "www.workbuddy.ai")
-		} else {
-			if ent := strings.TrimSpace(acct.EnterpriseID); ent != "" {
-				headers.Set("X-Enterprise-Id", ent)
-			} else {
-				headers.Set("X-No-Enterprise-Id", "1")
-			}
-			if dom := strings.TrimSpace(acct.Domain); dom != "" {
-				headers.Set("X-Domain", dom)
-			} else {
-				headers.Set("X-No-Department-Info", "1")
-			}
-		}
+		headers := region.CatalogHeaders(reg, ep, opts, acct)
 		resp, err := c.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
 			Method:  http.MethodGet,
 			URL:     url,
@@ -975,17 +986,24 @@ func (c *Catalog) EffortSpec(reg region.Region, upstreamID string) (efforts []st
 			return append([]string(nil), spec.efforts...), spec.defaultEffort
 		}
 	}
-	c.mu.Lock()
-	cached, ok := c.cache[reg]
-	c.mu.Unlock()
-	if ok {
-		for _, m := range cached.models {
-			if strings.EqualFold(m.ID, id) && len(m.SupportedEfforts) > 0 {
-				return append([]string(nil), m.SupportedEfforts...), m.DefaultEffort
-			}
+	for _, m := range c.cachedModelsForRegion(reg) {
+		if strings.EqualFold(m.ID, id) && len(m.SupportedEfforts) > 0 {
+			return append([]string(nil), m.SupportedEfforts...), m.DefaultEffort
 		}
 	}
 	return nil, ""
+}
+
+func (c *Catalog) cachedModelsForRegion(reg region.Region) []remoteModel {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []remoteModel
+	for k, cached := range c.cache {
+		if k.reg == reg && len(cached.models) > 0 {
+			out = append(out, cached.models...)
+		}
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------
@@ -1093,14 +1111,9 @@ func (c *Catalog) resolveInRegion(reg region.Region, id string, cfg config.Confi
 		return "", false
 	}
 	// dynamic cache
-	c.mu.Lock()
-	cached, ok := c.cache[reg]
-	c.mu.Unlock()
-	if ok {
-		for _, m := range cached.models {
-			if strings.EqualFold(m.ID, id) {
-				return m.ID, true
-			}
+	for _, m := range c.cachedModelsForRegion(reg) {
+		if strings.EqualFold(m.ID, id) {
+			return m.ID, true
 		}
 	}
 	// static catalog
@@ -1212,14 +1225,9 @@ func (c *Catalog) isOppositeExclusiveStatic(reg region.Region, id string) bool {
 	if id == "" || !isStaticModel(reg.Opposite(), id) || isStaticModel(reg, id) {
 		return false
 	}
-	c.mu.Lock()
-	cached, ok := c.cache[reg]
-	c.mu.Unlock()
-	if ok {
-		for _, m := range cached.models {
-			if strings.EqualFold(m.ID, id) {
-				return false
-			}
+	for _, m := range c.cachedModelsForRegion(reg) {
+		if strings.EqualFold(m.ID, id) {
+			return false
 		}
 	}
 	return true

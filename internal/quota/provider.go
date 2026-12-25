@@ -238,7 +238,7 @@ func (p *Provider) FetchBalance(ctx context.Context, cred authstore.Credential) 
 	now := p.now()
 	reg := cred.RegionEnum()
 	cfg := p.config()
-	ep := cfg.Endpoints(reg)
+	ep := cfg.EndpointsForProfile(reg, cred.EffectiveCNProfile())
 	headers := region.BillingHeaders(reg, ep, cfg.HeaderOptions(), cred.AccountContext())
 
 	respData, err := p.fetchUserResource(ctx, reg, ep, headers, now)
@@ -414,7 +414,7 @@ func decodeEnvelope(raw []byte) (json.RawMessage, error) {
 	if env.Code.Int64() == authRejectedCode {
 		return nil, &pluginabi.Error{
 			Code:             "authentication_error",
-			Message:          nonEmpty(env.Msg, "WorkBuddy credential rejected (code 12153)"),
+			Message:          "WorkBuddy session revoked (code 12153)",
 			HTTPStatus:       http.StatusUnauthorized,
 			CredentialScoped: true,
 		}

@@ -18,6 +18,7 @@ type Config struct {
 	Priority int  `yaml:"priority" json:"priority"`
 
 	// Upstream region & client header settings
+	CNProfile            string `yaml:"cn_profile" json:"cn_profile"`
 	GlobalChatBase       string `yaml:"global_chat_base" json:"global_chat_base"`
 	GlobalBillingBase    string `yaml:"global_billing_base" json:"global_billing_base"`
 	GlobalDefaultRegion  string `yaml:"global_default_region" json:"global_default_region"`
@@ -27,7 +28,6 @@ type Config struct {
 	UserAgent            string `yaml:"user_agent" json:"user_agent"`
 	DisableDeviceHeaders bool   `yaml:"disable_device_headers" json:"disable_device_headers"`
 	DeviceToken          string `yaml:"device_token" json:"device_token"`
-
 	// Optional plugin-level dual-region model isolation & mapping overrides
 	// (fully additive to CPA native oauth-model-alias, oauth-excluded-models, and per-account prefix)
 	CNModelPrefix      string            `yaml:"cn_model_prefix" json:"cn_model_prefix"`
@@ -46,6 +46,7 @@ type Config struct {
 	CheckinHours                     []int  `yaml:"checkin_hours" json:"checkin_hours"`
 	KeepaliveEnabled                 bool   `yaml:"keepalive_enabled" json:"keepalive_enabled"`
 	KeepaliveHours                   []int  `yaml:"keepalive_hours" json:"keepalive_hours"`
+	ProactiveRefreshEnabled          bool   `yaml:"proactive_refresh_enabled" json:"proactive_refresh_enabled"`
 	ActivityEnabled                  bool   `yaml:"activity_enabled" json:"activity_enabled"`
 	ActivityHours                    []int  `yaml:"activity_hours" json:"activity_hours"`
 	ActivityReportCount              int    `yaml:"activity_report_count" json:"activity_report_count"`
@@ -66,6 +67,7 @@ func Default() Config {
 	return Config{
 		Enabled:                          false,
 		Priority:                         0,
+		CNProfile:                        region.CNProfileLegacy,
 		UAStyle:                          region.UAStyleDesktop,
 		ClientVersion:                    region.DefaultClientVersion,
 		CLIVersion:                       region.DefaultCLIVersion,
@@ -75,8 +77,9 @@ func Default() Config {
 		SchedulerEnabled:                 true,
 		CheckinEnabled:                   true,
 		CheckinHours:                     []int{9, 21},
-		KeepaliveEnabled:                 true,
+		KeepaliveEnabled:                 false,
 		KeepaliveHours:                   []int{22},
+		ProactiveRefreshEnabled:          false,
 		ActivityEnabled:                  true,
 		ActivityHours:                    []int{10},
 		ActivityReportCount:              5,
@@ -118,6 +121,10 @@ func Parse(rawYAML []byte) (Config, error) {
 }
 
 func (c *Config) normalize() {
+	c.CNProfile = strings.ToLower(strings.TrimSpace(c.CNProfile))
+	if c.CNProfile == "" {
+		c.CNProfile = region.CNProfileLegacy
+	}
 	c.GlobalChatBase = strings.TrimRight(strings.TrimSpace(c.GlobalChatBase), "/")
 	c.GlobalBillingBase = strings.TrimRight(strings.TrimSpace(c.GlobalBillingBase), "/")
 	c.GlobalDefaultRegion = strings.ToUpper(strings.TrimSpace(c.GlobalDefaultRegion))
@@ -125,7 +132,6 @@ func (c *Config) normalize() {
 	if c.UAStyle == "" {
 		c.UAStyle = region.UAStyleDesktop
 	}
-	c.ClientVersion = strings.TrimSpace(c.ClientVersion)
 	if c.ClientVersion == "" {
 		c.ClientVersion = region.DefaultClientVersion
 	}
@@ -149,6 +155,9 @@ func (c *Config) normalize() {
 
 // Validate checks bounds and formatting invariants.
 func (c Config) Validate() error {
+	if _, ok := region.ParseCNProfile(c.CNProfile); !ok {
+		return fmt.Errorf("invalid cn_profile %q: must be legacy, desktop, or cli-linux", c.CNProfile)
+	}
 	if c.GlobalChatBase != "" {
 		if err := validateHTTPURL("global_chat_base", c.GlobalChatBase); err != nil {
 			return err
@@ -224,10 +233,23 @@ func (c Config) Endpoints(r region.Region) region.Endpoints {
 	return region.ResolveEndpoints(r, c.GlobalChatBase, c.GlobalBillingBase)
 }
 
+// EndpointsForProfile resolves endpoints for region r under the specified CN profile.
+// Global always ignores cnProfile and uses configured global overrides.
+func (c Config) EndpointsForProfile(r region.Region, cnProfile string) region.Endpoints {
+	return region.ResolveEndpointsForProfile(r, cnProfile, c.GlobalChatBase, c.GlobalBillingBase)
+}
+
 // ConfigFields returns CPAMP v2 compatible Metadata.ConfigFields definitions.
 func ConfigFields() []pluginapi.ConfigField {
 	def := Default()
 	return []pluginapi.ConfigField{
+		{
+			Name:        "cn_profile",
+			Type:        pluginapi.ConfigFieldTypeEnum,
+			Default:     def.CNProfile,
+			EnumValues:  []string{region.CNProfileLegacy, region.CNProfileDesktop, region.CNProfileCLILinux},
+			Description: "国内版（workbuddy-cn）新登录签发的出站身份套件：legacy（默认兼容存量）、desktop（WorkBuddy 5.13.2 桌面端灰度，走 www.workbuddy.cn）或 cli-linux（CodeBuddy CLI 2.191.3 Linux）。不影响国际版（workbuddy-global）。 / Outbound identity profile for newly logged-in CN accounts (legacy | desktop | cli-linux); Global is unaffected.",
+		},
 		{
 			Name:        "cn_model_prefix",
 			Type:        pluginapi.ConfigFieldTypeString,
@@ -341,13 +363,19 @@ func ConfigFields() []pluginapi.ConfigField {
 			Name:        "keepalive_enabled",
 			Type:        pluginapi.ConfigFieldTypeBoolean,
 			Default:     def.KeepaliveEnabled,
-			Description: "启用国内版与国际版账号的临期令牌主动续期保活。",
+			Description: "默认关闭（由 CPA 宿主独占自动刷新）。开启后启用插件侧定时令牌续期保活。 / Disabled by default so CPA host owns automatic token refresh; enable to opt in to plugin-side scheduled keepalive.",
 		},
 		{
 			Name:        "keepalive_hours",
 			Type:        pluginapi.ConfigFieldTypeArray,
 			Default:     def.KeepaliveHours,
 			Description: "执行令牌保活续期检查的本地小时列表（0-23）。",
+		},
+		{
+			Name:        "proactive_refresh_enabled",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Default:     def.ProactiveRefreshEnabled,
+			Description: "默认关闭。仅开启后，定时维护任务（签到/活跃/漫游/实验）在执行前才主动预刷新临期令牌，避免与 CPA 宿主争抢一次性 RT。 / Disabled by default; enable only if maintenance tasks should proactively refresh near-expiry tokens before running.",
 		},
 		{
 			Name:        "activity_enabled",

@@ -547,8 +547,8 @@ func TestMaskedUIDAndLabel(t *testing.T) {
 	if got := long.MaskedUID(); got != "123***890" {
 		t.Errorf("MaskedUID = %q", got)
 	}
-	if got := (Credential{UID: "short"}).MaskedUID(); got != "short" {
-		t.Errorf("short MaskedUID = %q", got)
+	if got := (Credential{UID: "short"}).MaskedUID(); got != "s***t" {
+		t.Fatalf("short MaskedUID = %q, want s***t", got)
 	}
 	if got := long.Label(); got != "Alice" {
 		t.Errorf("Label = %q", got)

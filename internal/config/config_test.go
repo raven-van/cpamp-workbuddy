@@ -45,8 +45,17 @@ func TestDefaultValues(t *testing.T) {
 	if !def.ReasoningAsContent || !def.SanitizePrompts || !def.PostLoginCheckin {
 		t.Error("inference defaults must be true")
 	}
-	if !def.SchedulerEnabled || !def.CheckinEnabled || !def.KeepaliveEnabled || !def.ActivityEnabled || !def.TravelEnabled {
+	if !def.SchedulerEnabled || !def.CheckinEnabled || !def.ActivityEnabled || !def.TravelEnabled {
 		t.Error("scheduler task defaults must be true")
+	}
+	if def.KeepaliveEnabled {
+		t.Error("KeepaliveEnabled default must be false (CPA host owns automatic refresh)")
+	}
+	if def.ProactiveRefreshEnabled {
+		t.Error("ProactiveRefreshEnabled default must be false")
+	}
+	if def.CNProfile != region.CNProfileLegacy {
+		t.Errorf("CNProfile default = %q, want %q", def.CNProfile, region.CNProfileLegacy)
 	}
 	if def.ActivityReportCount != 5 || def.AuthFailureDisableThreshold != 3 || !def.AutoDisableOnAuthRejected {
 		t.Error("activity/auth failure defaults mismatch")

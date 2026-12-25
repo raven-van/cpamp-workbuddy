@@ -2,9 +2,11 @@ package authstore
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -23,18 +25,22 @@ type Credential struct {
 	AccessToken             string         `json:"access_token"`
 	RefreshToken            string         `json:"refresh_token"`
 	ExpiresAt               int64          `json:"expires_at"`
+	RefreshExpiresAt        int64          `json:"refresh_expires_at,omitempty"`
 	Domain                  string         `json:"domain,omitempty"`
 	UID                     string         `json:"uid"`
 	EnterpriseID            string         `json:"enterprise_id,omitempty"`
 	Nickname                string         `json:"nickname,omitempty"`
 	DeviceToken             string         `json:"device_token,omitempty"`
 	Region                  string         `json:"region,omitempty"`
+	CNProfile               string         `json:"cn_profile,omitempty"`
 	SkipTasks               bool           `json:"skip_tasks,omitempty"`
 	Disabled                bool           `json:"disabled,omitempty"`
 	DisabledReason          string         `json:"disabled_reason,omitempty"`
 	DisabledBy              string         `json:"disabled_by,omitempty"`
 	ConsecutiveAuthFailures int            `json:"consecutive_auth_failures,omitempty"`
 	LastRefreshAt           int64          `json:"last_refresh_at,omitempty"`
+	RevokedRTFingerprint    string         `json:"revoked_rt_fp,omitempty"`
+	SessionRevokedAt        int64          `json:"session_revoked_at,omitempty"`
 	Extra                   map[string]any `json:"-"`
 }
 
@@ -144,13 +150,47 @@ func Parse(rawJSON []byte, hintProvider string) (Credential, bool, error) {
 		int64Field(authObj, "expiresAt"),
 		int64Field(authObj, "expires_at"),
 	))
+	if expiresAt <= 0 && accessToken != "" {
+		expiresAt = JWTExpiry(accessToken)
+	}
+	refreshExpiresAt := normalizeUnixSeconds(firstInt64(
+		int64Field(obj, "refresh_expires_at"),
+		int64Field(obj, "refreshExpiresAt"),
+		int64Field(authObj, "refresh_expires_at"),
+		int64Field(authObj, "refreshExpiresAt"),
+	))
 	lastRefreshAt := normalizeUnixSeconds(firstInt64(
 		int64Field(obj, "last_refresh_at"),
 		int64Field(obj, "lastRefreshAt"),
+		parseTimeFieldUnix(obj, "last_refresh"),
+		parseTimeFieldUnix(obj, "lastRefresh"),
+		parseTimeFieldUnix(obj, "last_refreshed_at"),
+		parseTimeFieldUnix(obj, "lastRefreshedAt"),
 	))
 	consecutiveFails := int(firstInt64(
 		int64Field(obj, "consecutive_auth_failures"),
 	))
+
+	cnProfile := ""
+	if reg == region.RegionCN {
+		rawProfile := firstNonEmpty(
+			stringField(obj, "cn_profile"),
+			stringField(obj, "cnProfile"),
+		)
+		if rawProfile != "" {
+			if parsedProfile, ok := region.ParseCNProfile(rawProfile); ok {
+				cnProfile = parsedProfile
+			}
+		}
+	}
+
+	revokedRTFP := strings.ToLower(strings.TrimSpace(stringField(obj, "revoked_rt_fp")))
+	sessionRevokedAt := normalizeUnixSeconds(int64Field(obj, "session_revoked_at"))
+	if revokedRTFP != "" && refreshToken != "" && TokenFingerprint(refreshToken) != revokedRTFP {
+		// Refresh token changed (e.g. manual replace or re-login); clear stale revocation marker.
+		revokedRTFP = ""
+		sessionRevokedAt = 0
+	}
 
 	extra := make(map[string]any)
 	for k, v := range obj {
@@ -169,62 +209,123 @@ func Parse(rawJSON []byte, hintProvider string) (Credential, bool, error) {
 		AccessToken:             accessToken,
 		RefreshToken:            refreshToken,
 		ExpiresAt:               expiresAt,
+		RefreshExpiresAt:        refreshExpiresAt,
 		Domain:                  domain,
 		UID:                     uid,
 		EnterpriseID:            enterpriseID,
 		Nickname:                nickname,
 		DeviceToken:             deviceToken,
 		Region:                  countryRegion,
+		CNProfile:               cnProfile,
 		SkipTasks:               boolField(obj, "skip_tasks"),
 		Disabled:                boolField(obj, "disabled"),
 		DisabledReason:          stringField(obj, "disabled_reason"),
 		DisabledBy:              stringField(obj, "disabled_by"),
 		ConsecutiveAuthFailures: consecutiveFails,
 		LastRefreshAt:           lastRefreshAt,
+		RevokedRTFingerprint:    revokedRTFP,
+		SessionRevokedAt:        sessionRevokedAt,
 		Extra:                   extra,
 	}
 	return cred, true, nil
 }
 
+// canonicalize returns a normalized copy of c used as the single source of truth
+// for both StorageJSON and Metadata serialization.
+func (c Credential) canonicalize() Credential {
+	reg := c.RegionEnum()
+	out := cloneCredential(c)
+	out.Type = reg.ProviderID()
+	out.Realm = string(reg)
+	out.AccessToken = strings.TrimSpace(out.AccessToken)
+	out.RefreshToken = strings.TrimSpace(out.RefreshToken)
+	out.Domain = strings.TrimSpace(out.Domain)
+	out.UID = strings.TrimSpace(out.UID)
+	out.EnterpriseID = strings.TrimSpace(out.EnterpriseID)
+	out.Nickname = strings.TrimSpace(out.Nickname)
+	out.DeviceToken = strings.TrimSpace(out.DeviceToken)
+	out.Region = strings.ToUpper(strings.TrimSpace(out.Region))
+	out.DisabledReason = strings.TrimSpace(out.DisabledReason)
+	out.DisabledBy = strings.TrimSpace(out.DisabledBy)
+	out.RevokedRTFingerprint = strings.ToLower(strings.TrimSpace(out.RevokedRTFingerprint))
+	if out.ExpiresAt < 0 {
+		out.ExpiresAt = 0
+	}
+	if out.RefreshExpiresAt < 0 {
+		out.RefreshExpiresAt = 0
+	}
+	if out.LastRefreshAt < 0 {
+		out.LastRefreshAt = 0
+	}
+	if out.SessionRevokedAt < 0 {
+		out.SessionRevokedAt = 0
+	}
+	if reg == region.RegionGlobal {
+		out.CNProfile = ""
+	} else if raw := strings.TrimSpace(out.CNProfile); raw != "" {
+		if p, ok := region.ParseCNProfile(raw); ok {
+			out.CNProfile = p
+		} else {
+			out.CNProfile = ""
+		}
+	}
+	if out.RevokedRTFingerprint != "" && out.RefreshToken != "" && TokenFingerprint(out.RefreshToken) != out.RevokedRTFingerprint {
+		out.RevokedRTFingerprint = ""
+		out.SessionRevokedAt = 0
+	}
+	return out
+}
+
 // Marshal serializes cred into canonical JSON while preserving non-managed user keys from Extra.
 func Marshal(cred Credential) ([]byte, error) {
-	reg := cred.RegionEnum()
-	out := make(map[string]any, len(cred.Extra)+16)
-	maps.Copy(out, cred.Extra)
+	c := cred.canonicalize()
+	out := make(map[string]any, len(c.Extra)+24)
+	for k, v := range c.Extra {
+		if isManagedField(k) {
+			continue
+		}
+		out[k] = v
+	}
 
-	out["type"] = reg.ProviderID()
-	out["realm"] = string(reg)
-	out["access_token"] = cred.AccessToken
-	out["refresh_token"] = cred.RefreshToken
-	out["expires_at"] = cred.ExpiresAt
-	out["uid"] = cred.UID
-	setOrDeleteString(out, "domain", cred.Domain)
-	setOrDeleteString(out, "enterprise_id", cred.EnterpriseID)
-	setOrDeleteString(out, "nickname", cred.Nickname)
-	setOrDeleteString(out, "device_token", cred.DeviceToken)
-	setOrDeleteString(out, "region", cred.Region)
-	if cred.SkipTasks {
+	out["type"] = c.Type
+	out["realm"] = c.Realm
+	out["access_token"] = c.AccessToken
+	out["refresh_token"] = c.RefreshToken
+	out["expires_at"] = c.ExpiresAt
+	out["uid"] = c.UID
+	setOrDeleteInt64(out, "refresh_expires_at", c.RefreshExpiresAt)
+	setOrDeleteString(out, "domain", c.Domain)
+	setOrDeleteString(out, "enterprise_id", c.EnterpriseID)
+	setOrDeleteString(out, "nickname", c.Nickname)
+	setOrDeleteString(out, "device_token", c.DeviceToken)
+	setOrDeleteString(out, "region", c.Region)
+	setOrDeleteString(out, "cn_profile", c.CNProfile)
+	if c.SkipTasks {
 		out["skip_tasks"] = true
 	} else {
 		delete(out, "skip_tasks")
 	}
-	if cred.Disabled {
+	if c.Disabled {
 		out["disabled"] = true
 	} else {
 		delete(out, "disabled")
 	}
-	setOrDeleteString(out, "disabled_reason", cred.DisabledReason)
-	setOrDeleteString(out, "disabled_by", cred.DisabledBy)
-	if cred.ConsecutiveAuthFailures > 0 {
-		out["consecutive_auth_failures"] = cred.ConsecutiveAuthFailures
+	setOrDeleteString(out, "disabled_reason", c.DisabledReason)
+	setOrDeleteString(out, "disabled_by", c.DisabledBy)
+	if c.ConsecutiveAuthFailures > 0 {
+		out["consecutive_auth_failures"] = c.ConsecutiveAuthFailures
 	} else {
 		delete(out, "consecutive_auth_failures")
 	}
-	if cred.LastRefreshAt > 0 {
-		out["last_refresh_at"] = cred.LastRefreshAt
+	if c.LastRefreshAt > 0 {
+		out["last_refresh_at"] = c.LastRefreshAt
+		out["last_refresh"] = time.Unix(c.LastRefreshAt, 0).UTC().Format(time.RFC3339)
 	} else {
 		delete(out, "last_refresh_at")
+		delete(out, "last_refresh")
 	}
+	setOrDeleteString(out, "revoked_rt_fp", c.RevokedRTFingerprint)
+	setOrDeleteInt64(out, "session_revoked_at", c.SessionRevokedAt)
 
 	return json.Marshal(out)
 }
@@ -239,6 +340,16 @@ func (c Credential) ProviderID() string {
 	return c.RegionEnum().ProviderID()
 }
 
+// EffectiveCNProfile returns the effective CN outbound profile for c.
+// Global credentials always return "". Legacy CN credentials without an explicit
+// cn_profile field resolve to region.CNProfileLegacy.
+func (c Credential) EffectiveCNProfile() string {
+	if c.RegionEnum() != region.RegionCN {
+		return ""
+	}
+	return region.NormalizeCNProfile(c.CNProfile)
+}
+
 // AccountContext builds the header AccountContext for c.
 func (c Credential) AccountContext() region.AccountContext {
 	return region.AccountContext{
@@ -247,7 +358,94 @@ func (c Credential) AccountContext() region.AccountContext {
 		Domain:       c.Domain,
 		AccessToken:  c.AccessToken,
 		DeviceToken:  c.DeviceToken,
+		CNProfile:    c.EffectiveCNProfile(),
 	}
+}
+
+// Clone returns a copy of c whose Extra map is independent from c.
+func (c Credential) Clone() Credential {
+	return cloneCredential(c)
+}
+
+// TokenFingerprint returns the full lowercase SHA-256 hex digest of token, or "" when empty.
+func TokenFingerprint(token string) string {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return hex.EncodeToString(sum[:])
+}
+
+// TokenFingerprint12 returns the first 12 hex characters of TokenFingerprint(token),
+// suitable for diagnostic logs without exposing token material.
+func TokenFingerprint12(token string) string {
+	fp := TokenFingerprint(token)
+	if len(fp) > 12 {
+		return fp[:12]
+	}
+	return fp
+}
+
+// IsRevokedForCurrentRT reports whether c carries a confirmed session-revoked
+// marker matching its current RefreshToken fingerprint.
+func (c Credential) IsRevokedForCurrentRT() bool {
+	fp := TokenFingerprint(c.RefreshToken)
+	return fp != "" && c.RevokedRTFingerprint != "" && strings.EqualFold(c.RevokedRTFingerprint, fp)
+}
+
+// MarkSessionRevoked records a confirmed session revocation bound to the current RT.
+func (c *Credential) MarkSessionRevoked(now time.Time) {
+	if c == nil {
+		return
+	}
+	fp := TokenFingerprint(c.RefreshToken)
+	if fp == "" {
+		return
+	}
+	c.RevokedRTFingerprint = fp
+	if now.IsZero() {
+		now = time.Now()
+	}
+	c.SessionRevokedAt = now.Unix()
+}
+
+// ClearSessionRevoked removes any persisted session-revoked marker.
+func (c *Credential) ClearSessionRevoked() {
+	if c == nil {
+		return
+	}
+	c.RevokedRTFingerprint = ""
+	c.SessionRevokedAt = 0
+}
+
+// JWTExpiry decodes the Base64URL payload segment of a JWT and returns its
+// numeric "exp" claim as Unix seconds (0 if token is not a valid JWT or lacks
+// a positive exp claim). It is strictly a scheduling hint, never a trust or
+// region signal.
+func JWTExpiry(token string) int64 {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return 0
+	}
+	parts := strings.Split(trimmed, ".")
+	if len(parts) != 3 || parts[1] == "" {
+		return 0
+	}
+	payloadSeg := strings.TrimRight(parts[1], "=")
+	raw, err := base64.RawURLEncoding.DecodeString(payloadSeg)
+	if err != nil || len(raw) == 0 {
+		return 0
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(raw, &claims); err != nil || claims == nil {
+		return 0
+	}
+	exp := normalizeUnixSeconds(int64Field(claims, "exp"))
+	if exp <= 0 {
+		return 0
+	}
+	return exp
 }
 
 // FileName returns a safe canonical auth filename distinct per region.
@@ -274,13 +472,24 @@ func (c Credential) Label() string {
 	return name
 }
 
+// MaskUID redacts any non-empty UID so short UIDs are never exposed verbatim.
+func MaskUID(uid string) string {
+	r := []rune(strings.TrimSpace(uid))
+	switch {
+	case len(r) == 0:
+		return ""
+	case len(r) <= 2:
+		return "***"
+	case len(r) <= 6:
+		return string(r[:1]) + "***" + string(r[len(r)-1:])
+	default:
+		return string(r[:3]) + "***" + string(r[len(r)-3:])
+	}
+}
+
 // MaskedUID returns a redacted UID suitable for UI/logs.
 func (c Credential) MaskedUID() string {
-	r := []rune(strings.TrimSpace(c.UID))
-	if len(r) <= 6 {
-		return string(r)
-	}
-	return string(r[:3]) + "***" + string(r[len(r)-3:])
+	return MaskUID(c.UID)
 }
 
 // NeedsRefresh reports whether c is expired or within skew of expiry.
@@ -304,9 +513,11 @@ func (c Credential) NextRefreshAfter(now time.Time) time.Time {
 	return target
 }
 
-// ToAuthData builds a CPA pluginapi.AuthData record from c.
+// ToAuthData builds a CPA pluginapi.AuthData record from a single canonical
+// snapshot of c so StorageJSON and Metadata stay strictly synchronized.
 func (c Credential) ToAuthData(existingFileName string, now time.Time) (pluginapi.AuthData, error) {
-	storageJSON, err := Marshal(c)
+	canon := c.canonicalize()
+	storageJSON, err := Marshal(canon)
 	if err != nil {
 		return pluginapi.AuthData{}, err
 	}
@@ -320,46 +531,62 @@ func (c Credential) ToAuthData(existingFileName string, now time.Time) (pluginap
 		}
 	}
 	if fileName == "" {
-		fileName = c.FileName()
+		fileName = canon.FileName()
 	}
-	provider := c.ProviderID()
-	reg := c.RegionEnum()
+	provider := canon.Type
+	reg := canon.RegionEnum()
 
 	meta := map[string]any{
 		"type":           provider,
-		"realm":          string(reg),
-		"uid":            c.UID,
+		"realm":          canon.Realm,
+		"uid":            canon.UID,
 		"oauth_provider": provider,
-		"expires_at":     c.ExpiresAt,
+		"expires_at":     canon.ExpiresAt,
 	}
-	if c.Nickname != "" {
-		meta["nickname"] = c.Nickname
+	if canon.AccessToken != "" {
+		meta["access_token"] = canon.AccessToken
 	}
-	if c.Domain != "" {
-		meta["domain"] = c.Domain
+	if canon.RefreshToken != "" {
+		meta["refresh_token"] = canon.RefreshToken
 	}
-	if c.EnterpriseID != "" {
-		meta["enterprise_id"] = c.EnterpriseID
+	if canon.LastRefreshAt > 0 {
+		meta["last_refresh_at"] = canon.LastRefreshAt
+		meta["last_refresh"] = time.Unix(canon.LastRefreshAt, 0).UTC().Format(time.RFC3339)
+	}
+	if canon.RefreshExpiresAt > 0 {
+		meta["refresh_expires_at"] = canon.RefreshExpiresAt
+	}
+	if canon.Nickname != "" {
+		meta["nickname"] = canon.Nickname
+	}
+	if canon.Domain != "" {
+		meta["domain"] = canon.Domain
+	}
+	if canon.EnterpriseID != "" {
+		meta["enterprise_id"] = canon.EnterpriseID
+	}
+	if canon.CNProfile != "" {
+		meta["cn_profile"] = canon.CNProfile
 	}
 
 	attrs := map[string]string{
 		"oauth_provider": provider,
 		"region":         string(reg),
 	}
-	if c.UID != "" {
-		attrs["uid"] = c.UID
+	if canon.UID != "" {
+		attrs["uid"] = canon.UID
 	}
 
 	return pluginapi.AuthData{
 		Provider:         provider,
 		ID:               fileName,
 		FileName:         fileName,
-		Label:            c.Label(),
-		Disabled:         c.Disabled,
+		Label:            canon.Label(),
+		Disabled:         canon.Disabled,
 		StorageJSON:      storageJSON,
 		Metadata:         meta,
 		Attributes:       attrs,
-		NextRefreshAfter: c.NextRefreshAfter(now),
+		NextRefreshAfter: canon.NextRefreshAfter(now),
 	}, nil
 }
 
@@ -456,11 +683,17 @@ func isWorkBuddyDomain(domain string) bool {
 
 func isManagedField(key string) bool {
 	switch key {
-	case "type", "realm", "access_token", "accessToken", "refresh_token", "refreshToken",
-		"expires_at", "expiresAt", "domain", "uid", "user_id", "enterprise_id", "enterpriseId",
-		"nickname", "device_token", "deviceToken", "region", "skip_tasks",
+	case "type", "realm", "oauth_provider",
+		"access_token", "accessToken", "refresh_token", "refreshToken",
+		"expires_at", "expiresAt", "refresh_expires_at", "refreshExpiresAt",
+		"domain", "uid", "user_id", "enterprise_id", "enterpriseId",
+		"nickname", "device_token", "deviceToken", "region",
+		"cn_profile", "cnProfile", "skip_tasks",
 		"disabled", "disabled_reason", "disabled_by", "consecutive_auth_failures",
-		"last_refresh_at", "lastRefreshAt", "auth", "account":
+		"last_refresh_at", "lastRefreshAt", "last_refresh", "lastRefresh",
+		"last_refreshed_at", "lastRefreshedAt",
+		"revoked_rt_fp", "session_revoked_at",
+		"auth", "account":
 		return true
 	default:
 		return false
@@ -473,6 +706,33 @@ func setOrDeleteString(m map[string]any, key, val string) {
 	} else {
 		delete(m, key)
 	}
+}
+
+func setOrDeleteInt64(m map[string]any, key string, val int64) {
+	if val > 0 {
+		m[key] = val
+	} else {
+		delete(m, key)
+	}
+}
+
+func parseTimeFieldUnix(m map[string]any, key string) int64 {
+	if m == nil {
+		return 0
+	}
+	if v := int64Field(m, key); v > 0 {
+		return v
+	}
+	raw := stringField(m, key)
+	if raw == "" {
+		return 0
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if ts, err := time.Parse(layout, raw); err == nil && ts.Unix() > 0 {
+			return ts.Unix()
+		}
+	}
+	return 0
 }
 
 func mapField(m map[string]any, key string) map[string]any {
