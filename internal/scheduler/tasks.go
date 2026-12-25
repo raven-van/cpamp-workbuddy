@@ -79,6 +79,10 @@ type TokenRefresher interface {
 	RefreshCredential(ctx context.Context, cred authstore.Credential) (authstore.Credential, error)
 }
 
+type forceTokenRefresher interface {
+	ForceRefreshCredential(ctx context.Context, cred authstore.Credential) (authstore.Credential, error)
+}
+
 // BalanceFetcher decouples scheduler balance queries from internal/quota.
 type BalanceFetcher interface {
 	FetchBalance(ctx context.Context, cred authstore.Credential) (BalanceSnapshot, error)
@@ -154,6 +158,9 @@ func ClassifyRefreshError(err error) RefreshErrorKind {
 			pe.Code == pluginabi.ErrorCodeTransientRateLimit ||
 			pe.Code == pluginabi.ErrorCodeCredentialQuota {
 			return RefreshErrorRateLimit
+		}
+		if strings.EqualFold(pe.Code, "upstream_temporary") || pe.HTTPStatus == http.StatusServiceUnavailable {
+			return RefreshErrorOther
 		}
 		if containsSessionDeadMarker(pe.Code) || containsSessionDeadMarker(pe.Message) {
 			return RefreshErrorSessionDead
@@ -352,6 +359,8 @@ type AccountSnapshot struct {
 	DisabledReason          string                 `json:"disabled_reason,omitempty"`
 	DisabledBy              string                 `json:"disabled_by,omitempty"`
 	IsEnterprise            bool                   `json:"is_enterprise,omitempty"`
+	CNProfile               string                 `json:"cn_profile,omitempty"`
+	SessionRevoked          bool                   `json:"session_revoked,omitempty"`
 	SkipTasks               bool                   `json:"skip_tasks"`
 	ConsecutiveAuthFailures int                    `json:"consecutive_auth_failures"`
 	Balance                 *BalanceSnapshot       `json:"balance,omitempty"`
@@ -619,26 +628,19 @@ func (s *Scheduler) lockAccount(key string) func() {
 }
 
 func cloneCredential(cred authstore.Credential) authstore.Credential {
-	cp := cred
-	if cred.Extra != nil {
-		cp.Extra = make(map[string]any, len(cred.Extra))
-		for k, v := range cred.Extra {
-			cp.Extra[k] = v
-		}
-	}
-	return cp
+	return cred.Clone()
 }
 
 // mutateCredential serializes credential read-modify-write updates per account.
 // It reloads the latest persisted credential JSON, applies mutate to that copy,
-// and persists the result so concurrent token rotation or user Extra edits are
-// never clobbered by a stale in-memory snapshot. If AuthGet or authstore.Parse
-// fails, it returns an error immediately and aborts saving (never overwriting
-// the physical file with a stale snapshot).
+// and persists the result ONLY when mutate returns changed=true, so concurrent
+// token rotation or user Extra edits are never clobbered by a stale in-memory
+// snapshot. If AuthGet or authstore.Parse fails, it returns an error immediately
+// and aborts saving (never overwriting the physical file with a stale snapshot).
 func (s *Scheduler) mutateCredential(
 	ctx context.Context,
 	acct loadedAccount,
-	mutate func(latest *authstore.Credential),
+	mutate func(latest *authstore.Credential) bool,
 ) (authstore.Credential, error) {
 	if s.authHost == nil {
 		return authstore.Credential{}, errors.New("auth host unavailable")
@@ -667,8 +669,12 @@ func (s *Scheduler) mutateCredential(
 		return authstore.Credential{}, fmt.Errorf("parse latest credential %s before save: unrecognized payload", acct.AuthIndex)
 	}
 
+	changed := true
 	if mutate != nil {
-		mutate(&latest)
+		changed = mutate(&latest)
+	}
+	if !changed {
+		return latest, nil
 	}
 	if err := s.persistCredential(ctx, acct.FileName, latest); err != nil {
 		return latest, err
@@ -698,22 +704,13 @@ func (s *Scheduler) reloadAccountCredential(ctx context.Context, acct loadedAcco
 // preserving concurrent user edits to Extra and newer token rotations (including
 // same-second rotations). It never clears a manual user disable; only auto-disables
 // set by the scheduler are cleared on a successful refresh.
-func applyRefreshedToken(latest *authstore.Credential, acctCred, refreshed authstore.Credential, now int64) {
-	latestRotated := latest.AccessToken != acctCred.AccessToken || latest.RefreshToken != acctCred.RefreshToken
-	latestDiffersFromRefreshed := latest.AccessToken != refreshed.AccessToken || latest.RefreshToken != refreshed.RefreshToken
-	if latestRotated && latestDiffersFromRefreshed &&
-		latest.LastRefreshAt >= acctCred.LastRefreshAt &&
-		refreshed.LastRefreshAt <= latest.LastRefreshAt {
-		// A newer token was already persisted by another writer (even within the same second);
-		// do not regress it, but clear stale failure/revocation state from this successful refresh.
-		latest.ConsecutiveAuthFailures = 0
-		latest.ClearSessionRevoked()
-		if latest.IsAutoDisabled() {
-			latest.Disabled = false
-			latest.DisabledReason = ""
-			latest.DisabledBy = ""
-		}
-		return
+func applyRefreshedToken(latest *authstore.Credential, acctCred, refreshed authstore.Credential, now int64) bool {
+	if strings.TrimSpace(latest.RefreshToken) != strings.TrimSpace(acctCred.RefreshToken) ||
+		strings.TrimSpace(latest.AccessToken) != strings.TrimSpace(acctCred.AccessToken) {
+		// Another writer updated the credential since acctCred was loaded;
+		// do not overwrite tokens and never clear the newer generation's
+		// failure/revocation/disable state.
+		return false
 	}
 	latest.AccessToken = refreshed.AccessToken
 	latest.RefreshToken = refreshed.RefreshToken
@@ -733,6 +730,7 @@ func applyRefreshedToken(latest *authstore.Credential, acctCred, refreshed auths
 		latest.DisabledReason = ""
 		latest.DisabledBy = ""
 	}
+	return true
 }
 
 func (s *Scheduler) handleAuthFailure(
@@ -790,22 +788,26 @@ func (s *Scheduler) handleAuthFailureMeta(
 	now := s.now()
 	autoDisabled := false
 	poolEmptyProtected := false
-	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) {
+	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) bool {
+		// Strict generation isolation: if another writer (e.g. CPA host or re-login)
+		// already replaced AT or RT, never penalize, revoke, disable, or save over it.
+		if strings.TrimSpace(latest.AccessToken) != strings.TrimSpace(cred.AccessToken) ||
+			strings.TrimSpace(latest.RefreshToken) != strings.TrimSpace(cred.RefreshToken) {
+			return false
+		}
 		latest.ConsecutiveAuthFailures++
 		if kind == RefreshErrorSessionDead {
 			// Record confirmed revocation bound to current RT even if the pool-empty
 			// guard keeps the account enabled, so scheduled keepalive stops probing dead RTs.
-			if authstore.TokenFingerprint(latest.RefreshToken) == authstore.TokenFingerprint(cred.RefreshToken) {
-				latest.MarkSessionRevoked(now)
-			}
+			latest.MarkSessionRevoked(now)
 		}
 		// Never overwrite a manual user disable with scheduler auto-disable provenance,
 		// otherwise a later keepalive recovery would unexpectedly re-enable it.
 		if latest.Disabled && !latest.IsAutoDisabled() {
-			return
+			return true
 		}
 		if !cfg.AutoDisableOnAuthRejected || latest.ConsecutiveAuthFailures < threshold {
-			return
+			return true
 		}
 		if !guardOK {
 			poolEmptyProtected = true
@@ -815,7 +817,7 @@ func (s *Scheduler) handleAuthFailureMeta(
 					"region":  string(acct.Region),
 				})
 			}
-			return
+			return true
 		}
 		latest.Disabled = true
 		latest.DisabledBy = authstore.DisabledBySchedulerAuth
@@ -826,13 +828,16 @@ func (s *Scheduler) handleAuthFailureMeta(
 			httpStatus,
 		)
 		autoDisabled = true
+		return true
 	})
 	if saveErr != nil {
+		autoDisabled = false
 		s.log(ctx, "error", "scheduler failed to persist auth failure state", map[string]any{
 			"account":       acct.Key,
-			"auto_disabled": autoDisabled,
+			"auto_disabled": false,
 			"error":         saveErr.Error(),
 		})
+		return updated, false, saveErr
 	}
 	if poolEmptyProtected {
 		s.log(ctx, "info", "scheduler pool-empty guard kept account enabled", map[string]any{
@@ -848,7 +853,7 @@ func (s *Scheduler) handleAuthFailureMeta(
 		}
 		s.mu.Unlock()
 	}
-	return updated, autoDisabled, saveErr
+	return updated, autoDisabled, nil
 }
 
 func (s *Scheduler) classifyTaskAuthResponse(
@@ -885,13 +890,19 @@ func (s *Scheduler) classifyTaskAuthResponse(
 		// Bare edge HTML 401 without revocation evidence: do not penalize or auto-disable.
 		return "failed", fmt.Sprintf("%s upstream edge gateway rejected request (status=%d)", label, resp.StatusCode), true
 	case authstore.Auth401SessionRevoked:
-		_, autoDisabled, _ := s.handleAuthFailureMeta(ctx, cfg, acct, acct.Cred, RefreshErrorSessionDead, cls.UpstreamCode, resp.StatusCode)
+		_, autoDisabled, saveErr := s.handleAuthFailureMeta(ctx, cfg, acct, acct.Cred, RefreshErrorSessionDead, cls.UpstreamCode, resp.StatusCode)
+		if saveErr != nil {
+			return "failed", fmt.Sprintf("%s session revoked (code=%s status=%d; persist failed)", label, codeLabel, resp.StatusCode), true
+		}
 		if autoDisabled {
 			return "auto_disabled", fmt.Sprintf("%s session revoked (code=%s status=%d)", label, codeLabel, resp.StatusCode), true
 		}
 		return "auth_failed", fmt.Sprintf("%s session revoked (code=%s status=%d)", label, codeLabel, resp.StatusCode), true
 	default:
-		_, autoDisabled, _ := s.handleAuthFailureMeta(ctx, cfg, acct, acct.Cred, RefreshErrorAuthRejected, cls.UpstreamCode, resp.StatusCode)
+		_, autoDisabled, saveErr := s.handleAuthFailureMeta(ctx, cfg, acct, acct.Cred, RefreshErrorAuthRejected, cls.UpstreamCode, resp.StatusCode)
+		if saveErr != nil {
+			return "failed", fmt.Sprintf("%s auth rejected (code=%s status=%d; persist failed)", label, codeLabel, resp.StatusCode), true
+		}
 		if autoDisabled {
 			return "auto_disabled", fmt.Sprintf("%s auth rejected (code=%s status=%d)", label, codeLabel, resp.StatusCode), true
 		}
@@ -930,7 +941,7 @@ func (s *Scheduler) poolEmptyGuard(ctx context.Context, acct loadedAccount) (poo
 			(acct.FileName != "" && other.FileName == acct.FileName) {
 			continue
 		}
-		if other.Disabled {
+		if other.Disabled || other.Cred.IsRevokedForCurrentRT() {
 			continue
 		}
 		if other.Provider == acct.Provider && other.Region == acct.Region {
@@ -979,7 +990,12 @@ func (s *Scheduler) ensureFreshCredential(
 			res.Error = "refresh rate limited"
 			return acct, false
 		case RefreshErrorSessionDead, RefreshErrorAuthRejected:
-			_, autoDisabled, _ := s.handleAuthFailure(ctx, cfg, acct, cred, kind, err)
+			_, autoDisabled, saveErr := s.handleAuthFailure(ctx, cfg, acct, cred, kind, err)
+			if saveErr != nil {
+				res.Status = "failed"
+				res.Error = fmt.Sprintf("proactive refresh %s (persist failed)", string(kind))
+				return acct, false
+			}
 			if autoDisabled {
 				res.Status = "auto_disabled"
 			} else {
@@ -1000,8 +1016,8 @@ func (s *Scheduler) ensureFreshCredential(
 			return acct, true
 		}
 	}
-	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) {
-		applyRefreshedToken(latest, acct.Cred, refreshed, now.Unix())
+	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) bool {
+		return applyRefreshedToken(latest, acct.Cred, refreshed, now.Unix())
 	})
 	if saveErr != nil {
 		s.log(ctx, "warn", "failed to persist proactively refreshed credential", map[string]any{
@@ -1135,25 +1151,25 @@ func (s *Scheduler) runCheckinAccount(
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			if code == 0 {
 				res.Status = "checked_in"
-				res.Message = msg
+				res.Message = "checked in"
 				checkedIn = true
 				break
 			}
 			if containsAlreadyCheckedInMarker(msg) || containsAlreadyCheckedInMarker(string(resp.Body)) {
 				res.Status = "already_checked_in"
-				res.Message = firstNonEmpty(msg, truncateText(string(resp.Body), 120))
+				res.Message = "already checked in today"
 				checkedIn = true
 				break
 			}
 			if code == 10001 {
-				lastErr = fmt.Errorf("checkin transient code 10001: %s", msg)
+				lastErr = fmt.Errorf("checkin transient upstream error (code=10001)")
 				if attempt < len(retryDelays) {
 					continue
 				}
 				break
 			}
 			res.Status = "failed"
-			res.Error = fmt.Sprintf("checkin failed: code=%d msg=%s", code, msg)
+			res.Error = fmt.Sprintf("checkin failed (status=%d code=%d)", resp.StatusCode, code)
 			break
 		}
 
@@ -1162,7 +1178,7 @@ func (s *Scheduler) runCheckinAccount(
 		if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict) &&
 			(containsAlreadyCheckedInMarker(msg) || containsAlreadyCheckedInMarker(string(resp.Body))) {
 			res.Status = "already_checked_in"
-			res.Message = firstNonEmpty(msg, truncateText(string(resp.Body), 120))
+			res.Message = "already checked in today"
 			checkedIn = true
 			break
 		}
@@ -1171,7 +1187,7 @@ func (s *Scheduler) runCheckinAccount(
 		// failure (no 5s/15s/60s retry storm); the read-only balance refresh below
 		// still runs so balance cache / reset_cooldown recovery stay current.
 		if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
-			lastErr = fmt.Errorf("checkin retryable status %d: %s", resp.StatusCode, firstNonEmpty(msg, truncateText(string(resp.Body), 120)))
+			lastErr = fmt.Errorf("checkin retryable upstream error (status=%d code=%d)", resp.StatusCode, code)
 			if attempt < len(retryDelays) {
 				continue
 			}
@@ -1179,7 +1195,7 @@ func (s *Scheduler) runCheckinAccount(
 		}
 
 		res.Status = "failed"
-		res.Error = fmt.Sprintf("checkin http %d: %s", resp.StatusCode, firstNonEmpty(msg, truncateText(string(resp.Body), 120)))
+		res.Error = fmt.Sprintf("checkin failed (status=%d code=%d)", resp.StatusCode, code)
 		break
 	}
 
@@ -1283,14 +1299,29 @@ func (s *Scheduler) runKeepaliveAccount(
 		}
 		s.autoDisabledProbeAt[acct.Key] = start
 		s.mu.Unlock()
-		refreshed, refreshErr := s.refresher.RefreshCredential(ctx, acct.Cred)
+		var (
+			refreshed  authstore.Credential
+			refreshErr error
+		)
+		if manual {
+			if fr, ok := s.refresher.(forceTokenRefresher); ok {
+				refreshed, refreshErr = fr.ForceRefreshCredential(ctx, acct.Cred)
+			} else {
+				refreshed, refreshErr = s.refresher.RefreshCredential(ctx, acct.Cred)
+			}
+		} else {
+			refreshed, refreshErr = s.refresher.RefreshCredential(ctx, acct.Cred)
+		}
 		if refreshErr != nil {
 			if s.classifyRefreshError(refreshErr) == RefreshErrorSessionDead {
 				now := s.now()
-				_, _ = s.mutateCredential(ctx, acct, func(latest *authstore.Credential) {
-					if authstore.TokenFingerprint(latest.RefreshToken) == authstore.TokenFingerprint(acct.Cred.RefreshToken) {
-						latest.MarkSessionRevoked(now)
+				_, _ = s.mutateCredential(ctx, acct, func(latest *authstore.Credential) bool {
+					if strings.TrimSpace(latest.AccessToken) != strings.TrimSpace(acct.Cred.AccessToken) ||
+						strings.TrimSpace(latest.RefreshToken) != strings.TrimSpace(acct.Cred.RefreshToken) {
+						return false
 					}
+					latest.MarkSessionRevoked(now)
+					return true
 				})
 			}
 			res.Status = "skipped_disabled_probe_failed"
@@ -1298,8 +1329,8 @@ func (s *Scheduler) runKeepaliveAccount(
 			res.Error = refreshErr.Error()
 			return res
 		}
-		updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) {
-			applyRefreshedToken(latest, acct.Cred, refreshed, s.now().Unix())
+		updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) bool {
+			return applyRefreshedToken(latest, acct.Cred, refreshed, s.now().Unix())
 		})
 		if saveErr != nil {
 			res.Status = "failed"
@@ -1363,7 +1394,19 @@ func (s *Scheduler) runKeepaliveAccount(
 		}
 	}
 
-	refreshed, err := s.refresher.RefreshCredential(ctx, acct.Cred)
+	var (
+		refreshed authstore.Credential
+		err       error
+	)
+	if manual {
+		if fr, ok := s.refresher.(forceTokenRefresher); ok {
+			refreshed, err = fr.ForceRefreshCredential(ctx, acct.Cred)
+		} else {
+			refreshed, err = s.refresher.RefreshCredential(ctx, acct.Cred)
+		}
+	} else {
+		refreshed, err = s.refresher.RefreshCredential(ctx, acct.Cred)
+	}
 	if err != nil {
 		kind := s.classifyRefreshError(err)
 		switch kind {
@@ -1373,7 +1416,17 @@ func (s *Scheduler) runKeepaliveAccount(
 			res.Error = err.Error()
 			return res
 		case RefreshErrorSessionDead, RefreshErrorAuthRejected:
-			updated, autoDisabled, _ := s.handleAuthFailure(ctx, cfg, acct, acct.Cred, kind, err)
+			updated, autoDisabled, saveErr := s.handleAuthFailure(ctx, cfg, acct, acct.Cred, kind, err)
+			if saveErr != nil {
+				res.Status = "failed"
+				res.Error = saveErr.Error()
+				res.Details = map[string]any{
+					"reason":        reason,
+					"error_kind":    string(kind),
+					"auto_disabled": false,
+				}
+				return res
+			}
 			if autoDisabled {
 				res.Status = "auto_disabled"
 			} else {
@@ -1395,8 +1448,8 @@ func (s *Scheduler) runKeepaliveAccount(
 		}
 	}
 
-	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) {
-		applyRefreshedToken(latest, acct.Cred, refreshed, s.now().Unix())
+	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) bool {
+		return applyRefreshedToken(latest, acct.Cred, refreshed, s.now().Unix())
 	})
 	if saveErr != nil {
 		res.Status = "failed"
@@ -1609,9 +1662,23 @@ func (s *Scheduler) runActivityAccount(
 		return res
 	}
 
+	if latest, reloaded := s.reloadAccountCredential(ctx, acct); reloaded {
+		acct.Cred = latest
+		if acct.Region == region.RegionCN && acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
+			res.Status = "skipped_unsupported_profile"
+			res.Message = "activity task is unsupported on cn desktop profile"
+			return res
+		}
+	}
+
 	var ok bool
 	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "activity", &res)
 	if !ok {
+		return res
+	}
+	if acct.Region == region.RegionCN && acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
+		res.Status = "skipped_unsupported_profile"
+		res.Message = "activity task is unsupported on cn desktop profile"
 		return res
 	}
 
@@ -1660,7 +1727,7 @@ func (s *Scheduler) runActivityAccount(
 			lastErr = err
 			break
 		}
-		code, msg := parseAPICodeMessage(resp.Body)
+		code, _ := parseAPICodeMessage(resp.Body)
 		if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "activity report", reportURL, resp, code); matched {
 			res.Status = authStatus
 			res.Error = authErrMsg
@@ -1672,9 +1739,9 @@ func (s *Scheduler) runActivityAccount(
 			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			lastErr = fmt.Errorf("activity report business failure: code=%d msg=%s", code, msg)
+			lastErr = fmt.Errorf("activity report business failure (code=%d)", code)
 		} else {
-			lastErr = fmt.Errorf("activity report status %d: %s", resp.StatusCode, firstNonEmpty(msg, truncateText(string(resp.Body), 120)))
+			lastErr = fmt.Errorf("activity report failed (status=%d code=%d)", resp.StatusCode, code)
 		}
 		// Stop on failure: streak/adopt/reward chain is skipped when ok < count.
 		break
@@ -2055,7 +2122,7 @@ func (s *Scheduler) redeemTier(
 		details["redeem_ok"] = true
 		return
 	}
-	details["redeem_error"] = fmt.Sprintf("http=%d code=%d msg=%s", resp.StatusCode, code, msg)
+	details["redeem_error"] = fmt.Sprintf("http=%d code=%d", resp.StatusCode, code)
 }
 
 func (s *Scheduler) makeupYesterday(
@@ -2272,9 +2339,23 @@ func (s *Scheduler) runTravelAccount(
 		return res
 	}
 
+	if latest, reloaded := s.reloadAccountCredential(ctx, acct); reloaded {
+		acct.Cred = latest
+		if acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
+			res.Status = "skipped_unsupported_profile"
+			res.Message = "travel task is unsupported on cn desktop profile"
+			return res
+		}
+	}
+
 	var ok bool
 	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "travel", &res)
 	if !ok {
+		return res
+	}
+	if acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
+		res.Status = "skipped_unsupported_profile"
+		res.Message = "travel task is unsupported on cn desktop profile"
 		return res
 	}
 
@@ -2305,7 +2386,7 @@ func (s *Scheduler) runTravelAccount(
 		return res
 	}
 
-	code, msg := parseAPICodeMessage(statusResp.Body)
+	code, _ := parseAPICodeMessage(statusResp.Body)
 	if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "travel status", ep.ChatBase+"/activity/growth/buddy/travel/status", statusResp, code); matched {
 		res.Status = authStatus
 		res.Error = authErrMsg
@@ -2345,14 +2426,14 @@ func (s *Scheduler) runTravelAccount(
 		}
 		if statusResp.StatusCode < 200 || statusResp.StatusCode >= 300 || code != 0 {
 			res.Status = "failed"
-			res.Error = fmt.Sprintf("travel status failed: http=%d code=%d msg=%s", statusResp.StatusCode, code, msg)
+			res.Error = fmt.Sprintf("travel status failed (http=%d code=%d)", statusResp.StatusCode, code)
 			return res
 		}
 	}
 
 	if statusResp.StatusCode < 200 || statusResp.StatusCode >= 300 {
 		res.Status = "failed"
-		res.Error = fmt.Sprintf("travel status http %d: %s", statusResp.StatusCode, firstNonEmpty(msg, truncateText(string(statusResp.Body), 120)))
+		res.Error = fmt.Sprintf("travel status failed (http=%d code=%d)", statusResp.StatusCode, code)
 		return res
 	}
 
@@ -2370,7 +2451,7 @@ func (s *Scheduler) runTravelAccount(
 			res.Error = err.Error()
 			return res
 		}
-		claimCode, claimMsg := parseAPICodeMessage(claimResp.Body)
+		claimCode, _ := parseAPICodeMessage(claimResp.Body)
 		if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "travel claim", ep.ChatBase+"/activity/growth/buddy/travel/claim", claimResp, claimCode); matched {
 			res.Status = authStatus
 			res.Error = authErrMsg
@@ -2378,7 +2459,7 @@ func (s *Scheduler) runTravelAccount(
 		}
 		if claimResp.StatusCode < 200 || claimResp.StatusCode >= 300 || claimCode != 0 {
 			res.Status = "failed"
-			res.Error = fmt.Sprintf("travel claim failed: http=%d code=%d msg=%s", claimResp.StatusCode, claimCode, claimMsg)
+			res.Error = fmt.Sprintf("travel claim failed (http=%d code=%d)", claimResp.StatusCode, claimCode)
 			return res
 		}
 		details := map[string]any{"record_id": travelState.RecordID}
@@ -2420,7 +2501,7 @@ func (s *Scheduler) runTravelAccount(
 		}
 		if departResp.StatusCode < 200 || departResp.StatusCode >= 300 || departCode != 0 {
 			res.Status = "failed"
-			res.Error = fmt.Sprintf("travel depart failed: http=%d code=%d msg=%s", departResp.StatusCode, departCode, departMsg)
+			res.Error = fmt.Sprintf("travel depart failed (http=%d code=%d)", departResp.StatusCode, departCode)
 			return res
 		}
 		res.Status = "departed"
@@ -2531,9 +2612,9 @@ func (s *Scheduler) tryAdoptFirstBuddy(
 		return "adopted", nil
 	}
 	if firstResp.StatusCode >= 200 && firstResp.StatusCode < 300 {
-		return "", fmt.Errorf("buddy first failed: code=%d msg=%s", code, msg)
+		return "", fmt.Errorf("buddy first failed (code=%d)", code)
 	}
-	return "", fmt.Errorf("buddy first http %d: %s", firstResp.StatusCode, firstNonEmpty(msg, truncateText(string(firstResp.Body), 120)))
+	return "", fmt.Errorf("buddy first failed (http=%d code=%d)", firstResp.StatusCode, code)
 }
 
 // runExperimentalAccount executes TaskExperimental for one account (strictly opt-in & CN-only).
@@ -2582,9 +2663,23 @@ func (s *Scheduler) runExperimentalAccount(
 		return res
 	}
 
+	if latest, reloaded := s.reloadAccountCredential(ctx, acct); reloaded {
+		acct.Cred = latest
+		if acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
+			res.Status = "skipped_unsupported_profile"
+			res.Message = "experimental task is unsupported on cn desktop profile"
+			return res
+		}
+	}
+
 	var ok bool
 	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "experimental", &res)
 	if !ok {
+		return res
+	}
+	if acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
+		res.Status = "skipped_unsupported_profile"
+		res.Message = "experimental task is unsupported on cn desktop profile"
 		return res
 	}
 
@@ -3059,14 +3154,6 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func truncateText(s string, maxLen int) string {
-	s = strings.TrimSpace(s)
-	if maxLen <= 0 || len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen] + "..."
 }
 
 func randomConversationID() string {

@@ -65,7 +65,13 @@ const (
 	defaultRetry           = 60 * time.Second
 	refreshReuseWindow     = 20 * time.Second
 	refreshUncertainWindow = 60 * time.Second
+	maxGenAccounts         = 1024
+	maxGenEntriesPerKey    = 8
 )
+
+// RevocationPersister performs best-effort persistence of a confirmed session
+// revocation marker bound to rtFP when RefreshAuth receives ErrSessionDead.
+type RevocationPersister func(ctx context.Context, authID, provider, rtFP string, now time.Time)
 
 // Provider implements CPA v8 AuthProvider/MultiAuthProvider/AuthProviderEntries
 // for both workbuddy-cn and workbuddy-global.
@@ -78,22 +84,28 @@ type Provider struct {
 	clockMu sync.RWMutex
 	clockFn func() time.Time
 
+	revocationMu        sync.RWMutex
+	revocationPersister RevocationPersister
+
 	sessionsMu sync.Mutex
 	sessions   map[string]*loginSession
 
 	genMu sync.Mutex
-	gen   map[string]*refreshGenState
+	gen   map[string]*accountGenState
 }
 
-type refreshGenState struct {
-	lastOldRTFP    string
+type rtGenEntry struct {
 	lastCred       authstore.Credential
 	lastSuccessAt  time.Time
-	uncertainRTFP  string
 	uncertainUntil time.Time
-	revokedRTFP    string
+	revoked        bool
+	touchedAt      time.Time
 }
 
+type accountGenState struct {
+	entries   map[string]*rtGenEntry
+	touchedAt time.Time
+}
 type loginSession struct {
 	provider      region.Region
 	cnProfile     string
@@ -110,7 +122,103 @@ func New(httpClient hostclient.HTTPClient, logger hostclient.Logger, cfgFn func(
 		cfgFn:      cfgFn,
 		flight:     authstore.NewRefreshFlight(),
 		sessions:   make(map[string]*loginSession),
-		gen:        make(map[string]*refreshGenState),
+		gen:        make(map[string]*accountGenState),
+	}
+}
+
+// SetRevocationPersister injects an optional best-effort callback invoked when
+// RefreshAuth observes a confirmed ErrSessionDead from upstream.
+func (p *Provider) SetRevocationPersister(fn RevocationPersister) {
+	if p == nil {
+		return
+	}
+	p.revocationMu.Lock()
+	p.revocationPersister = fn
+	p.revocationMu.Unlock()
+}
+
+func (p *Provider) persistRevocation(ctx context.Context, authID, provider, rtFP string, now time.Time) {
+	if p == nil || strings.TrimSpace(authID) == "" || strings.TrimSpace(rtFP) == "" {
+		return
+	}
+	p.revocationMu.RLock()
+	fn := p.revocationPersister
+	p.revocationMu.RUnlock()
+	if fn != nil {
+		fn(ctx, strings.TrimSpace(authID), strings.TrimSpace(provider), strings.TrimSpace(rtFP), now)
+	}
+}
+
+// NewAuthHostRevocationPersister builds a best-effort RevocationPersister backed
+// by CPA's AuthHost callbacks. It matches the physical auth entry by (authID, provider),
+// re-reads the latest credential JSON, and only persists revoked_rt_fp when the
+// on-disk RefreshToken fingerprint still equals rtFP.
+func NewAuthHostRevocationPersister(authHost hostclient.AuthHost, logger hostclient.Logger) RevocationPersister {
+	if authHost == nil {
+		return nil
+	}
+	return func(ctx context.Context, authID, provider, rtFP string, now time.Time) {
+		if ctx == nil || authID == "" || rtFP == "" {
+			return
+		}
+		entries, err := authHost.AuthList(ctx)
+		if err != nil {
+			return
+		}
+		var matched *pluginapi.HostAuthFileEntry
+		for i := range entries {
+			entry := entries[i]
+			if provider != "" &&
+				!strings.EqualFold(strings.TrimSpace(entry.Provider), provider) &&
+				!strings.EqualFold(strings.TrimSpace(entry.Type), provider) {
+				continue
+			}
+			if strings.TrimSpace(entry.ID) == authID ||
+				strings.TrimSpace(entry.Name) == authID ||
+				strings.TrimSpace(entry.AuthIndex) == authID {
+				e := entry
+				matched = &e
+				break
+			}
+		}
+		if matched == nil || matched.RuntimeOnly {
+			return
+		}
+		authIndex := firstNonEmpty(matched.AuthIndex, matched.ID, matched.Name)
+		fileName := firstNonEmpty(matched.Name, matched.ID)
+		if authIndex == "" || fileName == "" {
+			return
+		}
+		getResp, err := authHost.AuthGet(ctx, authIndex)
+		if err != nil || len(bytes.TrimSpace(getResp.JSON)) == 0 {
+			return
+		}
+		latest, handled, parseErr := authstore.Parse(getResp.JSON, firstNonEmpty(provider, matched.Provider, matched.Type))
+		if parseErr != nil || !handled {
+			return
+		}
+		// Never overwrite if the on-disk credential already rotated to a different RT.
+		if authstore.TokenFingerprint(latest.RefreshToken) != rtFP {
+			return
+		}
+		if latest.IsRevokedForCurrentRT() {
+			return
+		}
+		latest.MarkSessionRevoked(now)
+		raw, marshalErr := authstore.Marshal(latest)
+		if marshalErr != nil {
+			return
+		}
+		saveName := firstNonEmpty(getResp.Name, fileName)
+		if saveName == "" {
+			return
+		}
+		if _, saveErr := authHost.AuthSave(ctx, saveName, json.RawMessage(raw)); saveErr != nil && logger != nil {
+			logger.Log(ctx, "warn", "workbuddy revocation persist failed", map[string]any{
+				"auth_index": authIndex,
+				"provider":   provider,
+			})
+		}
 	}
 }
 
@@ -120,7 +228,6 @@ func (p *Provider) SetClock(fn func() time.Time) {
 	p.clockFn = fn
 	p.clockMu.Unlock()
 }
-
 func (p *Provider) now() time.Time {
 	p.clockMu.RLock()
 	fn := p.clockFn
@@ -294,14 +401,14 @@ func (p *Provider) StartLogin(ctx context.Context, req pluginapi.AuthLoginStartR
 		return pluginapi.AuthLoginStartResponse{}, fmt.Errorf("start workbuddy login: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return pluginapi.AuthLoginStartResponse{}, fmt.Errorf("start workbuddy login: upstream status %d: %s", resp.StatusCode, strings.TrimSpace(string(resp.Body)))
+		return pluginapi.AuthLoginStartResponse{}, fmt.Errorf("start workbuddy login: upstream status %d", resp.StatusCode)
 	}
 	env, ok := decodeEnvelope(resp.Body)
 	if !ok {
 		return pluginapi.AuthLoginStartResponse{}, fmt.Errorf("start workbuddy login: invalid response body")
 	}
 	if env.Code != 0 {
-		return pluginapi.AuthLoginStartResponse{}, fmt.Errorf("start workbuddy login: upstream code %d: %s", env.Code, strings.TrimSpace(env.Msg))
+		return pluginapi.AuthLoginStartResponse{}, fmt.Errorf("start workbuddy login: upstream code %d", env.Code)
 	}
 	var data authStateData
 	if err := json.Unmarshal(env.Data, &data); err != nil {
@@ -507,20 +614,24 @@ func (p *Provider) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollReq
 	}
 	env, decoded := decodeEnvelope(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !decoded || env.Code != 0 {
-		msg := strings.TrimSpace(env.Msg)
-		if msg == "" {
-			msg = strings.TrimSpace(string(resp.Body))
+		rawMsg := strings.TrimSpace(env.Msg)
+		if rawMsg == "" {
+			rawMsg = strings.TrimSpace(string(resp.Body))
 		}
-		if isTerminalLoginMessage(msg) {
+		if isTerminalLoginMessage(rawMsg) {
 			p.deleteSession(req.State)
+			safeMsg := fmt.Sprintf("workbuddy login rejected (status=%d)", resp.StatusCode)
+			if decoded && env.Code != 0 {
+				safeMsg = fmt.Sprintf("workbuddy login rejected (status=%d code=%d)", resp.StatusCode, env.Code)
+			}
 			return pluginapi.AuthLoginPollResponse{
 				Status:  pluginapi.AuthLoginStatusError,
-				Message: msg,
+				Message: safeMsg,
 			}, nil
 		}
 		return pluginapi.AuthLoginPollResponse{
 			Status:  pluginapi.AuthLoginStatusPending,
-			Message: msg,
+			Message: "waiting for upstream login confirmation",
 		}, nil
 	}
 
@@ -550,17 +661,21 @@ func (p *Provider) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollReq
 	acct, acctOK := p.fetchAccount(ctx, reg, cnProfile, ep, upstreamState, tok.AccessToken, tok.Domain)
 
 	// Re-check domain from the account payload as well.
+	// Enterprise accounts may receive a generic domain on /token while /account
+	// returns the tenant-specific enterprise domain (used only for X-Domain headers,
+	// never as an outbound network target URL).
 	domain := strings.TrimSpace(tok.Domain)
 	if acctOK && strings.TrimSpace(acct.Domain) != "" {
-		if region.InferFromDomain(acct.Domain) != reg {
+		acctDomain := strings.TrimSpace(acct.Domain)
+		if region.InferFromDomain(acctDomain) != reg {
 			p.deleteSession(req.State)
 			return pluginapi.AuthLoginPollResponse{
 				Status:  pluginapi.AuthLoginStatusError,
-				Message: fmt.Sprintf("cross-region mismatch: account domain %q does not belong to %s login", acct.Domain, reg.ProviderID()),
+				Message: fmt.Sprintf("cross-region mismatch: account domain does not belong to %s login", reg.ProviderID()),
 			}, nil
 		}
-		if domain == "" {
-			domain = strings.TrimSpace(acct.Domain)
+		if domain == "" || (strings.TrimSpace(acct.EnterpriseID) != "" && !isGenericDefaultDomain(acctDomain)) {
+			domain = acctDomain
 		}
 	}
 
@@ -709,7 +824,7 @@ func (p *Provider) fetchAccount(ctx context.Context, reg region.Region, cnProfil
 	}
 	env, ok := decodeEnvelope(resp.Body)
 	if !ok || env.Code != 0 {
-		p.log(ctx, "warn", "workbuddy account fetch rejected", map[string]any{"code": env.Code, "msg": env.Msg})
+		p.log(ctx, "warn", "workbuddy account fetch rejected", map[string]any{"status": resp.StatusCode, "code": env.Code, "decoded": ok})
 		return accountData{}, false
 	}
 	var data accountData
@@ -739,6 +854,15 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func isGenericDefaultDomain(domain string) bool {
+	switch strings.ToLower(strings.TrimSpace(domain)) {
+	case "", "www.codebuddy.cn", "www.workbuddy.cn", "copilot.tencent.com", "www.workbuddy.ai":
+		return true
+	default:
+		return false
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -798,7 +922,7 @@ func (p *Provider) runCNPostLoginCheckin(ctx context.Context, ep region.Endpoint
 	}
 	env, decoded := decodeEnvelope(resp.Body)
 	if decoded && isAlreadyCheckedIn(env.Code, env.Msg) {
-		p.log(ctx, "info", "workbuddy post-login checkin already done", map[string]any{"code": env.Code, "msg": strings.TrimSpace(env.Msg)})
+		p.log(ctx, "info", "workbuddy post-login checkin already done", map[string]any{"code": env.Code})
 		return
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -813,7 +937,7 @@ func (p *Provider) runCNPostLoginCheckin(ctx context.Context, ep region.Endpoint
 		return
 	}
 	if env.Code != 0 {
-		p.log(ctx, "warn", "workbuddy post-login checkin failed", map[string]any{"code": env.Code, "msg": strings.TrimSpace(env.Msg)})
+		p.log(ctx, "warn", "workbuddy post-login checkin failed", map[string]any{"status": resp.StatusCode, "code": env.Code})
 	}
 }
 
@@ -857,19 +981,14 @@ func (p *Provider) runGlobalTrial(ctx context.Context, ep region.Endpoints, head
 		return
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// A non-2xx response can still carry the idempotent 14051 envelope.
-		if decoded {
-			p.log(ctx, "warn", "workbuddy global trial failed", map[string]any{
-				"status": resp.StatusCode,
-				"code":   env.Code,
-				"msg":    strings.TrimSpace(env.Msg),
-			})
-		} else {
-			p.log(ctx, "warn", "workbuddy global trial failed", map[string]any{
-				"status": resp.StatusCode,
-				"body":   strings.TrimSpace(string(resp.Body)),
-			})
+		fields := map[string]any{
+			"status":   resp.StatusCode,
+			"body_len": len(resp.Body),
 		}
+		if decoded {
+			fields["code"] = env.Code
+		}
+		p.log(ctx, "warn", "workbuddy global trial failed", fields)
 		return
 	}
 	if !decoded {
@@ -877,7 +996,7 @@ func (p *Provider) runGlobalTrial(ctx context.Context, ep region.Endpoints, head
 		return
 	}
 	if env.Code != 0 {
-		p.log(ctx, "warn", "workbuddy global trial failed", map[string]any{"code": env.Code, "msg": strings.TrimSpace(env.Msg)})
+		p.log(ctx, "warn", "workbuddy global trial failed", map[string]any{"status": resp.StatusCode, "code": env.Code})
 	}
 }
 
@@ -905,7 +1024,7 @@ func (p *Provider) checkGlobalRegistered(ctx context.Context, ep region.Endpoint
 	if env.Code == 500 || strings.Contains(strings.ToLower(env.Msg), "region") {
 		return false, nil
 	}
-	return false, fmt.Errorf("register check: code %d: %s", env.Code, env.Msg)
+	return false, fmt.Errorf("register check: code %d", env.Code)
 }
 
 // countryInfo is a normalized country/region entry from
@@ -1037,7 +1156,7 @@ func (p *Provider) submitGlobalRegion(ctx context.Context, ep region.Endpoints, 
 	}
 	env, ok := decodeEnvelope(resp.Body)
 	if !ok || env.Code != 0 {
-		return fmt.Errorf("region submit rejected: code %d: %s", env.Code, env.Msg)
+		return fmt.Errorf("region submit rejected: code %d", env.Code)
 	}
 	return nil
 }
@@ -1083,7 +1202,80 @@ func refreshAccountKey(reg region.Region, cred authstore.Credential) string {
 	return string(reg) + ":rt:" + hex.EncodeToString(sum[:])[:16]
 }
 
-func (p *Provider) checkGenState(key, rtFP string, now time.Time) (authstore.Credential, error, bool) {
+func (p *Provider) pruneAccountGenLocked(st *accountGenState, now time.Time, keepFP string) {
+	if st == nil || len(st.entries) == 0 {
+		return
+	}
+	for fp, e := range st.entries {
+		if e == nil {
+			delete(st.entries, fp)
+			continue
+		}
+		// Scrub cached credential copy once the 20s reuse window expires so
+		// sensitive tokens are never retained in memory indefinitely.
+		if !e.lastSuccessAt.IsZero() && now.Sub(e.lastSuccessAt) >= refreshReuseWindow {
+			e.lastCred = authstore.Credential{}
+			e.lastSuccessAt = time.Time{}
+		}
+		if !e.uncertainUntil.IsZero() && !now.Before(e.uncertainUntil) {
+			e.uncertainUntil = time.Time{}
+		}
+		if fp != keepFP && !e.revoked && e.lastSuccessAt.IsZero() && e.uncertainUntil.IsZero() {
+			delete(st.entries, fp)
+		}
+	}
+	for len(st.entries) > maxGenEntriesPerKey {
+		oldestFP := ""
+		var oldestAt time.Time
+		for fp, e := range st.entries {
+			if fp == keepFP {
+				continue
+			}
+			if oldestFP == "" || e.touchedAt.Before(oldestAt) {
+				oldestFP = fp
+				oldestAt = e.touchedAt
+			}
+		}
+		if oldestFP == "" {
+			break
+		}
+		delete(st.entries, oldestFP)
+	}
+}
+
+func (p *Provider) pruneAllGenLocked(now time.Time, keepKey string) {
+	if len(p.gen) <= maxGenAccounts {
+		return
+	}
+	for k, st := range p.gen {
+		if k == keepKey {
+			continue
+		}
+		p.pruneAccountGenLocked(st, now, "")
+		if st == nil || len(st.entries) == 0 {
+			delete(p.gen, k)
+		}
+	}
+	for len(p.gen) > maxGenAccounts {
+		oldestKey := ""
+		var oldestAt time.Time
+		for k, st := range p.gen {
+			if k == keepKey {
+				continue
+			}
+			if oldestKey == "" || st.touchedAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = st.touchedAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(p.gen, oldestKey)
+	}
+}
+
+func (p *Provider) checkGenState(key, rtFP string, now time.Time, ignoreRevoked bool) (authstore.Credential, error, bool) {
 	p.genMu.Lock()
 	defer p.genMu.Unlock()
 	if p.gen == nil {
@@ -1093,72 +1285,97 @@ func (p *Provider) checkGenState(key, rtFP string, now time.Time) (authstore.Cre
 	if st == nil {
 		return authstore.Credential{}, nil, false
 	}
-	if st.lastOldRTFP == rtFP && !st.lastSuccessAt.IsZero() && now.Sub(st.lastSuccessAt) < refreshReuseWindow {
-		return st.lastCred.Clone(), nil, true
+	p.pruneAccountGenLocked(st, now, "")
+	if len(st.entries) == 0 {
+		delete(p.gen, key)
+		return authstore.Credential{}, nil, false
 	}
-	if st.revokedRTFP == rtFP {
+	// Never clear or touch any other rtFP's uncertain/revoked/reuse entry.
+	e := st.entries[rtFP]
+	if e == nil {
+		return authstore.Credential{}, nil, false
+	}
+	e.touchedAt = now
+	st.touchedAt = now
+	if !e.lastSuccessAt.IsZero() && now.Sub(e.lastSuccessAt) < refreshReuseWindow {
+		return e.lastCred.Clone(), nil, true
+	}
+	if !ignoreRevoked && e.revoked {
 		return authstore.Credential{}, ErrSessionDead, true
 	}
-	if st.uncertainRTFP == rtFP && now.Before(st.uncertainUntil) {
+	if !e.uncertainUntil.IsZero() && now.Before(e.uncertainUntil) {
 		return authstore.Credential{}, ErrRefreshUncertain, true
-	}
-	// A newer RT fingerprint clears stale revoked/uncertain guards automatically.
-	if st.revokedRTFP != "" && st.revokedRTFP != rtFP {
-		st.revokedRTFP = ""
-	}
-	if st.uncertainRTFP != "" && st.uncertainRTFP != rtFP {
-		st.uncertainRTFP = ""
-		st.uncertainUntil = time.Time{}
 	}
 	return authstore.Credential{}, nil, false
 }
 
-func (p *Provider) ensureGenStateLocked(key string) *refreshGenState {
+func (p *Provider) ensureRTGenEntryLocked(key, rtFP string, now time.Time) *rtGenEntry {
 	if p.gen == nil {
-		p.gen = make(map[string]*refreshGenState)
+		p.gen = make(map[string]*accountGenState)
 	}
 	st := p.gen[key]
 	if st == nil {
-		st = &refreshGenState{}
+		st = &accountGenState{
+			entries:   make(map[string]*rtGenEntry),
+			touchedAt: now,
+		}
 		p.gen[key] = st
 	}
-	return st
+	p.pruneAccountGenLocked(st, now, rtFP)
+	st.touchedAt = now
+	e := st.entries[rtFP]
+	if e == nil {
+		e = &rtGenEntry{touchedAt: now}
+		st.entries[rtFP] = e
+		p.pruneAccountGenLocked(st, now, rtFP)
+	}
+	e.touchedAt = now
+	p.pruneAllGenLocked(now, key)
+	return e
 }
 
 func (p *Provider) markGenSuccess(key, oldRTFP string, updated authstore.Credential, now time.Time) {
 	p.genMu.Lock()
 	defer p.genMu.Unlock()
-	st := p.ensureGenStateLocked(key)
-	st.lastOldRTFP = oldRTFP
-	st.lastCred = updated.Clone()
-	st.lastSuccessAt = now
-	st.uncertainRTFP = ""
-	st.uncertainUntil = time.Time{}
-	st.revokedRTFP = ""
+	e := p.ensureRTGenEntryLocked(key, oldRTFP, now)
+	e.lastCred = updated.Clone()
+	e.lastSuccessAt = now
+	e.uncertainUntil = time.Time{}
+	e.revoked = false
 }
 
 func (p *Provider) markGenUncertain(key, rtFP string, now time.Time) {
 	p.genMu.Lock()
 	defer p.genMu.Unlock()
-	st := p.ensureGenStateLocked(key)
-	st.uncertainRTFP = rtFP
-	st.uncertainUntil = now.Add(refreshUncertainWindow)
+	e := p.ensureRTGenEntryLocked(key, rtFP, now)
+	e.uncertainUntil = now.Add(refreshUncertainWindow)
 }
 
-func (p *Provider) markGenRevoked(key, rtFP string) {
+func (p *Provider) markGenRevoked(key, rtFP string, now time.Time) {
 	p.genMu.Lock()
 	defer p.genMu.Unlock()
-	st := p.ensureGenStateLocked(key)
-	st.revokedRTFP = rtFP
-	if st.uncertainRTFP == rtFP {
-		st.uncertainRTFP = ""
-		st.uncertainUntil = time.Time{}
-	}
+	e := p.ensureRTGenEntryLocked(key, rtFP, now)
+	e.revoked = true
+	e.uncertainUntil = time.Time{}
+	e.lastCred = authstore.Credential{}
+	e.lastSuccessAt = time.Time{}
 }
 
 // RefreshCredential refreshes a WorkBuddy credential through the single-flight
-// and in-process generation coordinator keyed by (region, uid) and RT fingerprint.
+// and in-process generation coordinator keyed by (region, uid, rtFP).
+// Credentials carrying a persisted revoked_rt_fp matching the current RT
+// short-circuit immediately with ErrSessionDead and zero upstream HTTP calls.
 func (p *Provider) RefreshCredential(ctx context.Context, cred authstore.Credential) (authstore.Credential, error) {
+	return p.refreshCredential(ctx, cred, false)
+}
+
+// ForceRefreshCredential performs an explicit single-account probe refresh that
+// bypasses persisted and cached session-revoked guards (manual trigger only).
+func (p *Provider) ForceRefreshCredential(ctx context.Context, cred authstore.Credential) (authstore.Credential, error) {
+	return p.refreshCredential(ctx, cred, true)
+}
+
+func (p *Provider) refreshCredential(ctx context.Context, cred authstore.Credential, force bool) (authstore.Credential, error) {
 	rt := strings.TrimSpace(cred.RefreshToken)
 	if rt == "" {
 		return authstore.Credential{}, fmt.Errorf("%w: missing refresh token", ErrSessionDead)
@@ -1167,16 +1384,20 @@ func (p *Provider) RefreshCredential(ctx context.Context, cred authstore.Credent
 	if ctx != nil && ctx.Err() != nil {
 		return authstore.Credential{}, ctx.Err()
 	}
+	if !force && cred.IsRevokedForCurrentRT() {
+		return authstore.Credential{}, ErrSessionDead
+	}
 	reg := cred.RegionEnum()
 	key := refreshAccountKey(reg, cred)
 	rtFP := authstore.TokenFingerprint(rt)
+	flightKey := key + ":" + rtFP
 
-	if cached, err, hit := p.checkGenState(key, rtFP, p.now()); hit {
+	if cached, err, hit := p.checkGenState(key, rtFP, p.now(), force); hit {
 		return cached, err
 	}
 
-	return p.flight.Do(key, func() (authstore.Credential, error) {
-		if cached, err, hit := p.checkGenState(key, rtFP, p.now()); hit {
+	return p.flight.DoContext(ctx, flightKey, func() (authstore.Credential, error) {
+		if cached, err, hit := p.checkGenState(key, rtFP, p.now(), force); hit {
 			return cached, err
 		}
 		baseCtx := ctx
@@ -1223,13 +1444,33 @@ func (p *Provider) refreshOnce(ctx context.Context, key string, reg region.Regio
 		return authstore.Credential{}, ErrRefreshUncertain
 	}
 
-	body := bytes.TrimSpace(resp.Body)
-	env, decoded := decodeEnvelope(body)
-	success := resp.StatusCode >= 200 && resp.StatusCode < 300 && decoded && env.Code == 0
-
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return authstore.Credential{}, newRateLimitError(resp.Headers)
 	}
+
+	body := bytes.TrimSpace(resp.Body)
+	// HTTP >= 500 is always an uncertain upstream server error and MUST precede
+	// 401/revocation classification so gateway 5xx pages are never misclassified
+	// as permanent SessionRevoked.
+	if resp.StatusCode >= http.StatusInternalServerError {
+		p.markGenUncertain(key, rtFP, p.now())
+		diag := authstore.Auth401DiagnosticFields(
+			resp.StatusCode,
+			authstore.Auth401Classification{Challenge: authstore.ClassifyChallenge(resp.Headers)},
+			len(resp.Body),
+			refreshURL,
+			reg,
+			cnProfile,
+			cred.UID,
+			cred.RefreshToken,
+			cred.AccessToken,
+		)
+		p.log(ctx, "warn", "workbuddy token refresh upstream 5xx uncertain", diag)
+		return authstore.Credential{}, ErrRefreshUncertain
+	}
+
+	env, decoded := decodeEnvelope(body)
+	success := resp.StatusCode >= 200 && resp.StatusCode < 300 && decoded && env.Code == 0
 
 	if !success {
 		upstreamCode := ""
@@ -1250,35 +1491,58 @@ func (p *Provider) refreshOnce(ctx context.Context, key string, reg region.Regio
 		)
 		switch cls.Kind {
 		case authstore.Auth401SessionRevoked:
-			p.markGenRevoked(key, rtFP)
+			p.markGenRevoked(key, rtFP, p.now())
 			p.log(ctx, "warn", "workbuddy token refresh session revoked", diag)
 			return authstore.Credential{}, ErrSessionDead
 		case authstore.Auth401GatewayHTML, authstore.Auth401TokenRejected:
 			p.log(ctx, "warn", "workbuddy token refresh edge rejected", diag)
 			return authstore.Credential{}, ErrAuthRejected
 		}
-		if resp.StatusCode >= http.StatusInternalServerError {
-			p.markGenUncertain(key, rtFP, p.now())
-			p.log(ctx, "warn", "workbuddy token refresh upstream 5xx uncertain", diag)
-			return authstore.Credential{}, ErrRefreshUncertain
-		}
-		p.log(ctx, "warn", "workbuddy token refresh failed", diag)
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < http.StatusInternalServerError {
+			p.log(ctx, "warn", "workbuddy token refresh failed", diag)
 			return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: upstream status %d", resp.StatusCode)
 		}
+		// Any 2xx (or 3xx) post-send unreadable/truncated/non-zero response
+		// leaves one-shot RT consumption uncertain; guard rtFP against replay.
+		p.markGenUncertain(key, rtFP, p.now())
+		p.log(ctx, "warn", "workbuddy token refresh post-send response uncertain", diag)
 		if !decoded {
-			return authstore.Credential{}, errors.New("refresh workbuddy token: invalid response body")
+			return authstore.Credential{}, fmt.Errorf("%w: invalid response body", ErrRefreshUncertain)
 		}
-		return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: upstream code %d", env.Code)
+		return authstore.Credential{}, fmt.Errorf("%w: upstream code %d", ErrRefreshUncertain, env.Code)
 	}
 
 	var data refreshTokenData
 	if err := json.Unmarshal(env.Data, &data); err != nil {
-		return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: decode data: %w", err)
+		p.markGenUncertain(key, rtFP, p.now())
+		p.log(ctx, "warn", "workbuddy token refresh data decode uncertain", authstore.Auth401DiagnosticFields(
+			resp.StatusCode,
+			authstore.Auth401Classification{Challenge: authstore.ClassifyChallenge(resp.Headers)},
+			len(resp.Body),
+			refreshURL,
+			reg,
+			cnProfile,
+			cred.UID,
+			cred.RefreshToken,
+			cred.AccessToken,
+		))
+		return authstore.Credential{}, fmt.Errorf("%w: decode data", ErrRefreshUncertain)
 	}
 	newAT := strings.TrimSpace(data.AccessToken)
 	if newAT == "" {
-		return authstore.Credential{}, errors.New("refresh workbuddy token: missing access token")
+		p.markGenUncertain(key, rtFP, p.now())
+		p.log(ctx, "warn", "workbuddy token refresh missing access token uncertain", authstore.Auth401DiagnosticFields(
+			resp.StatusCode,
+			authstore.Auth401Classification{Challenge: authstore.ClassifyChallenge(resp.Headers)},
+			len(resp.Body),
+			refreshURL,
+			reg,
+			cnProfile,
+			cred.UID,
+			cred.RefreshToken,
+			cred.AccessToken,
+		))
+		return authstore.Credential{}, fmt.Errorf("%w: missing access token", ErrRefreshUncertain)
 	}
 
 	now := p.now()
@@ -1309,7 +1573,19 @@ func (p *Provider) refreshOnce(ctx context.Context, key string, reg region.Regio
 
 	if dom := strings.TrimSpace(data.Domain); dom != "" {
 		if region.InferFromDomain(dom) != reg {
-			return authstore.Credential{}, fmt.Errorf("refresh workbuddy token: cross-region mismatch: token domain %q does not belong to %s", dom, reg.ProviderID())
+			p.markGenUncertain(key, rtFP, p.now())
+			p.log(ctx, "warn", "workbuddy token refresh cross-region domain uncertain", authstore.Auth401DiagnosticFields(
+				resp.StatusCode,
+				authstore.Auth401Classification{Challenge: authstore.ClassifyChallenge(resp.Headers)},
+				len(resp.Body),
+				refreshURL,
+				reg,
+				cnProfile,
+				cred.UID,
+				cred.RefreshToken,
+				cred.AccessToken,
+			))
+			return authstore.Credential{}, fmt.Errorf("%w: cross-region mismatch", ErrRefreshUncertain)
 		}
 		updated.Domain = dom
 	}
@@ -1359,9 +1635,13 @@ func (p *Provider) RefreshAuth(ctx context.Context, req pluginapi.AuthRefreshReq
 
 	updated, err := p.RefreshCredential(ctx, cred)
 	if err != nil {
+		if errors.Is(err, ErrSessionDead) && !cred.IsRevokedForCurrentRT() {
+			if rtFP := authstore.TokenFingerprint(cred.RefreshToken); rtFP != "" && strings.TrimSpace(req.AuthID) != "" {
+				p.persistRevocation(ctx, req.AuthID, firstNonEmpty(req.AuthProvider, cred.ProviderID()), rtFP, p.now())
+			}
+		}
 		return pluginapi.AuthRefreshResponse{}, mapRefreshError(err)
 	}
-
 	now := p.now()
 	authData, err := updated.ToAuthData(req.AuthID, now)
 	if err != nil {

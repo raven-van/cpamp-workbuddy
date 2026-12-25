@@ -1194,9 +1194,9 @@ func (s *Scheduler) RefreshAccountGrowth(ctx context.Context, authIndex string) 
 		}
 		// Never auto-disable or mutate credentials on a read-only probe:
 		// 401/403 just counts as a failed probe.
-		code, msg := parseAPICodeMessage(resp.Body)
+		code, _ := parseAPICodeMessage(resp.Body)
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 || code != 0 {
-			lastErr = fmt.Sprintf("status=%d code=%d msg=%s", resp.StatusCode, code, msg)
+			lastErr = fmt.Sprintf("status=%d code=%d", resp.StatusCode, code)
 			return pluginapi.HTTPResponse{}, false
 		}
 		return resp, true
@@ -1760,6 +1760,8 @@ func (s *Scheduler) buildAccountSnapshot(acct loadedAccount) AccountSnapshot {
 		DisabledReason:          acct.Cred.DisabledReason,
 		DisabledBy:              acct.Cred.DisabledBy,
 		IsEnterprise:            strings.TrimSpace(acct.Cred.EnterpriseID) != "",
+		CNProfile:               acct.Cred.EffectiveCNProfile(),
+		SessionRevoked:          acct.Cred.IsRevokedForCurrentRT(),
 		SkipTasks:               acct.Cred.SkipTasks,
 		ConsecutiveAuthFailures: acct.Cred.ConsecutiveAuthFailures,
 	}

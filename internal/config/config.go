@@ -132,6 +132,7 @@ func (c *Config) normalize() {
 	if c.UAStyle == "" {
 		c.UAStyle = region.UAStyleDesktop
 	}
+	c.ClientVersion = strings.TrimSpace(c.ClientVersion)
 	if c.ClientVersion == "" {
 		c.ClientVersion = region.DefaultClientVersion
 	}

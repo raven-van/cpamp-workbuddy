@@ -974,9 +974,15 @@ func effortRank(e string) int {
 // ---------------------------------------------------------------------------
 
 // EffortSpec returns the supported reasoning effort tiers and default effort
-// for upstreamID within reg. It checks the region's static table first, then
-// the region's cached dynamic catalog.
+// for upstreamID within reg (default profile). It checks the region's static
+// table first, then the profile's cached dynamic catalog.
 func (c *Catalog) EffortSpec(reg region.Region, upstreamID string) (efforts []string, defaultEffort string) {
+	return c.EffortSpecForProfile(reg, "", upstreamID)
+}
+
+// EffortSpecForProfile returns the supported reasoning effort tiers and default
+// effort for upstreamID strictly partitioned by (reg, cnProfile).
+func (c *Catalog) EffortSpecForProfile(reg region.Region, cnProfile, upstreamID string) (efforts []string, defaultEffort string) {
 	id := strings.ToLower(strings.TrimSpace(upstreamID))
 	if id == "" {
 		return nil, ""
@@ -986,7 +992,7 @@ func (c *Catalog) EffortSpec(reg region.Region, upstreamID string) (efforts []st
 			return append([]string(nil), spec.efforts...), spec.defaultEffort
 		}
 	}
-	for _, m := range c.cachedModelsForRegion(reg) {
+	for _, m := range c.cachedModelsForProfile(reg, cnProfile) {
 		if strings.EqualFold(m.ID, id) && len(m.SupportedEfforts) > 0 {
 			return append([]string(nil), m.SupportedEfforts...), m.DefaultEffort
 		}
@@ -994,7 +1000,20 @@ func (c *Catalog) EffortSpec(reg region.Region, upstreamID string) (efforts []st
 	return nil, ""
 }
 
-func (c *Catalog) cachedModelsForRegion(reg region.Region) []remoteModel {
+func (c *Catalog) cachedModelsForProfile(reg region.Region, cnProfile string) []remoteModel {
+	key := makeCatalogKey(reg, cnProfile)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cached, ok := c.cache[key]
+	if !ok || len(cached.models) == 0 {
+		return nil
+	}
+	out := make([]remoteModel, len(cached.models))
+	copy(out, cached.models)
+	return out
+}
+
+func (c *Catalog) cachedModelsAnyProfile(reg region.Region) []remoteModel {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var out []remoteModel
@@ -1013,6 +1032,13 @@ func (c *Catalog) cachedModelsForRegion(reg region.Region) []remoteModel {
 // ResolveForRegion applies the strict cross-region fence and returns the
 // upstream model ID and reasoning metadata for requestedModel within reg.
 func (c *Catalog) ResolveForRegion(reg region.Region, requestedModel string) (ResolvedModel, error) {
+	return c.ResolveForRegionAndProfile(reg, "", requestedModel)
+}
+
+// ResolveForRegionAndProfile applies the strict cross-region fence partitioned
+// by (reg, cnProfile) so CN legacy/desktop/cli-linux catalogs never overwrite
+// or bleed across profiles.
+func (c *Catalog) ResolveForRegionAndProfile(reg region.Region, cnProfile, requestedModel string) (ResolvedModel, error) {
 	requested := strings.TrimSpace(requestedModel)
 	if requested == "" {
 		return ResolvedModel{}, modelNotFound("model name is required")
@@ -1032,23 +1058,23 @@ func (c *Catalog) ResolveForRegion(reg region.Region, requestedModel string) (Re
 
 	// Lookup mapping for the raw requested model and for a prefix-stripped form.
 	if target, ok := lookupMapping(mapping, requested); ok {
-		return c.resolveUpstream(reg, requested, target, cfg)
+		return c.resolveUpstream(reg, cnProfile, requested, target, cfg)
 	}
 	stripped := stripRegionPrefix(requested, prefix, ownTag)
 	if stripped != requested {
 		if target, ok := lookupMapping(mapping, stripped); ok {
-			return c.resolveUpstream(reg, requested, target, cfg)
+			return c.resolveUpstream(reg, cnProfile, requested, target, cfg)
 		}
 	}
 
-	// Resolve directly within reg's dynamic catalog or static catalog.
-	if upstream, ok := c.resolveInRegion(reg, stripped, cfg); ok {
-		return c.buildResolved(reg, requested, upstream), nil
+	// Resolve directly within (reg, cnProfile)'s dynamic catalog or static catalog.
+	if upstream, ok := c.resolveInRegion(reg, cnProfile, stripped, cfg); ok {
+		return c.buildResolved(reg, cnProfile, requested, upstream), nil
 	}
 	// Also try the raw requested model in case it had no prefix to strip.
 	if stripped != requested {
-		if upstream, ok := c.resolveInRegion(reg, requested, cfg); ok {
-			return c.buildResolved(reg, requested, upstream), nil
+		if upstream, ok := c.resolveInRegion(reg, cnProfile, requested, cfg); ok {
+			return c.buildResolved(reg, cnProfile, requested, upstream), nil
 		}
 	}
 
@@ -1062,28 +1088,28 @@ func (c *Catalog) ResolveForRegion(reg region.Region, requestedModel string) (Re
 	return ResolvedModel{}, modelNotFound(fmt.Sprintf("model %q is not available on %s", requested, reg.ProviderID()))
 }
 
-func (c *Catalog) resolveUpstream(reg region.Region, requested, target string, cfg config.Config) (ResolvedModel, error) {
+func (c *Catalog) resolveUpstream(reg region.Region, cnProfile, requested, target string, cfg config.Config) (ResolvedModel, error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return ResolvedModel{}, modelNotFound(fmt.Sprintf("model %q has an empty mapping target", requested))
 	}
 	prefix, _ := regionPrefixAndMapping(reg, cfg)
 	bareTarget := stripRegionPrefix(target, prefix, string(reg)+":")
-	if hasOppositePrefix(reg, target, cfg) || c.isOppositeExclusiveStatic(reg, bareTarget) {
+	if hasOppositePrefix(reg, target, cfg) || c.isOppositeExclusiveStatic(reg, cnProfile, bareTarget) {
 		return ResolvedModel{}, modelNotFound(fmt.Sprintf("model %q maps to %q which belongs to the opposite region and is not available on %s", requested, target, reg.ProviderID()))
 	}
 	// A mapping target is trusted as an explicit user-configured upstream ID,
-	// but if it is an upstream model present in reg's catalog we still attach
-	// its metadata.
+	// but if it is an upstream model present in (reg, cnProfile)'s catalog we still
+	// attach its metadata.
 	source := target
-	if p := stripRegionPrefix(target, prefix, string(reg)+":"); p != target && c.hasInRegion(reg, p, cfg) {
+	if p := stripRegionPrefix(target, prefix, string(reg)+":"); p != target && c.hasInRegion(reg, cnProfile, p, cfg) {
 		source = p
 	}
-	return c.buildResolved(reg, requested, source), nil
+	return c.buildResolved(reg, cnProfile, requested, source), nil
 }
 
-func (c *Catalog) buildResolved(reg region.Region, requested, upstream string) ResolvedModel {
-	efforts, defaultEffort := c.EffortSpec(reg, upstream)
+func (c *Catalog) buildResolved(reg region.Region, cnProfile, requested, upstream string) ResolvedModel {
+	efforts, defaultEffort := c.EffortSpecForProfile(reg, cnProfile, upstream)
 	resolved := ResolvedModel{
 		Region:           reg,
 		ExternalID:       requested,
@@ -1098,20 +1124,20 @@ func (c *Catalog) buildResolved(reg region.Region, requested, upstream string) R
 	return resolved
 }
 
-// hasInRegion reports whether id (exact or case-insensitive) exists in reg's
+// hasInRegion reports whether id (exact or case-insensitive) exists in (reg, cnProfile)'s
 // cached dynamic catalog or static catalog.
-func (c *Catalog) hasInRegion(reg region.Region, id string, cfg config.Config) bool {
-	_, ok := c.resolveInRegion(reg, id, cfg)
+func (c *Catalog) hasInRegion(reg region.Region, cnProfile, id string, cfg config.Config) bool {
+	_, ok := c.resolveInRegion(reg, cnProfile, id, cfg)
 	return ok
 }
 
-func (c *Catalog) resolveInRegion(reg region.Region, id string, cfg config.Config) (string, bool) {
+func (c *Catalog) resolveInRegion(reg region.Region, cnProfile, id string, cfg config.Config) (string, bool) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return "", false
 	}
-	// dynamic cache
-	for _, m := range c.cachedModelsForRegion(reg) {
+	// dynamic cache strictly for (reg, cnProfile)
+	for _, m := range c.cachedModelsForProfile(reg, cnProfile) {
 		if strings.EqualFold(m.ID, id) {
 			return m.ID, true
 		}
@@ -1129,7 +1155,7 @@ func (c *Catalog) resolveInRegion(reg region.Region, id string, cfg config.Confi
 		return id, true
 	}
 	bare := stripRegionPrefix(id, prefix, string(reg)+":")
-	if c.isOppositeExclusiveStatic(reg, bare) {
+	if c.isOppositeExclusiveStatic(reg, cnProfile, bare) {
 		return "", false
 	}
 	for _, target := range mapping {
@@ -1156,9 +1182,19 @@ func (c *Catalog) belongsToOpposite(opp region.Region, model string, cfg config.
 			return true
 		}
 	}
-	// Opposing catalog (static or cached dynamic).
-	if c.hasInRegion(opp, stripped, cfg) || c.hasInRegion(opp, model, cfg) {
-		return true
+	// Opposing catalog (static or any cached dynamic profile of opp).
+	for _, candidate := range []string{stripped, model} {
+		if candidate == "" {
+			continue
+		}
+		if isStaticModel(opp, candidate) {
+			return true
+		}
+		for _, m := range c.cachedModelsAnyProfile(opp) {
+			if strings.EqualFold(m.ID, candidate) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -1220,12 +1256,12 @@ func isStaticModel(reg region.Region, id string) bool {
 	return false
 }
 
-func (c *Catalog) isOppositeExclusiveStatic(reg region.Region, id string) bool {
+func (c *Catalog) isOppositeExclusiveStatic(reg region.Region, cnProfile, id string) bool {
 	id = strings.TrimSpace(id)
 	if id == "" || !isStaticModel(reg.Opposite(), id) || isStaticModel(reg, id) {
 		return false
 	}
-	for _, m := range c.cachedModelsForRegion(reg) {
+	for _, m := range c.cachedModelsForProfile(reg, cnProfile) {
 		if strings.EqualFold(m.ID, id) {
 			return false
 		}

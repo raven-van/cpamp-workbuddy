@@ -2,18 +2,18 @@ package authstore
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 
 	"github.com/raven-van/cpamp-workbuddy/internal/region"
 )
@@ -24,7 +24,7 @@ type Credential struct {
 	Realm                   string         `json:"realm"`
 	AccessToken             string         `json:"access_token"`
 	RefreshToken            string         `json:"refresh_token"`
-	ExpiresAt               int64          `json:"expires_at"`
+	ExpiresAt               int64          `json:"expires_at,omitempty"`
 	RefreshExpiresAt        int64          `json:"refresh_expires_at,omitempty"`
 	Domain                  string         `json:"domain,omitempty"`
 	UID                     string         `json:"uid"`
@@ -291,7 +291,7 @@ func Marshal(cred Credential) ([]byte, error) {
 	out["realm"] = c.Realm
 	out["access_token"] = c.AccessToken
 	out["refresh_token"] = c.RefreshToken
-	out["expires_at"] = c.ExpiresAt
+	setOrDeleteInt64(out, "expires_at", c.ExpiresAt)
 	out["uid"] = c.UID
 	setOrDeleteInt64(out, "refresh_expires_at", c.RefreshExpiresAt)
 	setOrDeleteString(out, "domain", c.Domain)
@@ -536,12 +536,38 @@ func (c Credential) ToAuthData(existingFileName string, now time.Time) (pluginap
 	provider := canon.Type
 	reg := canon.RegionEnum()
 
+	// Explicitly emit managed string/lifecycle keys (empty string when cleared)
+	// so CPA's MergeExistingAuthMetadata on re-login never resurrects stale
+	// enterprise_id, domain, cn_profile, revoked_rt_fp, or expired expires_at
+	// values from an overwritten auth file.
+	// For unknown expiry (ExpiresAt <= 0), NEVER emit numeric 0 (which CPA's
+	// parseTimeValue treats as time.Unix(0,0), ok=true -> expired). Empty
+	// string causes CPA's parseTimeValue("") to return ok=false (unknown expiry)
+	// while also blocking stale expires_at resurrection during re-login merge.
 	meta := map[string]any{
-		"type":           provider,
-		"realm":          canon.Realm,
-		"uid":            canon.UID,
-		"oauth_provider": provider,
-		"expires_at":     canon.ExpiresAt,
+		"type":                      provider,
+		"realm":                     canon.Realm,
+		"uid":                       canon.UID,
+		"oauth_provider":            provider,
+		"disabled":                  canon.Disabled,
+		"disabled_reason":           canon.DisabledReason,
+		"disabled_by":               canon.DisabledBy,
+		"consecutive_auth_failures": canon.ConsecutiveAuthFailures,
+		"nickname":                  canon.Nickname,
+		"domain":                    canon.Domain,
+		"enterprise_id":             canon.EnterpriseID,
+		"cn_profile":                canon.CNProfile,
+		"revoked_rt_fp":             canon.RevokedRTFingerprint,
+	}
+	if canon.ExpiresAt > 0 {
+		meta["expires_at"] = canon.ExpiresAt
+	} else {
+		meta["expires_at"] = ""
+	}
+	if canon.SessionRevokedAt > 0 {
+		meta["session_revoked_at"] = canon.SessionRevokedAt
+	} else {
+		meta["session_revoked_at"] = ""
 	}
 	if canon.AccessToken != "" {
 		meta["access_token"] = canon.AccessToken
@@ -552,23 +578,12 @@ func (c Credential) ToAuthData(existingFileName string, now time.Time) (pluginap
 	if canon.LastRefreshAt > 0 {
 		meta["last_refresh_at"] = canon.LastRefreshAt
 		meta["last_refresh"] = time.Unix(canon.LastRefreshAt, 0).UTC().Format(time.RFC3339)
+	} else {
+		meta["last_refresh_at"] = ""
 	}
 	if canon.RefreshExpiresAt > 0 {
 		meta["refresh_expires_at"] = canon.RefreshExpiresAt
 	}
-	if canon.Nickname != "" {
-		meta["nickname"] = canon.Nickname
-	}
-	if canon.Domain != "" {
-		meta["domain"] = canon.Domain
-	}
-	if canon.EnterpriseID != "" {
-		meta["enterprise_id"] = canon.EnterpriseID
-	}
-	if canon.CNProfile != "" {
-		meta["cn_profile"] = canon.CNProfile
-	}
-
 	attrs := map[string]string{
 		"oauth_provider": provider,
 		"region":         string(reg),
@@ -612,14 +627,31 @@ func NewRefreshFlight() *RefreshFlight {
 
 // Do runs fn once for key while any concurrent callers with the same key wait for its result.
 func (f *RefreshFlight) Do(key string, fn func() (Credential, error)) (Credential, error) {
+	return f.DoContext(context.Background(), key, fn)
+}
+
+// DoContext runs fn once for key while any concurrent callers with the same key
+// wait for its result or return early if their own ctx is cancelled.
+func (f *RefreshFlight) DoContext(ctx context.Context, key string, fn func() (Credential, error)) (Credential, error) {
 	if f == nil || strings.TrimSpace(key) == "" {
 		return fn()
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return Credential{}, ctx.Err()
 	}
 	f.mu.Lock()
 	if existing, ok := f.calls[key]; ok {
 		f.mu.Unlock()
-		<-existing.done
-		return cloneCredential(existing.cred), existing.err
+		if ctx == nil {
+			<-existing.done
+			return cloneCredential(existing.cred), existing.err
+		}
+		select {
+		case <-existing.done:
+			return cloneCredential(existing.cred), existing.err
+		case <-ctx.Done():
+			return Credential{}, ctx.Err()
+		}
 	}
 	call := &refreshCall{done: make(chan struct{})}
 	f.calls[key] = call
@@ -637,16 +669,48 @@ func (f *RefreshFlight) Do(key string, fn func() (Credential, error)) (Credentia
 	return cloneCredential(cred), err
 }
 
-// cloneCredential copies cred so callers never share the mutable Extra map.
+// cloneCredential deep-copies cred.Extra so callers never share mutable nested maps or slices.
 func cloneCredential(cred Credential) Credential {
 	if cred.Extra != nil {
-		cloned := make(map[string]any, len(cred.Extra))
-		for k, v := range cred.Extra {
-			cloned[k] = v
-		}
-		cred.Extra = cloned
+		cred.Extra = deepCloneMap(cred.Extra)
 	}
 	return cred
+}
+
+func deepCloneMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = deepCloneValue(v)
+	}
+	return dst
+}
+
+func deepCloneValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		return deepCloneMap(val)
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = deepCloneValue(item)
+		}
+		return out
+	case map[string]string:
+		out := make(map[string]string, len(val))
+		for k, item := range val {
+			out[k] = item
+		}
+		return out
+	case []string:
+		out := make([]string, len(val))
+		copy(out, val)
+		return out
+	default:
+		return v
+	}
 }
 
 // normalizeUnixSeconds converts accidental millisecond timestamps to seconds.

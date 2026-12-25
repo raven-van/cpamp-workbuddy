@@ -1893,21 +1893,19 @@ func TestHandleAuthFailureReloadsLatestCredentialAndPreservesConcurrentEdits(t *
 	}
 	acct := accounts[0]
 
-	// Simulate a concurrent writer rotating tokens and editing user Extra fields
-	// after this scheduler captured its stale account snapshot.
-	rotated := acct.Cred
-	rotated.AccessToken = "rotated-access"
-	rotated.RefreshToken = "rotated-refresh"
-	rotated.Extra = map[string]any{
+	// 1. Concurrent user Extra edit on the SAME token generation: handleAuthFailure
+	// must increment failure count while preserving the concurrent Extra edit.
+	extraEdited := acct.Cred.Clone()
+	extraEdited.Extra = map[string]any{
 		"proxy_url": "http://127.0.0.1:8080",
 		"prefix":    "team-",
 	}
-	raw, err := authstore.Marshal(rotated)
+	rawExtra, err := authstore.Marshal(extraEdited)
 	if err != nil {
-		t.Fatalf("marshal rotated credential: %v", err)
+		t.Fatalf("marshal extraEdited credential: %v", err)
 	}
-	if _, err := authHost.AuthSave(context.Background(), acct.FileName, json.RawMessage(raw)); err != nil {
-		t.Fatalf("AuthSave rotated credential: %v", err)
+	if _, err := authHost.AuthSave(context.Background(), acct.FileName, json.RawMessage(rawExtra)); err != nil {
+		t.Fatalf("AuthSave extraEdited credential: %v", err)
 	}
 
 	updated, autoDisabled, err := sched.handleAuthFailure(
@@ -1927,29 +1925,50 @@ func TestHandleAuthFailureReloadsLatestCredentialAndPreservesConcurrentEdits(t *
 	if updated.ConsecutiveAuthFailures != 1 {
 		t.Fatalf("updated failures=%d, want 1", updated.ConsecutiveAuthFailures)
 	}
-	if updated.AccessToken != "rotated-access" || updated.RefreshToken != "rotated-refresh" {
-		t.Fatalf("stale snapshot clobbered rotated tokens: access=%q refresh=%q", updated.AccessToken, updated.RefreshToken)
-	}
 	if updated.Extra["proxy_url"] != "http://127.0.0.1:8080" || updated.Extra["prefix"] != "team-" {
 		t.Fatalf("stale snapshot clobbered Extra: %#v", updated.Extra)
 	}
 
-	resp, err := authHost.AuthGet(context.Background(), "idx-cn-stale")
+	// 2. Concurrent token rotation (newer generation committed by host/re-login):
+	// handleAuthFailure on the stale snapshot MUST skip mutation (0 AuthSave, 0 penalty).
+	rotated := extraEdited.Clone()
+	rotated.AccessToken = "rotated-access"
+	rotated.RefreshToken = "rotated-refresh"
+	rotated.ConsecutiveAuthFailures = 0
+	rawRot, err := authstore.Marshal(rotated)
 	if err != nil {
-		t.Fatalf("AuthGet persisted: %v", err)
+		t.Fatalf("marshal rotated credential: %v", err)
 	}
-	persisted, handled, err := authstore.Parse(resp.JSON, region.ProviderCN)
-	if err != nil || !handled {
-		t.Fatalf("Parse persisted: handled=%v err=%v", handled, err)
+	if _, err := authHost.AuthSave(context.Background(), acct.FileName, json.RawMessage(rawRot)); err != nil {
+		t.Fatalf("AuthSave rotated credential: %v", err)
 	}
-	if persisted.AccessToken != "rotated-access" || persisted.RefreshToken != "rotated-refresh" {
-		t.Fatalf("persisted tokens regressed: access=%q refresh=%q", persisted.AccessToken, persisted.RefreshToken)
+	savesBefore := len(authHost.savedCalls())
+
+	updated2, autoDisabled2, err := sched.handleAuthFailure(
+		context.Background(),
+		config.Default(),
+		acct,
+		acct.Cred,
+		RefreshErrorAuthRejected,
+		errors.New("HTTP 401 auth rejected"),
+	)
+	if err != nil {
+		t.Fatalf("handleAuthFailure on rotated cred error: %v", err)
 	}
-	if persisted.ConsecutiveAuthFailures != 1 {
-		t.Fatalf("persisted failures=%d, want 1", persisted.ConsecutiveAuthFailures)
+	if autoDisabled2 {
+		t.Fatal("stale failure must never auto-disable rotated generation")
 	}
-	if persisted.Extra["proxy_url"] != "http://127.0.0.1:8080" {
-		t.Fatalf("persisted Extra lost proxy_url: %#v", persisted.Extra)
+	if len(authHost.savedCalls()) != savesBefore {
+		t.Fatalf("stale failure must not call AuthSave on rotated generation: before=%d after=%d", savesBefore, len(authHost.savedCalls()))
+	}
+	if updated2.ConsecutiveAuthFailures != 0 {
+		t.Fatalf("rotated generation failures = %d, want 0", updated2.ConsecutiveAuthFailures)
+	}
+	if updated2.AccessToken != "rotated-access" || updated2.RefreshToken != "rotated-refresh" {
+		t.Fatalf("rotated tokens regressed: access=%q refresh=%q", updated2.AccessToken, updated2.RefreshToken)
+	}
+	if updated2.Extra["proxy_url"] != "http://127.0.0.1:8080" {
+		t.Fatalf("rotated Extra lost proxy_url: %#v", updated2.Extra)
 	}
 }
 
@@ -2073,8 +2092,10 @@ func TestKeepaliveRefreshDoesNotRegressNewerConcurrentToken(t *testing.T) {
 	if persisted.LastRefreshAt != now.Add(10*time.Minute).Unix() {
 		t.Fatalf("newer LastRefreshAt regressed: got %d", persisted.LastRefreshAt)
 	}
-	if persisted.ConsecutiveAuthFailures != 0 || persisted.Disabled || persisted.DisabledReason != "" {
-		t.Fatalf("successful refresh did not clear failure state: failures=%d disabled=%v reason=%q",
+	// Strict generation isolation (P1-6): discarding a stale refresh result MUST NOT
+	// overwrite or clear the newer generation's failure/disable/revocation state.
+	if persisted.ConsecutiveAuthFailures != 2 || !persisted.Disabled || persisted.DisabledReason != "stale failure" {
+		t.Fatalf("stale refresh clobbered newer generation failure state: failures=%d disabled=%v reason=%q",
 			persisted.ConsecutiveAuthFailures, persisted.Disabled, persisted.DisabledReason)
 	}
 }

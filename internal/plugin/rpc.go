@@ -168,6 +168,7 @@ func New(hostClient *hostclient.Client) *Runtime {
 	cfgFn := rt.Config
 
 	rt.oauth = oauth.New(hostClient, hostClient, cfgFn)
+	rt.oauth.SetRevocationPersister(oauth.NewAuthHostRevocationPersister(hostClient, hostClient))
 	rt.models = models.New(hostClient, hostClient, cfgFn)
 	rt.executor = executor.New(hostClient, hostClient, modelResolverAdapter{catalog: rt.models}, hostClient, cfgFn)
 	rt.quota = quota.New(hostClient, hostClient, cfgFn)
@@ -612,7 +613,11 @@ type modelResolverAdapter struct {
 }
 
 func (a modelResolverAdapter) ResolveForRegion(reg region.Region, requestedModel string) (executor.ModelResolution, error) {
-	resolved, err := a.catalog.ResolveForRegion(reg, requestedModel)
+	return a.ResolveForRegionAndProfile(reg, "", requestedModel)
+}
+
+func (a modelResolverAdapter) ResolveForRegionAndProfile(reg region.Region, cnProfile, requestedModel string) (executor.ModelResolution, error) {
+	resolved, err := a.catalog.ResolveForRegionAndProfile(reg, cnProfile, requestedModel)
 	if err != nil {
 		return executor.ModelResolution{}, err
 	}
@@ -681,14 +686,11 @@ func classifyOAuthRefreshError(err error) scheduler.RefreshErrorKind {
 	if errors.As(err, &rl) {
 		return scheduler.RefreshErrorRateLimit
 	}
-	if errors.Is(err, oauth.ErrRefreshUncertain) {
+	if errors.Is(err, oauth.ErrRefreshUncertain) || errors.Is(err, oauth.ErrAuthRejected) {
 		return scheduler.RefreshErrorOther
 	}
 	if errors.Is(err, oauth.ErrSessionDead) {
 		return scheduler.RefreshErrorSessionDead
-	}
-	if errors.Is(err, oauth.ErrAuthRejected) {
-		return scheduler.RefreshErrorAuthRejected
 	}
 	return scheduler.ClassifyRefreshError(err)
 }
@@ -726,20 +728,23 @@ func (b *managementBackendAdapter) Status(ctx context.Context) management.Status
 	}
 
 	return management.StatusView{
-		PluginID:            b.rt.management.PluginID(),
-		Version:             Version,
-		SchedulerRunning:    snap.Running,
-		SchedulerEnabled:    cfg.SchedulerEnabled,
-		ExperimentalEnabled: cfg.ExperimentalActivityTasksEnabled,
-		CNModelPrefix:       cfg.CNModelPrefix,
-		GlobalModelPrefix:   cfg.GlobalModelPrefix,
-		RandomDelayMinutes:  cfg.RandomDelayMinutes,
-		AccountDelayMinSec:  cfg.AccountDelayMinSeconds,
-		AccountDelayMaxSec:  cfg.AccountDelayMaxSeconds,
-		AccountsCN:          cnCount,
-		AccountsGlobal:      globalCount,
-		NextRuns:            nextRuns,
-		LastRuns:            lastRuns,
+		PluginID:                b.rt.management.PluginID(),
+		Version:                 Version,
+		SchedulerRunning:        snap.Running,
+		SchedulerEnabled:        cfg.SchedulerEnabled,
+		ExperimentalEnabled:     cfg.ExperimentalActivityTasksEnabled,
+		CNProfile:               cfg.CNProfile,
+		KeepaliveEnabled:        cfg.KeepaliveEnabled,
+		ProactiveRefreshEnabled: cfg.ProactiveRefreshEnabled,
+		CNModelPrefix:           cfg.CNModelPrefix,
+		GlobalModelPrefix:       cfg.GlobalModelPrefix,
+		RandomDelayMinutes:      cfg.RandomDelayMinutes,
+		AccountDelayMinSec:      cfg.AccountDelayMinSeconds,
+		AccountDelayMaxSec:      cfg.AccountDelayMaxSeconds,
+		AccountsCN:              cnCount,
+		AccountsGlobal:          globalCount,
+		NextRuns:                nextRuns,
+		LastRuns:                lastRuns,
 	}
 }
 
@@ -805,6 +810,8 @@ func toManagementAccountView(s scheduler.AccountSnapshot) management.AccountView
 		DisabledReason:          s.DisabledReason,
 		DisabledBy:              s.DisabledBy,
 		IsEnterprise:            s.IsEnterprise,
+		CNProfile:               s.CNProfile,
+		SessionRevoked:          s.SessionRevoked,
 		SkipTasks:               s.SkipTasks,
 		ExpiresAt:               s.ExpiresAt,
 		LastRefreshAt:           s.LastRefreshAt,

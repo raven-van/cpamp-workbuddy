@@ -310,3 +310,20 @@ func TestConfigFieldsSecretMaskingHygiene(t *testing.T) {
 		}
 	}
 }
+
+func TestParseNormalizesClientVersion(t *testing.T) {
+	cfg, err := Parse([]byte(`{"client_version":"  2.5.0-beta  "}`))
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	if cfg.ClientVersion != "2.5.0-beta" {
+		t.Fatalf("ClientVersion = %q, want 2.5.0-beta", cfg.ClientVersion)
+	}
+	cfgBlank, err := Parse([]byte(`{"client_version":"   "}`))
+	if err != nil {
+		t.Fatalf("Parse blank error: %v", err)
+	}
+	if cfgBlank.ClientVersion != region.DefaultClientVersion {
+		t.Fatalf("blank ClientVersion = %q, want %q", cfgBlank.ClientVersion, region.DefaultClientVersion)
+	}
+}

@@ -110,8 +110,9 @@ func TestMutateCredentialAbortsOnAuthGetAndParseError(t *testing.T) {
 	// 1. AuthGet failure -> must abort with error and 0 AuthSave calls.
 	hostErr := &failingAuthGetHost{fakeAuthHost: base, getErr: errors.New("disk IO timeout")}
 	sched1 := New(hostErr, &fakeHTTPClient{}, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
-	if _, err := sched1.mutateCredential(context.Background(), acct, func(latest *authstore.Credential) {
+	if _, err := sched1.mutateCredential(context.Background(), acct, func(latest *authstore.Credential) bool {
 		latest.ConsecutiveAuthFailures = 99
+		return true
 	}); err == nil {
 		t.Fatal("expected mutateCredential error on AuthGet failure")
 	}
@@ -122,8 +123,9 @@ func TestMutateCredentialAbortsOnAuthGetAndParseError(t *testing.T) {
 	// 2. Corrupt JSON on disk -> must abort with error and 0 AuthSave calls.
 	hostCorrupt := &failingAuthGetHost{fakeAuthHost: base, corruptRaw: []byte(`{corrupt json`)}
 	sched2 := New(hostCorrupt, &fakeHTTPClient{}, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
-	if _, err := sched2.mutateCredential(context.Background(), acct, func(latest *authstore.Credential) {
+	if _, err := sched2.mutateCredential(context.Background(), acct, func(latest *authstore.Credential) bool {
 		latest.ConsecutiveAuthFailures = 99
+		return true
 	}); err == nil {
 		t.Fatal("expected mutateCredential error on corrupt JSON")
 	}

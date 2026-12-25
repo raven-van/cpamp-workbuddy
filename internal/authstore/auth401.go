@@ -89,12 +89,16 @@ func ClassifyChallenge(headers http.Header) ChallengeKind {
 func ClassifyAuth401(status int, headers http.Header, body []byte, upstreamCode string) Auth401Classification {
 	challenge := ClassifyChallenge(headers)
 	code := normalizeDigits(upstreamCode)
-	decodedJSON := false
 	if code == "" && len(body) > 0 {
-		code, decodedJSON = extractJSONCode(body)
-	} else if len(body) > 0 {
-		trimmed := strings.TrimSpace(string(body))
-		decodedJSON = strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed))
+		code, _ = extractJSONCode(body)
+	}
+
+	if status >= http.StatusInternalServerError {
+		return Auth401Classification{
+			Kind:         Auth401None,
+			Challenge:    challenge,
+			UpstreamCode: code,
+		}
 	}
 
 	if status >= 200 && status < 300 && code == "0" {
@@ -109,13 +113,16 @@ func ClassifyAuth401(status int, headers http.Header, body []byte, upstreamCode 
 		code = ""
 	}
 
+	// Non-JSON responses must never be classified as SessionRevoked from a bare
+	// numeric "12153" substring (e.g. gateway/proxy error pages); require either
+	// a structured JSON code 12153, an explicit revocation phrase, or a
+	// WWW-Authenticate "session has been revoked" challenge.
 	lowerBody := strings.ToLower(string(body))
 	isRevoked := code == "12153" ||
 		challenge == ChallengeSessionRevoked ||
 		strings.Contains(lowerBody, "invalid_grant") ||
 		strings.Contains(lowerBody, "refresh token revoked") ||
-		strings.Contains(lowerBody, "offline user session not found") ||
-		(!decodedJSON && containsStandaloneToken(lowerBody, "12153"))
+		strings.Contains(lowerBody, "offline user session not found")
 
 	if isRevoked {
 		return Auth401Classification{
@@ -124,7 +131,6 @@ func ClassifyAuth401(status int, headers http.Header, body []byte, upstreamCode 
 			UpstreamCode: code,
 		}
 	}
-
 	if status != http.StatusUnauthorized {
 		return Auth401Classification{
 			Kind:         Auth401None,
@@ -278,28 +284,4 @@ func normalizeDigits(raw string) string {
 		}
 	}
 	return b.String()
-}
-
-func containsStandaloneToken(text, token string) bool {
-	if token == "" || text == "" {
-		return false
-	}
-	isAlnum := func(b byte) bool {
-		return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-	}
-	for offset := 0; offset < len(text); {
-		idx := strings.Index(text[offset:], token)
-		if idx < 0 {
-			return false
-		}
-		start := offset + idx
-		end := start + len(token)
-		beforeOK := start == 0 || !isAlnum(text[start-1])
-		afterOK := end >= len(text) || !isAlnum(text[end])
-		if beforeOK && afterOK {
-			return true
-		}
-		offset = start + 1
-	}
-	return false
 }

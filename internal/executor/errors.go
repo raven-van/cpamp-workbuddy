@@ -265,6 +265,67 @@ func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 	lowerMsg := strings.ToLower(msg)
 	lowerRaw := strings.ToLower(string(rawBody))
 
+	// HTTP 401 strict whitelist boundary:
+	// Only exact structured JSON business codes 11128 / 14018 / 6004 keep their
+	// specific classification/retry/fallback semantics, and EVERY 401 ABI error
+	// emits a fixed secret-free message (never raw body or free-form upstream msg).
+	// Free-text keywords such as "quota exceeded", "official client", or
+	// "frequency limit" on an HTTP 401 never override 3-state 401 classification.
+	if status == http.StatusUnauthorized {
+		if body.isJSON {
+			switch code {
+			case "11128":
+				return &pluginabi.Error{
+					Code:       "channel_check_failed",
+					Message:    "workbuddy channel verification failed (code 11128)",
+					HTTPStatus: http.StatusBadGateway,
+					Retryable:  true,
+				}, true
+			case "14018":
+				return &pluginabi.Error{
+					Code:              pluginabi.ErrorCodeCredentialQuota,
+					Message:           "workbuddy credential quota exhausted (code 14018)",
+					HTTPStatus:        http.StatusTooManyRequests,
+					CredentialScoped:  true,
+					Retryable:         true,
+					RetryAfterSeconds: parseRetryAfter(headers, msg, rawBody),
+				}, false
+			case "6004":
+				return &pluginabi.Error{
+					Code:              pluginabi.ErrorCodeTransientRateLimit,
+					Message:           "workbuddy upstream rate limited (code 6004)",
+					HTTPStatus:        http.StatusTooManyRequests,
+					CredentialScoped:  false,
+					Retryable:         true,
+					RetryAfterSeconds: parseRetryAfter(headers, msg, rawBody),
+				}, false
+			}
+		}
+		cls := authstore.ClassifyAuth401(status, headers, rawBody, code)
+		switch cls.Kind {
+		case authstore.Auth401SessionRevoked:
+			return &pluginabi.Error{
+				Code:             "authentication_error",
+				Message:          "workbuddy session revoked; re-login required",
+				HTTPStatus:       http.StatusUnauthorized,
+				CredentialScoped: true,
+			}, false
+		case authstore.Auth401GatewayHTML:
+			return &pluginabi.Error{
+				Code:             pluginabi.ErrorCodeRequestScoped,
+				Message:          "workbuddy upstream edge gateway rejected request",
+				HTTPStatus:       http.StatusUnauthorized,
+				CredentialScoped: false,
+			}, false
+		default: // authstore.Auth401TokenRejected
+			return &pluginabi.Error{
+				Code:             "authentication_error",
+				Message:          "workbuddy access token rejected",
+				HTTPStatus:       http.StatusUnauthorized,
+				CredentialScoped: true,
+			}, false
+		}
+	}
 	// 11102 / service info not found on 400/404 -> model not found (404).
 	if (code == "11102" || containsAny(lowerMsg, "service info not found") || containsAny(lowerRaw, "service info not found")) &&
 		(status == 400 || status == 404) {
@@ -349,31 +410,33 @@ func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 		}, false
 	}
 
-	// 3-state 401 / 12153 auth classification (always after 14018/6004/11128 priority branches).
+	// Non-401 (and < 500) 12153 / explicit session-revoked auth classification.
 	// Fixed secret-free ABI messages: never copy raw upstream bodies or WWW-Authenticate headers.
-	if cls := authstore.ClassifyAuth401(status, headers, rawBody, code); cls.Kind != authstore.Auth401None {
-		switch cls.Kind {
-		case authstore.Auth401SessionRevoked:
-			return &pluginabi.Error{
-				Code:             "authentication_error",
-				Message:          "workbuddy session revoked; re-login required",
-				HTTPStatus:       http.StatusUnauthorized,
-				CredentialScoped: true,
-			}, false
-		case authstore.Auth401GatewayHTML:
-			return &pluginabi.Error{
-				Code:             pluginabi.ErrorCodeRequestScoped,
-				Message:          "workbuddy upstream edge gateway rejected request",
-				HTTPStatus:       http.StatusUnauthorized,
-				CredentialScoped: false,
-			}, false
-		default: // authstore.Auth401TokenRejected
-			return &pluginabi.Error{
-				Code:             "authentication_error",
-				Message:          "workbuddy access token rejected",
-				HTTPStatus:       http.StatusUnauthorized,
-				CredentialScoped: true,
-			}, false
+	if status < http.StatusInternalServerError {
+		if cls := authstore.ClassifyAuth401(status, headers, rawBody, code); cls.Kind != authstore.Auth401None {
+			switch cls.Kind {
+			case authstore.Auth401SessionRevoked:
+				return &pluginabi.Error{
+					Code:             "authentication_error",
+					Message:          "workbuddy session revoked; re-login required",
+					HTTPStatus:       http.StatusUnauthorized,
+					CredentialScoped: true,
+				}, false
+			case authstore.Auth401GatewayHTML:
+				return &pluginabi.Error{
+					Code:             pluginabi.ErrorCodeRequestScoped,
+					Message:          "workbuddy upstream edge gateway rejected request",
+					HTTPStatus:       http.StatusUnauthorized,
+					CredentialScoped: false,
+				}, false
+			default: // authstore.Auth401TokenRejected
+				return &pluginabi.Error{
+					Code:             "authentication_error",
+					Message:          "workbuddy access token rejected",
+					HTTPStatus:       http.StatusUnauthorized,
+					CredentialScoped: true,
+				}, false
+			}
 		}
 	}
 

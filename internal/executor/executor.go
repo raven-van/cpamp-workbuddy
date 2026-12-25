@@ -36,6 +36,11 @@ type ModelResolver interface {
 	ResolveForRegion(reg region.Region, requestedModel string) (ModelResolution, error)
 }
 
+// profileModelResolver optionally narrows model resolution to a specific CN profile.
+type profileModelResolver interface {
+	ResolveForRegionAndProfile(reg region.Region, cnProfile, requestedModel string) (ModelResolution, error)
+}
+
 // StreamStartResult is the synchronous result returned by ExecuteStream when
 // the upstream accepted the stream (or immediately on pre-stream failure).
 type StreamStartResult struct {
@@ -234,7 +239,12 @@ func (e *Executor) regionFence(req pluginapi.ExecutorRequest) (region.Region, au
 	if e.resolver == nil {
 		return "", authstore.Credential{}, ModelResolution{}, modelNotFoundErr("model resolver unavailable")
 	}
-	resolved, err := e.resolver.ResolveForRegion(provRegion, req.Model)
+	var resolved ModelResolution
+	if pr, ok := e.resolver.(profileModelResolver); ok {
+		resolved, err = pr.ResolveForRegionAndProfile(provRegion, cred.EffectiveCNProfile(), req.Model)
+	} else {
+		resolved, err = e.resolver.ResolveForRegion(provRegion, req.Model)
+	}
 	if err != nil {
 		return "", authstore.Credential{}, ModelResolution{}, modelNotFoundErr(err.Error())
 	}
@@ -637,7 +647,7 @@ func (e *Executor) HttpRequest(ctx context.Context, req pluginapi.ExecutorHTTPRe
 	if cred.RegionEnum() != provRegion {
 		return pluginapi.ExecutorHTTPResponse{}, modelNotFoundErr("credential region does not match auth provider")
 	}
-	ep := e.cfg().Endpoints(provRegion)
+	ep := e.cfg().EndpointsForProfile(provRegion, cred.EffectiveCNProfile())
 	if !urlAllowedForEndpoints(req.URL, ep.ChatBase, ep.BillingBase) {
 		return pluginapi.ExecutorHTTPResponse{}, &pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,

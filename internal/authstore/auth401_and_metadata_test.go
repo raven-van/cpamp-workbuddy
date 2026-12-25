@@ -1,9 +1,12 @@
 package authstore
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -114,21 +117,31 @@ func TestToAuthDataSingleSourceAndMergedStorageLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ToAuthData(refresh) error: %v", err)
 	}
+	for _, cleared := range []string{"nickname", "domain", "enterprise_id", "last_refresh_at"} {
+		val, exists := ad2.Metadata[cleared]
+		if !exists {
+			t.Fatalf("managed key %q must be explicitly emitted as empty in Metadata to prevent CPA merge resurrection: %+v", cleared, ad2.Metadata)
+		}
+		if val != "" {
+			t.Fatalf("cleared key %q in Metadata = %#v, want empty string", cleared, val)
+		}
+	}
+	for _, tokenPayloadCleared := range []string{"last_refresh", "refresh_expires_at"} {
+		if _, exists := ad2.Metadata[tokenPayloadCleared]; exists {
+			t.Fatalf("cleared token payload key %q must not appear in Metadata: %+v", tokenPayloadCleared, ad2.Metadata)
+		}
+	}
+	// StorageJSON itself keeps cleared optional fields omitted.
+	var rawStorage2 map[string]any
+	if err := json.Unmarshal(ad2.StorageJSON, &rawStorage2); err != nil {
+		t.Fatalf("unmarshal storage2: %v", err)
+	}
 	for _, cleared := range []string{"nickname", "domain", "enterprise_id", "last_refresh_at", "last_refresh", "refresh_expires_at"} {
-		if _, exists := ad2.Metadata[cleared]; exists {
-			t.Fatalf("cleared key %q must not appear in Metadata: %+v", cleared, ad2.Metadata)
+		if _, exists := rawStorage2[cleared]; exists {
+			t.Fatalf("cleared key %q must be omitted from StorageJSON: %+v", cleared, rawStorage2)
 		}
 	}
 	disk2 := simulateCPAMergedStorageJSON(t, ad2.StorageJSON, ad2.Metadata)
-	var rawDisk2 map[string]any
-	if err := json.Unmarshal(disk2, &rawDisk2); err != nil {
-		t.Fatalf("unmarshal disk2: %v", err)
-	}
-	for _, cleared := range []string{"nickname", "domain", "enterprise_id", "last_refresh_at", "last_refresh", "refresh_expires_at"} {
-		if _, exists := rawDisk2[cleared]; exists {
-			t.Fatalf("cleared key %q resurrected in merged disk JSON: %+v", cleared, rawDisk2)
-		}
-	}
 	reloaded2, handled, err := Parse(disk2, region.ProviderCN)
 	if err != nil || !handled {
 		t.Fatalf("Parse(disk2) err=%v handled=%v", err, handled)
@@ -324,5 +337,286 @@ func TestClassifyAuth401AndWhitelistDiagnostics(t *testing.T) {
 	}
 	if fields["uid_masked"] != "s***4" {
 		t.Fatalf("uid_masked = %v, want s***4", fields["uid_masked"])
+	}
+}
+
+func simulateCPAParseTimeValue(v any) (time.Time, bool) {
+	switch val := v.(type) {
+	case string:
+		s := strings.TrimSpace(val)
+		if s == "" {
+			return time.Time{}, false
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			if n == 0 {
+				return time.Time{}, true
+			}
+			return time.Unix(n, 0).UTC(), true
+		}
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			return t, true
+		}
+		return time.Time{}, false
+	case int64:
+		if val == 0 {
+			return time.Time{}, true
+		}
+		return time.Unix(val, 0).UTC(), true
+	case int:
+		if val == 0 {
+			return time.Time{}, true
+		}
+		return time.Unix(int64(val), 0).UTC(), true
+	case float64:
+		if val == 0 {
+			return time.Time{}, true
+		}
+		return time.Unix(int64(val), 0).UTC(), true
+	default:
+		return time.Time{}, false
+	}
+}
+
+func simulateCPAExpirationFromMap(meta map[string]any) (time.Time, bool) {
+	for _, key := range []string{"expired", "expire", "expires_at", "expiresAt", "expiry", "expires"} {
+		if v, ok := meta[key]; ok {
+			if ts, ok1 := simulateCPAParseTimeValue(v); ok1 {
+				return ts, true
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
+func simulateCPAMergeExistingAuthMetadata(targetMeta map[string]any, existingRaw []byte) map[string]any {
+	var existing map[string]any
+	if err := json.Unmarshal(existingRaw, &existing); err != nil {
+		return targetMeta
+	}
+	tokenPayloadKeys := map[string]bool{
+		"access_token": true, "refresh_token": true, "id_token": true, "session_id": true,
+		"expired": true, "last_refresh": true, "expires_in": true, "timestamp": true,
+		"refresh_expires_at": true, "token_type": true, "user_code": true,
+		"verification_uri": true, "verification_uri_complete": true, "dpop": true,
+	}
+	merged := make(map[string]any, len(targetMeta)+len(existing))
+	for k, v := range targetMeta {
+		merged[k] = v
+	}
+	for k, v := range existing {
+		if tokenPayloadKeys[strings.ToLower(strings.TrimSpace(k))] {
+			continue
+		}
+		if _, exists := merged[k]; !exists {
+			merged[k] = v
+		}
+	}
+	return merged
+}
+
+func TestToAuthDataOpaqueAccessTokenOmitsNumericZeroExpiresAt(t *testing.T) {
+	cred := Credential{
+		Type:         region.ProviderCN,
+		Realm:        string(region.RegionCN),
+		UID:          "uid-opaque-at",
+		AccessToken:  "opaque-token-without-jwt-dots",
+		RefreshToken: "rt-opaque-1",
+		ExpiresAt:    0,
+		CNProfile:    region.CNProfileDesktop,
+	}
+	ad, err := cred.ToAuthData(region.ProviderCN, time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("ToAuthData error: %v", err)
+	}
+	if v, ok := ad.Metadata["expires_at"]; ok {
+		switch v.(type) {
+		case int, int64, float64:
+			t.Fatalf("Metadata[expires_at] must never be numeric 0 for unknown expiry, got %#v", v)
+		}
+	}
+	var rawStorage map[string]any
+	if err := json.Unmarshal(ad.StorageJSON, &rawStorage); err != nil {
+		t.Fatalf("unmarshal StorageJSON: %v", err)
+	}
+	if _, exists := rawStorage["expires_at"]; exists {
+		t.Fatalf("StorageJSON must omit expires_at when unknown, got %+v", rawStorage)
+	}
+	if ts, ok := simulateCPAExpirationFromMap(ad.Metadata); ok {
+		t.Fatalf("CPA expirationFromMap returned (%v, ok=true), want ok=false so HasValidAccessToken stays true", ts)
+	}
+}
+
+func TestCPAReLoginMergeClearsEnterpriseAndRevokedPreservesProxyURL(t *testing.T) {
+	// Existing enterprise CN auth file on disk with revoked marker, expired timestamp,
+	// auto-disable state, and user-configured proxy_url.
+	oldFile := map[string]any{
+		"type":                      region.ProviderCN,
+		"realm":                     string(region.RegionCN),
+		"uid":                       "uid-relogin-merge",
+		"access_token":              "old-ent-at",
+		"refresh_token":             "old-ent-rt",
+		"expires_at":                int64(1700000001),
+		"enterprise_id":             "ent-legacy-99",
+		"domain":                    "ent.example.com",
+		"cn_profile":                region.CNProfileLegacy,
+		"revoked_rt_fp":             TokenFingerprint("old-ent-rt"),
+		"session_revoked_at":        int64(1700000000),
+		"disabled":                  true,
+		"disabled_by":               DisabledBySchedulerAuth,
+		"disabled_reason":           "auto-disabled",
+		"consecutive_auth_failures": 3,
+		"proxy_url":                 "http://127.0.0.1:7890",
+		"custom_note":               "keep-user-meta",
+	}
+	oldRaw, err := json.Marshal(oldFile)
+	if err != nil {
+		t.Fatalf("marshal oldFile: %v", err)
+	}
+
+	// Re-login as personal CN desktop account with opaque AT (ExpiresAt == 0).
+	newCred := Credential{
+		Type:         region.ProviderCN,
+		Realm:        string(region.RegionCN),
+		UID:          "uid-relogin-merge",
+		AccessToken:  "new-desktop-opaque-at",
+		RefreshToken: "new-desktop-rt",
+		ExpiresAt:    0,
+		Domain:       "www.workbuddy.cn",
+		EnterpriseID: "",
+		CNProfile:    region.CNProfileDesktop,
+	}
+	ad, err := newCred.ToAuthData(region.ProviderCN, time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("ToAuthData error: %v", err)
+	}
+
+	// Simulate CPA's MergeExistingAuthMetadata + mergedStorageJSON pipeline.
+	mergedMeta := simulateCPAMergeExistingAuthMetadata(ad.Metadata, oldRaw)
+	if ts, ok := simulateCPAExpirationFromMap(mergedMeta); ok {
+		t.Fatalf("re-login with opaque AT resurrected old expired expires_at=%v", ts)
+	}
+	diskBytes := simulateCPAMergedStorageJSON(t, ad.StorageJSON, mergedMeta)
+	reloaded, handled, err := Parse(diskBytes, region.ProviderCN)
+	if err != nil || !handled {
+		t.Fatalf("Parse(diskBytes) err=%v handled=%v", err, handled)
+	}
+	if reloaded.EnterpriseID != "" {
+		t.Fatalf("old enterprise_id resurrected: %q", reloaded.EnterpriseID)
+	}
+	if reloaded.Domain != "www.workbuddy.cn" {
+		t.Fatalf("domain = %q, want www.workbuddy.cn", reloaded.Domain)
+	}
+	if reloaded.CNProfile != region.CNProfileDesktop {
+		t.Fatalf("cn_profile = %q, want desktop", reloaded.CNProfile)
+	}
+	if reloaded.RevokedRTFingerprint != "" || reloaded.SessionRevokedAt != 0 || reloaded.IsRevokedForCurrentRT() {
+		t.Fatalf("old revocation state resurrected: fp=%q at=%d", reloaded.RevokedRTFingerprint, reloaded.SessionRevokedAt)
+	}
+	if reloaded.ExpiresAt != 0 {
+		t.Fatalf("old expired expires_at resurrected: %d", reloaded.ExpiresAt)
+	}
+	if reloaded.Disabled || reloaded.DisabledBy != "" || reloaded.DisabledReason != "" || reloaded.ConsecutiveAuthFailures != 0 {
+		t.Fatalf("old disabled/failure state resurrected: %+v", reloaded)
+	}
+	if reloaded.Extra["proxy_url"] != "http://127.0.0.1:7890" || reloaded.Extra["custom_note"] != "keep-user-meta" {
+		t.Fatalf("user custom metadata lost during re-login merge: %+v", reloaded.Extra)
+	}
+}
+
+func TestRefreshFlightDoContextCancellationAndDeepClone(t *testing.T) {
+	flight := NewRefreshFlight()
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	leaderDone := make(chan Credential, 1)
+	go func() {
+		c, err := flight.DoContext(context.Background(), "cn:uid:fp1", func() (Credential, error) {
+			close(started)
+			<-release
+			return Credential{
+				UID:          "uid",
+				AccessToken:  "at-1",
+				RefreshToken: "rt-1",
+				Extra: map[string]any{
+					"nested": map[string]any{"k": "orig"},
+					"list":   []any{"orig-item"},
+				},
+			}, nil
+		})
+		if err != nil {
+			t.Errorf("leader error: %v", err)
+		}
+		leaderDone <- c
+	}()
+	<-started
+
+	// Waiter 1 cancels its ctx and must unblock immediately before leader finishes.
+	waitCtx, cancel := context.WithCancel(context.Background())
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, err := flight.DoContext(waitCtx, "cn:uid:fp1", func() (Credential, error) {
+			t.Error("waiter must not execute fn")
+			return Credential{}, nil
+		})
+		cancelDone <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-cancelDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled waiter err = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled waiter blocked waiting for leader")
+	}
+
+	// Waiter 2 stays attached and receives a deep-cloned Extra.
+	waiter2Done := make(chan Credential, 1)
+	go func() {
+		c, err := flight.DoContext(context.Background(), "cn:uid:fp1", func() (Credential, error) {
+			t.Error("waiter2 must not execute fn")
+			return Credential{}, nil
+		})
+		if err != nil {
+			t.Errorf("waiter2 error: %v", err)
+		}
+		waiter2Done <- c
+	}()
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+
+	c1 := <-leaderDone
+	c2 := <-waiter2Done
+	c1.Extra["nested"].(map[string]any)["k"] = "mutated"
+	c1.Extra["list"].([]any)[0] = "mutated-item"
+	if c2.Extra["nested"].(map[string]any)["k"] != "orig" {
+		t.Fatalf("nested Extra map shared between flight callers: %#v", c2.Extra)
+	}
+	if c2.Extra["list"].([]any)[0] != "orig-item" {
+		t.Fatalf("nested Extra slice shared between flight callers: %#v", c2.Extra)
+	}
+}
+
+func TestClassifyAuth401NonJSONBare12153And5xxNotRevoked(t *testing.T) {
+	// Non-JSON plain text containing bare "12153" on 401 -> TokenRejected, NOT SessionRevoked.
+	cls1 := ClassifyAuth401(http.StatusUnauthorized, nil, []byte("proxy error 12153 upstream rejected"), "")
+	if cls1.Kind != Auth401TokenRejected {
+		t.Fatalf("non-JSON bare 12153 on 401 = %s, want %s", cls1.Kind, Auth401TokenRejected)
+	}
+	// 502 gateway text containing "12153" -> Auth401None, NEVER SessionRevoked.
+	cls2 := ClassifyAuth401(http.StatusBadGateway, nil, []byte("502 Bad Gateway ref 12153"), "")
+	if cls2.Kind != Auth401None {
+		t.Fatalf("502 containing 12153 = %s, want %s", cls2.Kind, Auth401None)
+	}
+	// Structured JSON 12153 on 502 -> Auth401None (5xx never permanent revocation).
+	cls3 := ClassifyAuth401(http.StatusBadGateway, nil, []byte(`{"code":12153,"msg":"bad gateway"}`), "")
+	if cls3.Kind != Auth401None {
+		t.Fatalf("502 JSON 12153 = %s, want %s", cls3.Kind, Auth401None)
+	}
+	// Structured JSON 12153 on 401 -> Auth401SessionRevoked.
+	cls4 := ClassifyAuth401(http.StatusUnauthorized, nil, []byte(`{"code":12153,"msg":"session gone"}`), "")
+	if cls4.Kind != Auth401SessionRevoked {
+		t.Fatalf("401 JSON 12153 = %s, want %s", cls4.Kind, Auth401SessionRevoked)
 	}
 }

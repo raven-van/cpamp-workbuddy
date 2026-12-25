@@ -84,6 +84,8 @@ type AccountView struct {
 	ActivePackages          int                  `json:"active_packages,omitempty"`
 	BalanceUpdatedAt        *time.Time           `json:"balance_updated_at,omitempty"`
 	IsEnterprise            bool                 `json:"is_enterprise,omitempty"`
+	CNProfile               string               `json:"cn_profile,omitempty"`
+	SessionRevoked          bool                 `json:"session_revoked,omitempty"`
 	DisabledBy              string               `json:"disabled_by,omitempty"`
 	LastRefreshAt           int64                `json:"last_refresh_at,omitempty"`
 	ExpiringSoon            float64              `json:"expiring_soon,omitempty"`
@@ -141,20 +143,23 @@ type TaskHistoryItem struct {
 // StatusView summarizes plugin, scheduler, and config state for the status
 // endpoint.
 type StatusView struct {
-	PluginID            string                      `json:"plugin_id"`
-	Version             string                      `json:"version"`
-	SchedulerRunning    bool                        `json:"scheduler_running"`
-	SchedulerEnabled    bool                        `json:"scheduler_enabled"`
-	ExperimentalEnabled bool                        `json:"experimental_enabled"`
-	CNModelPrefix       string                      `json:"cn_model_prefix,omitempty"`
-	GlobalModelPrefix   string                      `json:"global_model_prefix,omitempty"`
-	RandomDelayMinutes  int                         `json:"random_delay_minutes"`
-	AccountDelayMinSec  int                         `json:"account_delay_min_seconds"`
-	AccountDelayMaxSec  int                         `json:"account_delay_max_seconds"`
-	AccountsCN          int                         `json:"accounts_cn"`
-	AccountsGlobal      int                         `json:"accounts_global"`
-	NextRuns            map[string]time.Time        `json:"next_runs,omitempty"`
-	LastRuns            map[string]*TaskHistoryItem `json:"last_runs,omitempty"`
+	PluginID                string                      `json:"plugin_id"`
+	Version                 string                      `json:"version"`
+	SchedulerRunning        bool                        `json:"scheduler_running"`
+	SchedulerEnabled        bool                        `json:"scheduler_enabled"`
+	ExperimentalEnabled     bool                        `json:"experimental_enabled"`
+	CNProfile               string                      `json:"cn_profile,omitempty"`
+	KeepaliveEnabled        bool                        `json:"keepalive_enabled"`
+	ProactiveRefreshEnabled bool                        `json:"proactive_refresh_enabled"`
+	CNModelPrefix           string                      `json:"cn_model_prefix,omitempty"`
+	GlobalModelPrefix       string                      `json:"global_model_prefix,omitempty"`
+	RandomDelayMinutes      int                         `json:"random_delay_minutes"`
+	AccountDelayMinSec      int                         `json:"account_delay_min_seconds"`
+	AccountDelayMaxSec      int                         `json:"account_delay_max_seconds"`
+	AccountsCN              int                         `json:"accounts_cn"`
+	AccountsGlobal          int                         `json:"accounts_global"`
+	NextRuns                map[string]time.Time        `json:"next_runs,omitempty"`
+	LastRuns                map[string]*TaskHistoryItem `json:"last_runs,omitempty"`
 }
 
 // Backend supplies runtime state to the management surface. It deliberately
@@ -373,7 +378,7 @@ func (h *Handler) handleTriggerTask(ctx context.Context, task string) (pluginapi
 		case errors.Is(err, ErrSchedulerStopped):
 			return jsonError(http.StatusServiceUnavailable, "scheduler stopped"), nil
 		default:
-			return jsonError(http.StatusInternalServerError, err.Error()), nil
+			return jsonError(http.StatusInternalServerError, "internal server error"), nil
 		}
 	}
 	return jsonResponse(http.StatusOK, item), nil
@@ -541,7 +546,7 @@ func accountActionErrorResponse(err error) pluginapi.ManagementResponse {
 	case errors.Is(err, ErrSchedulerStopped):
 		return jsonError(http.StatusServiceUnavailable, "scheduler stopped")
 	default:
-		return jsonError(http.StatusInternalServerError, err.Error())
+		return jsonError(http.StatusInternalServerError, "internal server error")
 	}
 }
 
