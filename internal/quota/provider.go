@@ -947,6 +947,23 @@ func buildFetchResponse(summary BalanceSummary) pluginapi.QuotaFetchResponse {
 		},
 	}
 
+	if summary.Unlimited {
+		resp.Summary = append(resp.Summary, pluginapi.QuotaMetric{
+			Key:    "credits_used",
+			Label:  "已用积分",
+			Value:  math.Round(summary.Used*100) / 100,
+			Unit:   "积分",
+			Format: "number",
+		})
+	} else {
+		resp.Summary = append(resp.Summary, pluginapi.QuotaMetric{
+			Key:    "credits_remaining",
+			Label:  "剩余积分",
+			Value:  math.Round(summary.Remaining*100) / 100,
+			Unit:   "积分",
+			Format: "number",
+		})
+	}
 	if summary.ExpiringSoon > 0 {
 		resp.Summary = append(resp.Summary, pluginapi.QuotaMetric{
 			Key:    "expiring_7d",
@@ -963,25 +980,6 @@ func buildFetchResponse(summary BalanceSummary) pluginapi.QuotaFetchResponse {
 			Value:  float64(summary.ActivePackages),
 			Format: "number",
 		})
-	}
-	if len(resp.Summary) == 0 {
-		if summary.Unlimited {
-			resp.Summary = append(resp.Summary, pluginapi.QuotaMetric{
-				Key:    "credits_used",
-				Label:  "已用积分",
-				Value:  math.Round(summary.Used*100) / 100,
-				Unit:   "积分",
-				Format: "number",
-			})
-		} else {
-			resp.Summary = append(resp.Summary, pluginapi.QuotaMetric{
-				Key:    "credits_remaining",
-				Label:  "剩余积分",
-				Value:  math.Round(summary.Remaining*100) / 100,
-				Unit:   "积分",
-				Format: "number",
-			})
-		}
 	}
 
 	overview := pluginapi.QuotaBucket{

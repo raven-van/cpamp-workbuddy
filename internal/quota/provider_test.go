@@ -322,15 +322,19 @@ func TestCNPersonalCreditPackages(t *testing.T) {
 	if resp.Subscription.Plan != "WorkBuddy CN" || resp.Subscription.TierID != "cn" || resp.Subscription.TierName != "Base" {
 		t.Errorf("Subscription = %+v", resp.Subscription)
 	}
-	if len(resp.Summary) != 2 {
-		t.Fatalf("Summary len = %d, want 2 (%+v)", len(resp.Summary), resp.Summary)
+	if len(resp.Summary) != 3 {
+		t.Fatalf("Summary len = %d, want 3 (%+v)", len(resp.Summary), resp.Summary)
 	}
-	if resp.Summary[0].Key != "expiring_7d" || resp.Summary[0].Value != 1050 ||
-		resp.Summary[0].Label != "即将过期(7天)" || resp.Summary[0].Unit != "积分" {
-		t.Errorf("expiring_7d = %+v", resp.Summary[0])
+	if resp.Summary[0].Key != "credits_remaining" || resp.Summary[0].Value != 1300 ||
+		resp.Summary[0].Label != "剩余积分" || resp.Summary[0].Unit != "积分" {
+		t.Errorf("credits_remaining = %+v", resp.Summary[0])
 	}
-	if resp.Summary[1].Key != "active_packages" || resp.Summary[1].Value != 4 || resp.Summary[1].Label != "有效套餐包" {
-		t.Errorf("active_packages = %+v", resp.Summary[1])
+	if resp.Summary[1].Key != "expiring_7d" || resp.Summary[1].Value != 1050 ||
+		resp.Summary[1].Label != "即将过期(7天)" || resp.Summary[1].Unit != "积分" {
+		t.Errorf("expiring_7d = %+v", resp.Summary[1])
+	}
+	if resp.Summary[2].Key != "active_packages" || resp.Summary[2].Value != 4 || resp.Summary[2].Label != "有效套餐包" {
+		t.Errorf("active_packages = %+v", resp.Summary[2])
 	}
 	if len(resp.Groups) != 1 {
 		t.Fatalf("Groups len = %d, want 1", len(resp.Groups))
@@ -930,14 +934,18 @@ func TestLocalizedQuotaLabelsBothRegions(t *testing.T) {
 		if resp.Subscription == nil || resp.Subscription.TierName != "免费版" {
 			t.Errorf("%s Subscription = %+v, want TierName 免费版", reg, resp.Subscription)
 		}
-		if len(resp.Summary) != 2 {
-			t.Fatalf("%s Summary = %+v, want 2 metrics", reg, resp.Summary)
+		if len(resp.Summary) != 3 {
+			t.Fatalf("%s Summary = %+v, want 3 metrics", reg, resp.Summary)
 		}
-		if resp.Summary[0].Key != "expiring_7d" || resp.Summary[0].Label != "即将过期(7天)" || resp.Summary[0].Unit != "积分" {
-			t.Errorf("%s expiring metric = %+v", reg, resp.Summary[0])
+		if resp.Summary[0].Key != "credits_remaining" || resp.Summary[0].Value != 150 ||
+			resp.Summary[0].Label != "剩余积分" || resp.Summary[0].Unit != "积分" {
+			t.Errorf("%s remaining metric = %+v", reg, resp.Summary[0])
 		}
-		if resp.Summary[1].Key != "active_packages" || resp.Summary[1].Label != "有效套餐包" {
-			t.Errorf("%s active metric = %+v", reg, resp.Summary[1])
+		if resp.Summary[1].Key != "expiring_7d" || resp.Summary[1].Label != "即将过期(7天)" || resp.Summary[1].Unit != "积分" {
+			t.Errorf("%s expiring metric = %+v", reg, resp.Summary[1])
+		}
+		if resp.Summary[2].Key != "active_packages" || resp.Summary[2].Label != "有效套餐包" {
+			t.Errorf("%s active metric = %+v", reg, resp.Summary[2])
 		}
 		if len(resp.Groups) != 1 {
 			t.Fatalf("%s Groups = %+v, want 1 group", reg, resp.Groups)
