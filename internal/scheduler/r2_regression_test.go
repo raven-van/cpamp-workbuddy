@@ -70,6 +70,7 @@ func TestR2SchedulerGenerationIsolationSaveFailureAndPoolGuard(t *testing.T) {
 		}
 
 		cfg := config.Default()
+		cfg.KeepaliveEnabled = true
 		cfg.AutoDisableOnAuthRejected = true
 		cfg.AuthFailureDisableThreshold = 1
 		sched := New(host, &fakeHTTPClient{}, refresher, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
@@ -145,6 +146,7 @@ func TestR2SchedulerGenerationIsolationSaveFailureAndPoolGuard(t *testing.T) {
 			},
 		}
 		cfg := config.Default()
+		cfg.KeepaliveEnabled = true
 		cfg.AutoDisableOnAuthRejected = true
 		cfg.AuthFailureDisableThreshold = 1
 		sched := New(host, &fakeHTTPClient{}, refresher, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)

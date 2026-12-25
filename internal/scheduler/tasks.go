@@ -1,12 +1,14 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -654,7 +656,9 @@ func (s *Scheduler) isSubdirectoryAuthFile(acct loadedAccount, resp pluginapi.Ho
 	}
 	authDir := s.getHostAuthDir()
 	if authDir == "" {
-		return false
+		// Conservative refusal: an absolute path without an observed host
+		// AuthDir cannot be proven to live in AuthDir root.
+		return true
 	}
 	cleanDir := filepath.Clean(authDir)
 	if !filepath.IsAbs(cleanDir) {
@@ -663,6 +667,26 @@ func (s *Scheduler) isSubdirectoryAuthFile(acct loadedAccount, resp pluginapi.Ho
 		}
 	}
 	return filepath.Clean(filepath.Dir(cleanPath)) != cleanDir
+}
+
+// canSafelyPersistAccount checks via AuthGet + isSubdirectoryAuthFile whether
+// acct can be safely written through host.auth.save before consuming a one-shot
+// refresh token upstream.
+func (s *Scheduler) canSafelyPersistAccount(ctx context.Context, acct loadedAccount) bool {
+	if s == nil || s.authHost == nil {
+		return false
+	}
+	if s.isSubdirectoryAuthFile(acct, pluginapi.HostAuthGetResponse{}) {
+		return false
+	}
+	if strings.TrimSpace(acct.AuthIndex) == "" {
+		return false
+	}
+	resp, err := s.authHost.AuthGet(ctx, acct.AuthIndex)
+	if err != nil {
+		return false
+	}
+	return !s.isSubdirectoryAuthFile(acct, resp)
 }
 
 // mutateCredential serializes credential read-modify-write updates per account.
@@ -827,8 +851,8 @@ func (s *Scheduler) handleAuthFailureMeta(
 			}
 			latest = reloaded
 		}
-		rtFP := authstore.TokenFingerprint(latest.RefreshToken)
-		mem := s.recordMemoryAuthFailure(acct.Key, rtFP, latest.ConsecutiveAuthFailures, kind, now)
+		genFP := authGenerationFingerprint(latest)
+		mem := s.recordMemoryAuthFailure(acct.Key, genFP, latest.ConsecutiveAuthFailures, kind, now)
 		if mem.consecutiveAuthFailures > latest.ConsecutiveAuthFailures {
 			latest.ConsecutiveAuthFailures = mem.consecutiveAuthFailures
 		}
@@ -896,8 +920,18 @@ func (s *Scheduler) handleAuthFailureMeta(
 		autoDisabled = true
 		return true
 	})
+	if errors.Is(saveErr, ErrSubdirectoryAuthReadOnly) {
+		if strings.TrimSpace(updated.AccessToken) == strings.TrimSpace(cred.AccessToken) &&
+			strings.TrimSpace(updated.RefreshToken) == strings.TrimSpace(cred.RefreshToken) {
+			sameGeneration = true
+		}
+	}
 	if sameGeneration {
-		s.recordMemoryAuthFailure(acct.Key, authstore.TokenFingerprint(updated.RefreshToken), max(0, updated.ConsecutiveAuthFailures-1), kind, now)
+		baseDisk := max(0, updated.ConsecutiveAuthFailures-1)
+		if errors.Is(saveErr, ErrSubdirectoryAuthReadOnly) {
+			baseDisk = updated.ConsecutiveAuthFailures
+		}
+		s.recordMemoryAuthFailure(acct.Key, authGenerationFingerprint(updated), baseDisk, kind, now)
 	}
 	if saveErr != nil {
 		autoDisabled = false
@@ -932,11 +966,10 @@ func (s *Scheduler) classifyTaskAuthResponse(
 	label string,
 	reqURL string,
 	resp pluginapi.HTTPResponse,
-	code int,
 ) (status string, errMsg string, matched bool) {
 	codeStr := ""
-	if code > 0 {
-		codeStr = strconv.Itoa(code)
+	if strictCode, ok := authstore.ParseStrictJSONCode(resp.Body); ok && strictCode != 0 {
+		codeStr = strconv.Itoa(strictCode)
 	}
 	cls := authstore.ClassifyAuth401(resp.StatusCode, resp.Headers, resp.Body, codeStr)
 	if cls.Kind == authstore.Auth401None {
@@ -1032,23 +1065,38 @@ func (s *Scheduler) ensureFreshCredential(
 	cfg config.Config,
 	acct loadedAccount,
 	taskLabel string,
+	skipDesktop bool,
 	res *AccountTaskResult,
 ) (loadedAccount, bool) {
-	if !cfg.ProactiveRefreshEnabled || s.refresher == nil {
-		return acct, true
-	}
 	if latest, ok := s.reloadAccountCredential(ctx, acct); ok {
 		acct.Cred = latest
 	}
 	cred := acct.Cred
+	if skipDesktop && acct.Region == region.RegionCN && cred.EffectiveCNProfile() == region.CNProfileDesktop {
+		res.Status = "skipped_unsupported_profile"
+		res.Message = taskLabel + " task is unsupported on cn desktop profile"
+		return acct, false
+	}
 	if s.isSessionRevoked(acct.Key, cred) {
 		res.Status = "skipped_session_revoked"
 		res.Message = "session revoked for current refresh token; re-login required"
 		return acct, false
 	}
+	if !cfg.ProactiveRefreshEnabled || s.refresher == nil {
+		return acct, true
+	}
 	now := s.now()
 	if !cred.NeedsRefresh(now, checkinProactiveRefreshSkew) {
 		return acct, true
+	}
+	if !s.canSafelyPersistAccount(ctx, acct) {
+		s.log(ctx, "warn", "proactive pre-"+taskLabel+" refresh skipped: credential cannot be safely persisted", map[string]any{
+			"account":    acct.Key,
+			"auth_index": acct.AuthIndex,
+		})
+		res.Status = "skipped_readonly_subdir"
+		res.Message = "subdirectory auth file cannot be saved safely via host.auth.save; skipping proactive refresh"
+		return acct, false
 	}
 	refreshed, err := s.refresher.RefreshCredential(ctx, cred)
 	if err != nil {
@@ -1162,7 +1210,7 @@ func (s *Scheduler) runCheckinAccount(
 	}
 
 	var ok bool
-	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "checkin", &res)
+	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "checkin", false, &res)
 	if !ok {
 		return res
 	}
@@ -1212,7 +1260,7 @@ func (s *Scheduler) runCheckinAccount(
 		code, msg := parseAPICodeMessage(resp.Body)
 
 		// Detect auth rejection / dead session first via shared 3-state classifier.
-		if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "checkin", checkinURL, resp, code); matched {
+		if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "checkin", checkinURL, resp); matched {
 			res.Status = authStatus
 			res.Error = authErrMsg
 			return res
@@ -1318,6 +1366,12 @@ func (s *Scheduler) runKeepaliveAccount(
 		}
 	}()
 
+	if !cfg.KeepaliveEnabled {
+		res.Status = "skipped_keepalive_disabled"
+		res.Message = "keepalive is disabled; enable keepalive_enabled to allow plugin-managed refresh"
+		return res
+	}
+
 	// Confirmed session-revoked guard: scheduled keepalive never probes a known
 	// dead RT repeatedly (even if auto-disabled or kept enabled by pool-empty guard).
 	// Only a manual single-account trigger or a new RT (re-login) lifts this skip.
@@ -1361,6 +1415,15 @@ func (s *Scheduler) runKeepaliveAccount(
 				return res
 			}
 		}
+		if !s.canSafelyPersistAccount(ctx, acct) {
+			s.log(ctx, "warn", "keepalive auto-disabled probe skipped: credential cannot be safely persisted", map[string]any{
+				"account":    acct.Key,
+				"auth_index": acct.AuthIndex,
+			})
+			res.Status = "skipped_readonly_subdir"
+			res.Message = "subdirectory auth file cannot be saved safely via host.auth.save; skipping refresh"
+			return res
+		}
 		// Stamp the probe cooldown only once the pacer wait succeeded and the
 		// probe is actually about to run (a cancelled wait must not burn 1h).
 		s.mu.Lock()
@@ -1385,7 +1448,7 @@ func (s *Scheduler) runKeepaliveAccount(
 		if refreshErr != nil {
 			if s.classifyRefreshError(refreshErr) == RefreshErrorSessionDead {
 				now := s.now()
-				s.recordMemoryAuthFailure(acct.Key, authstore.TokenFingerprint(acct.Cred.RefreshToken), acct.Cred.ConsecutiveAuthFailures, RefreshErrorSessionDead, now)
+				s.recordMemoryAuthFailure(acct.Key, authGenerationFingerprint(acct.Cred), acct.Cred.ConsecutiveAuthFailures, RefreshErrorSessionDead, now)
 				if cfg.AutoDisableOnAuthRejected {
 					_, _ = s.mutateCredential(ctx, acct, func(latest *authstore.Credential) bool {
 						if strings.TrimSpace(latest.AccessToken) != strings.TrimSpace(acct.Cred.AccessToken) ||
@@ -1466,6 +1529,15 @@ func (s *Scheduler) runKeepaliveAccount(
 		} else {
 			reason = reasonNow
 		}
+	}
+	if !s.canSafelyPersistAccount(ctx, acct) {
+		s.log(ctx, "warn", "keepalive refresh skipped: credential cannot be safely persisted", map[string]any{
+			"account":    acct.Key,
+			"auth_index": acct.AuthIndex,
+		})
+		res.Status = "skipped_readonly_subdir"
+		res.Message = "subdirectory auth file cannot be saved safely via host.auth.save; skipping refresh"
+		return res
 	}
 
 	var (
@@ -1747,7 +1819,7 @@ func (s *Scheduler) runActivityAccount(
 	}
 
 	var ok bool
-	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "activity", &res)
+	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "activity", true, &res)
 	if !ok {
 		return res
 	}
@@ -1803,7 +1875,7 @@ func (s *Scheduler) runActivityAccount(
 			break
 		}
 		code, _ := parseAPICodeMessage(resp.Body)
-		if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "activity report", reportURL, resp, code); matched {
+		if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "activity report", reportURL, resp); matched {
 			res.Status = authStatus
 			res.Error = authErrMsg
 			return res
@@ -1908,7 +1980,7 @@ func (s *Scheduler) checkActivityStreak(
 		return nil, ""
 	}
 	code, _ := parseAPICodeMessage(streakResp.Body)
-	if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "activity streak", ep.ChatBase+"/activity/growth/streak", streakResp, code); matched {
+	if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "activity streak", ep.ChatBase+"/activity/growth/streak", streakResp); matched {
 		details["auth_error"] = authErrMsg
 		return nil, authStatus
 	}
@@ -2424,7 +2496,7 @@ func (s *Scheduler) runTravelAccount(
 	}
 
 	var ok bool
-	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "travel", &res)
+	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "travel", true, &res)
 	if !ok {
 		return res
 	}
@@ -2462,7 +2534,7 @@ func (s *Scheduler) runTravelAccount(
 	}
 
 	code, _ := parseAPICodeMessage(statusResp.Body)
-	if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "travel status", ep.ChatBase+"/activity/growth/buddy/travel/status", statusResp, code); matched {
+	if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "travel status", ep.ChatBase+"/activity/growth/buddy/travel/status", statusResp); matched {
 		res.Status = authStatus
 		res.Error = authErrMsg
 		return res
@@ -2527,7 +2599,7 @@ func (s *Scheduler) runTravelAccount(
 			return res
 		}
 		claimCode, _ := parseAPICodeMessage(claimResp.Body)
-		if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "travel claim", ep.ChatBase+"/activity/growth/buddy/travel/claim", claimResp, claimCode); matched {
+		if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "travel claim", ep.ChatBase+"/activity/growth/buddy/travel/claim", claimResp); matched {
 			res.Status = authStatus
 			res.Error = authErrMsg
 			return res
@@ -2563,7 +2635,7 @@ func (s *Scheduler) runTravelAccount(
 			return res
 		}
 		departCode, departMsg := parseAPICodeMessage(departResp.Body)
-		if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "travel depart", ep.ChatBase+"/activity/growth/buddy/travel/depart", departResp, departCode); matched {
+		if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "travel depart", ep.ChatBase+"/activity/growth/buddy/travel/depart", departResp); matched {
 			res.Status = authStatus
 			res.Error = authErrMsg
 			return res
@@ -2675,7 +2747,7 @@ func (s *Scheduler) tryAdoptFirstBuddy(
 		return "", err
 	}
 	code, msg := parseAPICodeMessage(firstResp.Body)
-	if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "buddy first", ep.ChatBase+"/activity/growth/buddy/first", firstResp, code); matched {
+	if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "buddy first", ep.ChatBase+"/activity/growth/buddy/first", firstResp); matched {
 		return authStatus, errors.New(authErrMsg)
 	}
 	if firstResp.StatusCode == http.StatusBadRequest && containsAnyMarker(msg, "first_buddy task not completed yet") {
@@ -2748,7 +2820,7 @@ func (s *Scheduler) runExperimentalAccount(
 	}
 
 	var ok bool
-	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "experimental", &res)
+	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "experimental", true, &res)
 	if !ok {
 		return res
 	}
@@ -2780,7 +2852,7 @@ func (s *Scheduler) runExperimentalAccount(
 		return res
 	}
 	code, msg := parseAPICodeMessage(growthResp.Body)
-	if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "experimental tasks", ep.ChatBase+"/v2/activity/growth/tasks", growthResp, code); matched {
+	if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "experimental tasks", ep.ChatBase+"/v2/activity/growth/tasks", growthResp); matched {
 		res.Status = authStatus
 		res.Error = authErrMsg
 		return res
@@ -2856,16 +2928,23 @@ func (s *Scheduler) runExperimentalAccount(
 // --- JSON & response parsing helpers ---
 
 func parseAPICodeMessage(body []byte) (int, string) {
-	if len(body) == 0 {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return -1, ""
 	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
 	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return -1, ""
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return -1, ""
 	}
 	code := -1
 	if raw, ok := obj["code"]; ok {
-		if v, ok := anyToInt(raw); ok {
+		if v, ok := strictJSONInt(raw); ok {
 			code = v
 		}
 	}
@@ -2875,6 +2954,39 @@ func parseAPICodeMessage(body []byte) (int, string) {
 		anyToString(obj["error"]),
 	)
 	return code, msg
+}
+
+func strictJSONInt(v any) (int, bool) {
+	switch t := v.(type) {
+	case json.Number:
+		s := strings.TrimSpace(t.String())
+		if s == "" {
+			return 0, false
+		}
+		start := 0
+		if s[0] == '-' {
+			if len(s) == 1 {
+				return 0, false
+			}
+			start = 1
+		}
+		for i := start; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return 0, false
+			}
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return 0, false
+		}
+		return n, true
+	case int:
+		return t, true
+	case int64:
+		return int(t), true
+	default:
+		return 0, false
+	}
 }
 
 type parsedTravelStatus struct {

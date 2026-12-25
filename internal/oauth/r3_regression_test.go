@@ -178,9 +178,60 @@ func TestR3RefreshPreservesEnterpriseDomainAgainstGenericSameRegionDomain(t *tes
 	}
 }
 
-// R3 P1-3: RefreshAuth on a scheduler_auth auto-disabled credential sets
-// ClearAutoDisabled so ToAuthData emits disabled=false, while a manually
-// disabled credential preserves disabled=true and disabled_by=user.
+// simulateRealCPARefreshPipeline mirrors real CPA v8.1.37:
+//
+//	RefreshAuth -> preserveAuthDisabledState (auth_provider.go:1151-1158)
+//	  -> MergeRefreshedAuth -> FileTokenStore.Save (auth.Disabled authoritative)
+func simulateRealCPARefreshPipeline(t *testing.T, existingRaw []byte, resp pluginapi.AuthRefreshResponse) (bool, map[string]any, []byte) {
+	t.Helper()
+	var existing map[string]any
+	if err := json.Unmarshal(existingRaw, &existing); err != nil {
+		t.Fatalf("unmarshal existing: %v", err)
+	}
+	existingDisabled, _ := existing["disabled"].(bool)
+
+	dataDisabled := resp.Auth.Disabled
+	dataMeta := make(map[string]any, len(resp.Auth.Metadata)+len(existing))
+	for k, v := range resp.Auth.Metadata {
+		dataMeta[k] = v
+	}
+	// Real CPA v8.1.37 preserveAuthDisabledState (auth_provider.go:1151-1158):
+	// if the existing auth record was disabled, force data.Disabled = true and
+	// data.Metadata["disabled"] = true.
+	if existingDisabled {
+		dataDisabled = true
+		dataMeta["disabled"] = true
+	}
+	// MergeRefreshedAuth preserves non-token existing metadata keys not emitted by RefreshAuth.
+	for k, v := range existing {
+		if _, exists := dataMeta[k]; !exists {
+			dataMeta[k] = v
+		}
+	}
+	// FileTokenStore.Save stamps auth.Metadata["disabled"] = auth.Disabled.
+	dataMeta["disabled"] = dataDisabled
+
+	var storage map[string]any
+	if err := json.Unmarshal(resp.Auth.StorageJSON, &storage); err != nil {
+		t.Fatalf("unmarshal StorageJSON: %v", err)
+	}
+	for k, v := range dataMeta {
+		storage[k] = v
+	}
+	diskBytes, err := json.Marshal(storage)
+	if err != nil {
+		t.Fatalf("marshal merged storage: %v", err)
+	}
+	return dataDisabled, dataMeta, diskBytes
+}
+
+// R4 P1-3 (aligning with real CPA v8.1.37 preserveAuthDisabledState):
+//  1. Auto-disabled (disabled_by="scheduler_auth") refreshed via CPA RefreshAuth
+//     MUST retain disabled=true AND disabled_by="scheduler_auth" (never stripped
+//     into a fake manual disable).
+//  2. Manually disabled (with or without disabled_by) is preserved.
+//  3. Normal enabled credentials omit disabled/disabled_by/disabled_reason in
+//     Metadata so CPA preserves any concurrent manual disable.
 func TestR3RefreshAuthAutoDisableClearVsManualDisablePreserve(t *testing.T) {
 	now := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
 	client := &fakeHTTPClient{
@@ -194,49 +245,106 @@ func TestR3RefreshAuthAutoDisableClearVsManualDisablePreserve(t *testing.T) {
 	p := New(client, &r2CaptureLogger{}, config.Default)
 	p.SetClock(func() time.Time { return now })
 
-	autoDisabled := authstore.Credential{
-		Type:           region.ProviderCN,
-		Realm:          string(region.RegionCN),
-		UID:            "uid-auto-clear",
-		AccessToken:    "at-old",
-		RefreshToken:   "rt-auto-1",
-		Disabled:       true,
-		DisabledBy:     authstore.DisabledBySchedulerAuth,
-		DisabledReason: "auto-disabled",
-	}
-	rawAuto, _ := authstore.Marshal(autoDisabled)
-	respAuto, err := p.RefreshAuth(context.Background(), pluginapi.AuthRefreshRequest{
-		AuthID:       autoDisabled.FileName(),
-		AuthProvider: region.ProviderCN,
-		StorageJSON:  rawAuto,
+	t.Run("auto_disabled_preserves_scheduler_auth_provenance_under_cpa_refresh", func(t *testing.T) {
+		autoDisabled := authstore.Credential{
+			Type:           region.ProviderCN,
+			Realm:          string(region.RegionCN),
+			UID:            "uid-auto-keep-prov",
+			AccessToken:    "at-old",
+			RefreshToken:   "rt-auto-1",
+			Disabled:       true,
+			DisabledBy:     authstore.DisabledBySchedulerAuth,
+			DisabledReason: "auto-disabled",
+		}
+		rawAuto, _ := authstore.Marshal(autoDisabled)
+		respAuto, err := p.RefreshAuth(context.Background(), pluginapi.AuthRefreshRequest{
+			AuthID:       autoDisabled.FileName(),
+			AuthProvider: region.ProviderCN,
+			StorageJSON:  rawAuto,
+		})
+		if err != nil {
+			t.Fatalf("RefreshAuth(autoDisabled): %v", err)
+		}
+		if !respAuto.Auth.Disabled || respAuto.Auth.Metadata["disabled"] != true || respAuto.Auth.Metadata["disabled_by"] != authstore.DisabledBySchedulerAuth {
+			t.Fatalf("RefreshAuth stripped scheduler_auth provenance: Disabled=%v meta=%+v", respAuto.Auth.Disabled, respAuto.Auth.Metadata)
+		}
+		finalDisabled, _, diskBytes := simulateRealCPARefreshPipeline(t, rawAuto, respAuto)
+		if !finalDisabled {
+			t.Fatal("expected CPA preserveAuthDisabledState to keep disabled=true")
+		}
+		reloaded, handled, err := authstore.Parse(diskBytes, region.ProviderCN)
+		if err != nil || !handled {
+			t.Fatalf("Parse(diskBytes): handled=%v err=%v", handled, err)
+		}
+		if !reloaded.Disabled || !reloaded.IsAutoDisabled() || reloaded.DisabledBy != authstore.DisabledBySchedulerAuth {
+			t.Fatalf("CPA RefreshAuth converted scheduler_auth disable into fake manual disable: %+v", reloaded)
+		}
+		if reloaded.AccessToken != "at-new" || reloaded.RefreshToken != "rt-new" {
+			t.Fatalf("refreshed tokens lost: %+v", reloaded)
+		}
 	})
-	if err != nil {
-		t.Fatalf("RefreshAuth(autoDisabled): %v", err)
-	}
-	if respAuto.Auth.Disabled || respAuto.Auth.Metadata["disabled"] != false || respAuto.Auth.Metadata["disabled_by"] != "" {
-		t.Fatalf("auto-disabled recovery did not emit explicit clear: Disabled=%v meta=%+v", respAuto.Auth.Disabled, respAuto.Auth.Metadata)
-	}
 
-	manualDisabled := authstore.Credential{
-		Type:           region.ProviderCN,
-		Realm:          string(region.RegionCN),
-		UID:            "uid-manual-keep",
-		AccessToken:    "at-old",
-		RefreshToken:   "rt-manual-1",
-		Disabled:       true,
-		DisabledBy:     authstore.DisabledByUser,
-		DisabledReason: "manual pause",
-	}
-	rawManual, _ := authstore.Marshal(manualDisabled)
-	respManual, err := p.RefreshAuth(context.Background(), pluginapi.AuthRefreshRequest{
-		AuthID:       manualDisabled.FileName(),
-		AuthProvider: region.ProviderCN,
-		StorageJSON:  rawManual,
+	t.Run("manual_disabled_with_and_without_disabled_by_preserved", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			disabledBy string
+		}{
+			{"with_user_provenance", authstore.DisabledByUser},
+			{"legacy_without_disabled_by", ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				manualDisabled := authstore.Credential{
+					Type:           region.ProviderCN,
+					Realm:          string(region.RegionCN),
+					UID:            "uid-manual-keep-" + tc.name,
+					AccessToken:    "at-old",
+					RefreshToken:   "rt-manual-" + tc.name,
+					Disabled:       true,
+					DisabledBy:     tc.disabledBy,
+					DisabledReason: "manual pause",
+				}
+				rawManual, _ := authstore.Marshal(manualDisabled)
+				respManual, err := p.RefreshAuth(context.Background(), pluginapi.AuthRefreshRequest{
+					AuthID:       manualDisabled.FileName(),
+					AuthProvider: region.ProviderCN,
+					StorageJSON:  rawManual,
+				})
+				if err != nil {
+					t.Fatalf("RefreshAuth(manualDisabled): %v", err)
+				}
+				finalDisabled, _, diskBytes := simulateRealCPARefreshPipeline(t, rawManual, respManual)
+				if !finalDisabled {
+					t.Fatal("manual disable lost")
+				}
+				reloaded, _, _ := authstore.Parse(diskBytes, region.ProviderCN)
+				if !reloaded.Disabled || reloaded.IsAutoDisabled() || reloaded.DisabledBy != tc.disabledBy {
+					t.Fatalf("manual disable not preserved: %+v", reloaded)
+				}
+			})
+		}
 	})
-	if err != nil {
-		t.Fatalf("RefreshAuth(manualDisabled): %v", err)
-	}
-	if !respManual.Auth.Disabled || respManual.Auth.Metadata["disabled"] != true || respManual.Auth.Metadata["disabled_by"] != authstore.DisabledByUser {
-		t.Fatalf("manual disable not preserved on RefreshAuth: Disabled=%v meta=%+v", respManual.Auth.Disabled, respManual.Auth.Metadata)
-	}
+
+	t.Run("enabled_credential_omits_disabled_metadata_keys", func(t *testing.T) {
+		enabled := authstore.Credential{
+			Type:         region.ProviderCN,
+			Realm:        string(region.RegionCN),
+			UID:          "uid-enabled-omit",
+			AccessToken:  "at-old",
+			RefreshToken: "rt-enabled-1",
+		}
+		rawEnabled, _ := authstore.Marshal(enabled)
+		respEnabled, err := p.RefreshAuth(context.Background(), pluginapi.AuthRefreshRequest{
+			AuthID:       enabled.FileName(),
+			AuthProvider: region.ProviderCN,
+			StorageJSON:  rawEnabled,
+		})
+		if err != nil {
+			t.Fatalf("RefreshAuth(enabled): %v", err)
+		}
+		for _, k := range []string{"disabled", "disabled_by", "disabled_reason"} {
+			if _, exists := respEnabled.Auth.Metadata[k]; exists {
+				t.Fatalf("enabled RefreshAuth must omit %q from Metadata, got %#v", k, respEnabled.Auth.Metadata[k])
+			}
+		}
+	})
 }

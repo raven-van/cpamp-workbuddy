@@ -132,14 +132,33 @@ func TestR3DefaultZeroAuthSaveMemoryRevocationAndSubdirRefusal(t *testing.T) {
 			t.Fatalf("poolEmptyGuard failed to exclude in-memory revoked c1: status=%v ok=%v", guardStatus, guardOK)
 		}
 
-		// 4. Scheduled keepalive skips c1 in memory with 0 refresher calls.
+		// 4. Default mode (KeepaliveEnabled=false) skips keepalive with 0 refresher calls and 0 AuthSave.
 		kaRec, err := sched.TriggerNow(context.Background(), TaskKeepalive)
 		if err != nil {
 			t.Fatalf("TriggerNow keepalive: %v", err)
 		}
 		kaByKey := indexResultsByKey(kaRec.Results)
-		if kaByKey["workbuddy-cn:uid-mem-rev-1"].Status != "skipped_session_revoked" {
-			t.Fatalf("keepalive status for in-memory revoked c1 = %q, want skipped_session_revoked", kaByKey["workbuddy-cn:uid-mem-rev-1"].Status)
+		if kaByKey["workbuddy-cn:uid-mem-rev-1"].Status != "skipped_keepalive_disabled" {
+			t.Fatalf("default mode keepalive status = %q, want skipped_keepalive_disabled", kaByKey["workbuddy-cn:uid-mem-rev-1"].Status)
+		}
+		if refCalls.Load() != 0 {
+			t.Fatalf("keepalive probed under default disabled config: refCalls=%d", refCalls.Load())
+		}
+		if len(host.savedCalls()) != 0 {
+			t.Fatalf("default mode keepalive must make 0 AuthSave calls, got %d", len(host.savedCalls()))
+		}
+
+		// 4b. Even when KeepaliveEnabled=true, scheduled keepalive skips c1 in memory with 0 refresher calls.
+		cfgKA := cfg
+		cfgKA.KeepaliveEnabled = true
+		sched.Reconfigure(cfgKA)
+		kaRec2, err := sched.TriggerNow(context.Background(), TaskKeepalive)
+		if err != nil {
+			t.Fatalf("TriggerNow keepalive (opt-in): %v", err)
+		}
+		kaByKey2 := indexResultsByKey(kaRec2.Results)
+		if kaByKey2["workbuddy-cn:uid-mem-rev-1"].Status != "skipped_session_revoked" {
+			t.Fatalf("opt-in keepalive status for in-memory revoked c1 = %q, want skipped_session_revoked", kaByKey2["workbuddy-cn:uid-mem-rev-1"].Status)
 		}
 		if refCalls.Load() != 0 {
 			t.Fatalf("keepalive probed in-memory revoked account: refCalls=%d", refCalls.Load())

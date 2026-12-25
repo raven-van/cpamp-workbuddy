@@ -828,6 +828,7 @@ func TestKeepaliveRateLimitAutoDisableAndOptOut(t *testing.T) {
 	}
 
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 
@@ -902,6 +903,7 @@ func TestKeepaliveRateLimitAutoDisableAndOptOut(t *testing.T) {
 	authHost2.addCredential("idx-nodisable", "", cNoDisable, nil)
 
 	cfgNoDisable := config.Default()
+	cfgNoDisable.KeepaliveEnabled = true
 	cfgNoDisable.AutoDisableOnAuthRejected = false
 	cfgNoDisable.AuthFailureDisableThreshold = 3
 
@@ -952,6 +954,7 @@ func TestAutoDisablePoolEmptyGuardSingleAccount(t *testing.T) {
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 
@@ -995,6 +998,7 @@ func TestAutoDisablePoolEmptyGuardTwoAccountsAndIsolation(t *testing.T) {
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 
@@ -1052,6 +1056,7 @@ func TestAutoDisablePoolEmptyGuardConcurrentRace(t *testing.T) {
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 
@@ -1114,6 +1119,7 @@ func TestKeepaliveManualDisabledRunsWithoutReEnabling(t *testing.T) {
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 
@@ -1164,6 +1170,7 @@ func TestKeepaliveManualDisabledAuthFailureNeverHijacksProvenance(t *testing.T) 
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 	sched := New(authHost, &fakeHTTPClient{}, ref, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
@@ -1204,6 +1211,7 @@ func TestKeepaliveAutoDisabledManualTriggerBypassesCooldown(t *testing.T) {
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	sched := New(authHost, &fakeHTTPClient{}, ref, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
 	sched.SetClock(func() time.Time { return now })
 
@@ -1241,6 +1249,7 @@ func TestKeepaliveAutoDisabledProbeRecoversAndCooldowns(t *testing.T) {
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 
@@ -1288,6 +1297,7 @@ func TestKeepaliveAutoDisabledProbeFailureCooldown(t *testing.T) {
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 
@@ -2011,7 +2021,9 @@ func TestKeepaliveRefreshPreservesConcurrentExtraEdits(t *testing.T) {
 		},
 	}
 
-	sched := New(authHost, &fakeHTTPClient{}, refresher, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
+	sched := New(authHost, &fakeHTTPClient{}, refresher, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
 	sched.SetClock(func() time.Time { return now })
 
 	rec, err := sched.TriggerNow(context.Background(), TaskKeepalive)
@@ -2078,7 +2090,9 @@ func TestKeepaliveRefreshDoesNotRegressNewerConcurrentToken(t *testing.T) {
 		},
 	}
 
-	sched := New(authHost, &fakeHTTPClient{}, refresher, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
+	sched := New(authHost, &fakeHTTPClient{}, refresher, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
 	sched.SetClock(func() time.Time { return now })
 
 	if _, err := sched.TriggerNow(context.Background(), TaskKeepalive); err != nil {

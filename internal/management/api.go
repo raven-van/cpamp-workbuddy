@@ -158,6 +158,7 @@ type StatusView struct {
 	AccountDelayMaxSec      int                         `json:"account_delay_max_seconds"`
 	AccountsCN              int                         `json:"accounts_cn"`
 	AccountsGlobal          int                         `json:"accounts_global"`
+	SessionRevokedAccounts  int                         `json:"session_revoked_accounts"`
 	NextRuns                map[string]time.Time        `json:"next_runs,omitempty"`
 	LastRuns                map[string]*TaskHistoryItem `json:"last_runs,omitempty"`
 }

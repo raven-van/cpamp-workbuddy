@@ -1549,12 +1549,11 @@ func (p *Provider) refreshOnce(ctx context.Context, key string, reg region.Regio
 	updated.LastRefreshAt = now.Unix()
 	updated.ConsecutiveAuthFailures = 0
 	updated.ClearSessionRevoked()
-	if cred.IsAutoDisabled() {
-		updated.Disabled = false
-		updated.DisabledReason = ""
-		updated.DisabledBy = ""
-		updated.ClearAutoDisabled = true
-	}
+	// Preserve Disabled / DisabledBy / DisabledReason across CPA RefreshAuth:
+	// real CPA v8.1.37 preserveAuthDisabledState forces data.Disabled=true on
+	// disabled records, so clearing DisabledBy here would strip scheduler_auth
+	// provenance into a fake manual disable. Only the plugin's own opt-in
+	// disk-write recovery path (applyRefreshedToken) clears scheduler_auth disables.
 	p.markGenSuccess(key, rtFP, updated, now)
 	return updated, nil
 }

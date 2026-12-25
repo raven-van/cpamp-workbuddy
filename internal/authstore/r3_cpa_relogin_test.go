@@ -63,8 +63,76 @@ func simulateRealCPAReLoginPipeline(t *testing.T, ad pluginapi.AuthData, existin
 	return targetDisabled, targetMeta, diskBytes
 }
 
-// R3 P1-3: Full CPA v8.1.37 re-login chain over a legacy-format auth file
-// containing expiresAt, enterpriseId, nested auth/account, and user proxy_url.
+// simulateRealCPARefreshPipeline mirrors CPA v8.1.37:
+//
+//	RefreshAuth -> preserveAuthDisabledState (auth_provider.go:1151-1158)
+//	  -> MergeRefreshedAuth -> FileTokenStore.Save (auth.Disabled authoritative)
+//	  -> mergedStorageJSON
+func simulateRealCPARefreshPipeline(t *testing.T, ad pluginapi.AuthData, existingRaw []byte) (bool, map[string]any, []byte) {
+	t.Helper()
+	var existing map[string]any
+	if err := json.Unmarshal(existingRaw, &existing); err != nil {
+		t.Fatalf("unmarshal existing: %v", err)
+	}
+	existingDisabled, _ := existing["disabled"].(bool)
+
+	targetDisabled := ad.Disabled
+	targetMeta := make(map[string]any, len(ad.Metadata)+len(existing))
+	for k, v := range ad.Metadata {
+		targetMeta[k] = v
+	}
+	if existingDisabled {
+		targetDisabled = true
+		targetMeta["disabled"] = true
+	}
+	for k, v := range existing {
+		if _, exists := targetMeta[k]; !exists {
+			targetMeta[k] = v
+		}
+	}
+	targetMeta["disabled"] = targetDisabled
+	diskBytes := simulateCPAMergedStorageJSON(t, ad.StorageJSON, targetMeta)
+	return targetDisabled, targetMeta, diskBytes
+}
+
+// R4 P1-3: Hybrid legacy auth files (top-level type + domain, tokens still in
+// nested auth map) MUST Parse with handled=true without regression.
+func TestR4HybridLegacyFormatParsesSuccessfully(t *testing.T) {
+	hybridRaw, err := json.Marshal(map[string]any{
+		"type":   region.ProviderCN,
+		"domain": "www.workbuddy.cn",
+		"auth": map[string]any{
+			"accessToken":  "nested-hybrid-at",
+			"refreshToken": "nested-hybrid-rt",
+			"expiresAt":    int64(1798210800),
+		},
+		"account": map[string]any{
+			"uid":      "uid-hybrid-legacy",
+			"nickname": "HybridUser",
+		},
+		"proxy_url": "http://127.0.0.1:7890",
+	})
+	if err != nil {
+		t.Fatalf("marshal hybridRaw: %v", err)
+	}
+	cred, handled, err := Parse(hybridRaw, region.ProviderCN)
+	if err != nil || !handled {
+		t.Fatalf("Parse(hybridRaw): handled=%v err=%v, want handled=true err=nil", handled, err)
+	}
+	if cred.AccessToken != "nested-hybrid-at" || cred.RefreshToken != "nested-hybrid-rt" {
+		t.Fatalf("hybrid tokens not extracted: at=%q rt=%q", cred.AccessToken, cred.RefreshToken)
+	}
+	if cred.UID != "uid-hybrid-legacy" || cred.Domain != "www.workbuddy.cn" || cred.ExpiresAt != 1798210800 {
+		t.Fatalf("hybrid metadata mismatch: %+v", cred)
+	}
+	if cred.Extra["proxy_url"] != "http://127.0.0.1:7890" {
+		t.Fatalf("proxy_url lost: %+v", cred.Extra)
+	}
+}
+
+// R4 P1-3: Full CPA v8.1.37 re-login chain over a legacy-format auth file
+// containing all CPA expirationFromMap aliases (expire/expiry/expires/expiresAt),
+// enterpriseId, nested auth/account, and user proxy_url.
 func TestR3CPAReLoginLegacyAliasesBlockedAndProxyPreserved(t *testing.T) {
 	legacyFile := map[string]any{
 		"type":          region.ProviderCN,
@@ -72,6 +140,9 @@ func TestR3CPAReLoginLegacyAliasesBlockedAndProxyPreserved(t *testing.T) {
 		"access_token":  "old-at",
 		"refresh_token": "old-rt",
 		"expiresAt":     int64(1700000001),
+		"expire":        int64(1700000002),
+		"expiry":        int64(1700000003),
+		"expires":       int64(1700000004),
 		"enterpriseId":  "ent-camel-legacy",
 		"auth": map[string]any{
 			"accessToken":  "old-nested-at",
@@ -108,13 +179,18 @@ func TestR3CPAReLoginLegacyAliasesBlockedAndProxyPreserved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ToAuthData: %v", err)
 	}
+	for _, expKey := range []string{"expires_at", "expiresAt", "expire", "expiry", "expires"} {
+		if v, ok := ad.Metadata[expKey]; !ok || v != "" {
+			t.Fatalf("ToAuthData(ExpiresAt<=0) Metadata[%q] = (%#v, %v), want (\"\", true)", expKey, v, ok)
+		}
+	}
 
 	finalDisabled, finalMeta, diskBytes := simulateRealCPAReLoginPipeline(t, ad, legacyRaw)
 	if finalDisabled {
 		t.Fatal("expected enabled account after re-login over enabled legacy file")
 	}
 	if ts, ok := simulateCPAExpirationFromMap(finalMeta); ok {
-		t.Fatalf("CPA expirationFromMap resurrected legacy expiresAt=%v, want ok=false", ts)
+		t.Fatalf("CPA expirationFromMap resurrected legacy expiry=%v, want ok=false", ts)
 	}
 
 	reloaded, handled, err := Parse(diskBytes, region.ProviderCN)
@@ -137,7 +213,7 @@ func TestR3CPAReLoginLegacyAliasesBlockedAndProxyPreserved(t *testing.T) {
 		t.Fatalf("user metadata lost: %+v", reloaded.Extra)
 	}
 	// Managed legacy aliases must never leak into Extra.
-	for _, forbidden := range []string{"expiresAt", "enterpriseId", "auth", "account"} {
+	for _, forbidden := range []string{"expiresAt", "expire", "expiry", "expires", "enterpriseId", "auth", "account"} {
 		if _, exists := reloaded.Extra[forbidden]; exists {
 			t.Fatalf("legacy managed key %q leaked into Extra", forbidden)
 		}
@@ -165,14 +241,17 @@ func TestR3CPAReLoginLegacyAliasesBlockedAndProxyPreserved(t *testing.T) {
 	}
 }
 
-// R3 P1-3: Three-state disabled contract across CPA MergeExistingAuthMetadata:
-// 1. Manual disable (disabled_by="user" AND legacy disabled=true without disabled_by) preserved on re-login.
-// 2. Explicit auto-disable recovery (ClearAutoDisabled=true) clears disabled/disabled_by/disabled_reason.
-// 3. Normal enabled login/refresh does not emit disabled=false into Metadata.
+// R4 P1-3: Real CPA v8.1.37 disabled preservation across MergeExistingAuthMetadata,
+// MergeRefreshedAuth, preserveAuthDisabledState, and FileTokenStore.Save:
+//  1. Manual disable (with disabled_by="user" AND legacy without disabled_by) is
+//     preserved on both re-login and refresh.
+//  2. Auto-disabled (disabled=true, disabled_by="scheduler_auth") passing through
+//     CPA RefreshAuth + preserveAuthDisabledState retains disabled_by="scheduler_auth"
+//     and is NOT stripped into a fake manual disable.
 func TestR3CPAReLoginThreeStateDisabledPreservationAndRecovery(t *testing.T) {
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 
-	t.Run("manual_disable_with_user_provenance_preserved", func(t *testing.T) {
+	t.Run("manual_disable_with_user_provenance_preserved_on_relogin_and_refresh", func(t *testing.T) {
 		oldRaw, _ := json.Marshal(map[string]any{
 			"type":            region.ProviderCN,
 			"uid":             "uid-man-1",
@@ -207,14 +286,31 @@ func TestR3CPAReLoginThreeStateDisabledPreservationAndRecovery(t *testing.T) {
 			t.Fatalf("Parse: handled=%v err=%v", handled, err)
 		}
 		if !reloaded.Disabled || reloaded.DisabledBy != DisabledByUser || reloaded.DisabledReason != "operator paused" {
-			t.Fatalf("manual disable metadata not preserved: %+v", reloaded)
+			t.Fatalf("manual disable metadata not preserved on re-login: %+v", reloaded)
 		}
 		if reloaded.Extra["proxy_url"] != "http://127.0.0.1:7890" {
 			t.Fatalf("proxy_url lost: %+v", reloaded.Extra)
 		}
+
+		// Also verify refresh preserves manual disable.
+		refreshed := reloaded.Clone()
+		refreshed.AccessToken = "refreshed-at"
+		refreshed.RefreshToken = "refreshed-rt"
+		adRef, err := refreshed.ToAuthData(refreshed.FileName(), now)
+		if err != nil {
+			t.Fatalf("ToAuthData(refresh): %v", err)
+		}
+		refDisabled, _, refDisk := simulateRealCPARefreshPipeline(t, adRef, diskBytes)
+		if !refDisabled {
+			t.Fatal("manual disable wiped on refresh")
+		}
+		reloadedRef, _, _ := Parse(refDisk, region.ProviderCN)
+		if !reloadedRef.Disabled || reloadedRef.DisabledBy != DisabledByUser || reloadedRef.DisabledReason != "operator paused" {
+			t.Fatalf("manual disable metadata not preserved on refresh: %+v", reloadedRef)
+		}
 	})
 
-	t.Run("legacy_manual_disable_without_disabled_by_preserved", func(t *testing.T) {
+	t.Run("legacy_manual_disable_without_disabled_by_preserved_on_relogin_and_refresh", func(t *testing.T) {
 		oldRaw, _ := json.Marshal(map[string]any{
 			"type":          region.ProviderCN,
 			"uid":           "uid-man-2",
@@ -239,11 +335,23 @@ func TestR3CPAReLoginThreeStateDisabledPreservationAndRecovery(t *testing.T) {
 		}
 		reloaded, _, _ := Parse(diskBytes, region.ProviderCN)
 		if !reloaded.Disabled || reloaded.IsAutoDisabled() {
-			t.Fatalf("expected manual disabled preserved, got %+v", reloaded)
+			t.Fatalf("expected manual disabled preserved on re-login, got %+v", reloaded)
+		}
+
+		refreshed := reloaded.Clone()
+		refreshed.AccessToken = "refreshed-at-2"
+		adRef, _ := refreshed.ToAuthData(refreshed.FileName(), now)
+		refDisabled, _, refDisk := simulateRealCPARefreshPipeline(t, adRef, diskBytes)
+		if !refDisabled {
+			t.Fatal("legacy manual disable wiped on refresh")
+		}
+		reloadedRef, _, _ := Parse(refDisk, region.ProviderCN)
+		if !reloadedRef.Disabled || reloadedRef.IsAutoDisabled() {
+			t.Fatalf("expected manual disabled preserved on refresh, got %+v", reloadedRef)
 		}
 	})
 
-	t.Run("scheduler_auto_disable_recovery_clears_explicitly", func(t *testing.T) {
+	t.Run("scheduler_auto_disable_preserved_through_real_cpa_refresh_pipeline", func(t *testing.T) {
 		oldRaw, _ := json.Marshal(map[string]any{
 			"type":            region.ProviderCN,
 			"uid":             "uid-auto-1",
@@ -253,29 +361,27 @@ func TestR3CPAReLoginThreeStateDisabledPreservationAndRecovery(t *testing.T) {
 			"disabled_by":     DisabledBySchedulerAuth,
 			"disabled_reason": "auto-disabled after 3 consecutive auth failures",
 		})
-		recovered := Credential{
-			Type:              region.ProviderCN,
-			Realm:             string(region.RegionCN),
-			UID:               "uid-auto-1",
-			AccessToken:       "new-at",
-			RefreshToken:      "new-rt",
-			Disabled:          false,
-			ClearAutoDisabled: true,
+		refreshed := Credential{
+			Type:           region.ProviderCN,
+			Realm:          string(region.RegionCN),
+			UID:            "uid-auto-1",
+			AccessToken:    "new-at",
+			RefreshToken:   "new-rt",
+			Disabled:       true,
+			DisabledBy:     DisabledBySchedulerAuth,
+			DisabledReason: "auto-disabled after 3 consecutive auth failures",
 		}
-		ad, err := recovered.ToAuthData(recovered.FileName(), now)
+		ad, err := refreshed.ToAuthData(refreshed.FileName(), now)
 		if err != nil {
 			t.Fatalf("ToAuthData: %v", err)
 		}
-		if v, ok := ad.Metadata["disabled"]; !ok || v != false {
-			t.Fatalf("ClearAutoDisabled must emit explicit disabled=false, got (%#v, %v)", v, ok)
-		}
-		finalDisabled, _, diskBytes := simulateRealCPAReLoginPipeline(t, ad, oldRaw)
-		if finalDisabled {
-			t.Fatal("ClearAutoDisabled failed to clear scheduler_auth auto-disable")
+		finalDisabled, _, diskBytes := simulateRealCPARefreshPipeline(t, ad, oldRaw)
+		if !finalDisabled {
+			t.Fatal("expected CPA preserveAuthDisabledState to retain disabled=true")
 		}
 		reloaded, _, _ := Parse(diskBytes, region.ProviderCN)
-		if reloaded.Disabled || reloaded.DisabledBy != "" || reloaded.DisabledReason != "" {
-			t.Fatalf("auto-disable fields not cleared: %+v", reloaded)
+		if !reloaded.Disabled || !reloaded.IsAutoDisabled() || reloaded.DisabledBy != DisabledBySchedulerAuth {
+			t.Fatalf("CPA refresh stripped scheduler_auth provenance into fake manual disable: %+v", reloaded)
 		}
 	})
 }
@@ -308,5 +414,40 @@ func TestR3ClassifyAuth401StrictCodesAndMalformed2xx(t *testing.T) {
 				t.Fatalf("ClassifyAuth401(%d, %q, %q) = %+v, want kind=%q", tc.status, tc.body, tc.upstreamCode, cls, tc.wantKind)
 			}
 		})
+	}
+}
+
+// R4 P1-4: Unified ParseStrictJSONCode prefers non-zero exact integer codes
+// over 0, returns (0, true) only when no non-zero code exists, and rejects
+// fractional floats, decorated strings, and malformed/trailing JSON.
+func TestR4ParseStrictJSONCodePrecedenceAndValidation(t *testing.T) {
+	cases := []struct {
+		name     string
+		body     string
+		wantCode int
+		wantOK   bool
+	}{
+		{"top_nonzero_beats_nested_zero", `{"code":12153,"data":{"code":0}}`, 12153, true},
+		{"nested_nonzero_beats_top_zero", `{"code":0,"data":{"code":12153}}`, 12153, true},
+		{"error_data_nonzero_beats_zero", `{"code":0,"error":{"code":0,"data":{"error_code":12153}}}`, 12153, true},
+		{"exact_zero_only", `{"code":0,"data":{"code":0}}`, 0, true},
+		{"string_exact_int", `{"code":"12153","data":{"code":"0"}}`, 12153, true},
+		{"fractional_float_rejected", `{"code":12153.5,"msg":"bad"}`, 0, false},
+		{"decorated_string_rejected", `{"code":"err-12153","msg":"bad"}`, 0, false},
+		{"truncated_json_rejected", `{"code":12153`, 0, false},
+		{"trailing_token_rejected", `{"code":12153} extra`, 0, false},
+		{"no_code_field", `{"msg":"ok"}`, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ParseStrictJSONCode([]byte(tc.body))
+			if got != tc.wantCode || ok != tc.wantOK {
+				t.Fatalf("ParseStrictJSONCode(%s) = (%d, %v), want (%d, %v)", tc.body, got, ok, tc.wantCode, tc.wantOK)
+			}
+		})
+	}
+	cls := ClassifyAuth401(http.StatusOK, nil, []byte(`{"code":12153,"data":{"code":0}}`), "")
+	if cls.Kind != Auth401SessionRevoked || cls.UpstreamCode != "12153" {
+		t.Fatalf("ClassifyAuth401(top 12153 + data.code 0) = %+v, want SessionRevoked/12153", cls)
 	}
 }

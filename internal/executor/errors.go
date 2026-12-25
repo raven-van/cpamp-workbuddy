@@ -1,10 +1,8 @@
 package executor
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"regexp"
@@ -184,90 +182,11 @@ func businessCode(raw string) string {
 	return c
 }
 
-// parseStrictJSONCode decodes raw as a single valid JSON object (no trailing
-// tokens) and extracts a non-zero exact integer business code from
-// error.data.code, error.code, data.code, or top-level code/error_code/errorCode.
-// Fractional floats (e.g. 14018.5), decorated strings (e.g. "err-12153-x"), and
-// non-JSON or truncated payloads are rejected.
+// parseStrictJSONCode delegates to authstore.ParseStrictJSONCode and reports
+// only non-zero exact integer business codes for executor error classification.
 func parseStrictJSONCode(raw []byte) (int, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return 0, false
-	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	var obj map[string]any
-	if err := dec.Decode(&obj); err != nil || obj == nil {
-		return 0, false
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return 0, false
-	}
-	checkMap := func(m map[string]any) (int, bool) {
-		for _, k := range codeKeys {
-			v, exists := m[k]
-			if !exists || v == nil {
-				continue
-			}
-			if n, ok := strictIntFromJSONValue(v); ok && n != 0 {
-				return n, true
-			}
-		}
-		return 0, false
-	}
-	if errObj, ok := obj["error"].(map[string]any); ok {
-		if sub, ok := errObj["data"].(map[string]any); ok {
-			if n, ok := checkMap(sub); ok {
-				return n, true
-			}
-		}
-		if n, ok := checkMap(errObj); ok {
-			return n, true
-		}
-	}
-	if sub, ok := obj["data"].(map[string]any); ok {
-		if n, ok := checkMap(sub); ok {
-			return n, true
-		}
-	}
-	return checkMap(obj)
-}
-
-func strictIntFromJSONValue(v any) (int, bool) {
-	switch c := v.(type) {
-	case json.Number:
-		return parseStrictInt(c.String())
-	case string:
-		return parseStrictInt(c)
-	case int:
-		return c, true
-	case int64:
-		return int(c), true
-	default:
-		return 0, false
-	}
-}
-
-func parseStrictInt(raw string) (int, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0, false
-	}
-	start := 0
-	if s[0] == '-' {
-		if len(s) == 1 {
-			return 0, false
-		}
-		start = 1
-	}
-	for i := start; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return 0, false
-		}
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil {
+	n, ok := authstore.ParseStrictJSONCode(raw)
+	if !ok || n == 0 {
 		return 0, false
 	}
 	return n, true

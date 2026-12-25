@@ -91,11 +91,8 @@ func Parse(rawJSON []byte, hintProvider string) (Credential, bool, error) {
 	// legacy camelCase aliases (expiresAt, enterpriseId, ...) or nested auth/account
 	// maps, preventing CPA re-login metadata merge from resurrecting stale legacy fields.
 	_, hasCanonicalType := region.FromProvider(rawType)
-	_, hasExpiresAtKey := obj["expires_at"]
-	_, hasEnterpriseIDKey := obj["enterprise_id"]
-	_, hasDomainKey := obj["domain"]
-	isCanonicalTopLevel := hasCanonicalType &&
-		(stringField(obj, "access_token") != "" || hasExpiresAtKey || hasEnterpriseIDKey || hasDomainKey)
+	hasCanonicalToken := stringField(obj, "access_token") != "" || stringField(obj, "refresh_token") != ""
+	isCanonicalTopLevel := hasCanonicalType && hasCanonicalToken
 
 	var authObj, acctObj map[string]any
 	if !isCanonicalTopLevel {
@@ -640,9 +637,12 @@ func (c Credential) ToAuthData(existingFileName string, now time.Time) (pluginap
 		meta["expires_at"] = canon.ExpiresAt
 	} else {
 		meta["expires_at"] = ""
-		// Also block legacy camelCase expiresAt resurrection on CPA re-login merge:
-		// CPA's expirationFromMap skips empty expires_at and falls through to expiresAt.
+		// Also block legacy expiry alias resurrection on CPA re-login merge:
+		// CPA's expirationFromMap checks expired, expire, expires_at, expiresAt, expiry, expires.
 		meta["expiresAt"] = ""
+		meta["expire"] = ""
+		meta["expiry"] = ""
+		meta["expires"] = ""
 	}
 	if canon.SessionRevokedAt > 0 {
 		meta["session_revoked_at"] = canon.SessionRevokedAt
@@ -829,7 +829,7 @@ func isManagedField(key string) bool {
 	switch key {
 	case "type", "realm", "oauth_provider",
 		"access_token", "accessToken", "refresh_token", "refreshToken",
-		"expires_at", "expiresAt", "refresh_expires_at", "refreshExpiresAt",
+		"expires_at", "expiresAt", "expire", "expiry", "expires", "refresh_expires_at", "refreshExpiresAt",
 		"domain", "uid", "user_id", "enterprise_id", "enterpriseId",
 		"nickname", "device_token", "deviceToken", "region",
 		"cn_profile", "cnProfile", "skip_tasks",

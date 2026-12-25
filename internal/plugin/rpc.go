@@ -331,12 +331,14 @@ func (r *Runtime) dispatch(ctx context.Context, method string, raw []byte) (any,
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.models.StaticModels(ctx, req)
 	case pluginabi.MethodModelForAuth:
 		var req rpcAuthModelRequest
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.models.ModelsForAuth(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.AuthModelRequest)
 
 	case pluginabi.MethodExecutorIdentifier:
@@ -395,12 +397,14 @@ func (r *Runtime) dispatch(ctx context.Context, method string, raw []byte) (any,
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.quota.FetchQuota(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.QuotaFetchRequest)
 	case pluginabi.MethodQuotaReset:
 		var req rpcQuotaResetRequest
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.quota.ResetQuota(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.QuotaResetRequest)
 
 	case pluginabi.MethodManagementRegister:
@@ -712,18 +716,22 @@ type managementBackendAdapter struct {
 
 func (b *managementBackendAdapter) Status(ctx context.Context) management.StatusView {
 	cfg := b.rt.Config()
-	snap := b.rt.scheduler.Status()
 	accounts := b.rt.scheduler.Accounts(ctx)
+	snap := b.rt.scheduler.Status()
 
 	cnCount := snap.AccountCounts.CN
 	globalCount := snap.AccountCounts.Global
+	revokedCount := snap.SessionRevokedAccounts
 	if len(accounts) > 0 {
-		cnCount, globalCount = 0, 0
+		cnCount, globalCount, revokedCount = 0, 0, 0
 		for _, a := range accounts {
 			if a.Region == region.RegionGlobal {
 				globalCount++
 			} else {
 				cnCount++
+			}
+			if a.SessionRevoked {
+				revokedCount++
 			}
 		}
 	}
@@ -754,6 +762,7 @@ func (b *managementBackendAdapter) Status(ctx context.Context) management.Status
 		AccountDelayMaxSec:      cfg.AccountDelayMaxSeconds,
 		AccountsCN:              cnCount,
 		AccountsGlobal:          globalCount,
+		SessionRevokedAccounts:  revokedCount,
 		NextRuns:                nextRuns,
 		LastRuns:                lastRuns,
 	}

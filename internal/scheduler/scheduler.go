@@ -20,7 +20,10 @@ import (
 )
 
 const (
-	maxHistoryRecords = 200
+	maxHistoryRecords          = 200
+	memAuthStateMaxAccounts    = 256
+	memAuthStateMaxGenerations = 8
+	memAuthStateTTL            = 24 * time.Hour
 )
 
 // AccountCounts summarizes discovered WorkBuddy accounts by region and enabled status.
@@ -33,13 +36,14 @@ type AccountCounts struct {
 
 // StatusSnapshot reports current scheduler state, upcoming fire slots, and recent per-task runs.
 type StatusSnapshot struct {
-	Running             bool                   `json:"running"`
-	SchedulerEnabled    bool                   `json:"scheduler_enabled"`
-	ExperimentalEnabled bool                   `json:"experimental_enabled"`
-	RunningTasks        []TaskKind             `json:"running_tasks,omitempty"`
-	NextRuns            map[TaskKind]time.Time `json:"next_runs"`
-	LastRuns            map[TaskKind]RunRecord `json:"last_runs"`
-	AccountCounts       AccountCounts          `json:"account_counts"`
+	Running                bool                   `json:"running"`
+	SchedulerEnabled       bool                   `json:"scheduler_enabled"`
+	ExperimentalEnabled    bool                   `json:"experimental_enabled"`
+	RunningTasks           []TaskKind             `json:"running_tasks,omitempty"`
+	NextRuns               map[TaskKind]time.Time `json:"next_runs"`
+	LastRuns               map[TaskKind]RunRecord `json:"last_runs"`
+	AccountCounts          AccountCounts          `json:"account_counts"`
+	SessionRevokedAccounts int                    `json:"session_revoked_accounts"`
 }
 
 type accountRuntimeMeta struct {
@@ -48,13 +52,17 @@ type accountRuntimeMeta struct {
 	growth         *AccountGrowthSnapshot
 }
 
-type accountMemAuthState struct {
-	rtFP                    string
+type accountMemAuthGen struct {
 	consecutiveAuthFailures int
-	revokedRTFP             string
+	revoked                 bool
 	sessionRevokedAt        int64
+	updatedAt               time.Time
 }
 
+type accountMemAuthBucket struct {
+	gens      map[string]accountMemAuthGen
+	updatedAt time.Time
+}
 type revocationChecker interface {
 	IsSessionRevoked(cred authstore.Credential) bool
 }
@@ -146,14 +154,16 @@ type Scheduler struct {
 	// host.routing.reset_cooldown. ExecutorRequest.AuthID is auth.ID, not
 	// auth.Index, so 14018 markers must be translated through this map.
 	authIDToIndex map[string]string
-	// memAuthState tracks per-account auth failure counts and confirmed
-	// session revocations in memory keyed by accountKey + RT fingerprint so
-	// default mode (AutoDisableOnAuthRejected=false) never writes physical auth JSON.
-	memAuthState map[string]accountMemAuthState
+	// memAuthState tracks bounded per-(accountKey, generationFP) auth failure
+	// counts and confirmed session revocations in memory so default mode
+	// (AutoDisableOnAuthRejected=false) never writes physical auth JSON.
+	memAuthState map[string]*accountMemAuthBucket
+	// sessionRevokedAccounts caches the last observed count of accounts with
+	// confirmed session revocation (disk, memory, or refresher).
+	sessionRevokedAccounts int
 	// hostAuthDir records the CPA host AuthDir when observed via RPC so opt-in
 	// host.auth.save paths can refuse blind writes to subdirectory auth files.
-	hostAuthDir string
-	// unsupportedResetLogged guards the one-time "older host" warning.
+	hostAuthDir            string
 	unsupportedResetLogged bool
 }
 
@@ -205,7 +215,7 @@ func New(
 		keyToAuthIndex:      make(map[string]string),
 		keyDisabled:         make(map[string]bool),
 		authIDToIndex:       make(map[string]string),
-		memAuthState:        make(map[string]accountMemAuthState),
+		memAuthState:        make(map[string]*accountMemAuthBucket),
 	}
 }
 
@@ -233,35 +243,146 @@ func (s *Scheduler) getHostAuthDir() string {
 	return dir
 }
 
-func (s *Scheduler) recordMemoryAuthFailure(acctKey, rtFP string, baseDiskFailures int, kind RefreshErrorKind, now time.Time) accountMemAuthState {
-	if s == nil || strings.TrimSpace(acctKey) == "" {
-		return accountMemAuthState{}
+// authGenerationFingerprint returns the exact generation key isolating in-memory
+// auth failure and revocation state. Credentials with a refresh token use its
+// SHA-256 hex fingerprint; AT-only credentials without a refresh token use
+// "at:" + AT fingerprint so re-logging in with an RT never inherits stale state.
+func authGenerationFingerprint(cred authstore.Credential) string {
+	if rtFP := authstore.TokenFingerprint(cred.RefreshToken); rtFP != "" {
+		return rtFP
 	}
-	rtFP = strings.ToLower(strings.TrimSpace(rtFP))
+	if atFP := authstore.TokenFingerprint(cred.AccessToken); atFP != "" {
+		return "at:" + atFP
+	}
+	return ""
+}
+
+func (s *Scheduler) nowLocked() time.Time {
+	if s != nil && s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
+}
+
+func (s *Scheduler) pruneMemoryAuthStateLocked(now time.Time) {
+	if len(s.memAuthState) == 0 {
+		return
+	}
+	if now.IsZero() {
+		now = s.nowLocked()
+	}
+	for acctKey, bucket := range s.memAuthState {
+		if bucket == nil || len(bucket.gens) == 0 {
+			delete(s.memAuthState, acctKey)
+			continue
+		}
+		var latest time.Time
+		for genFP, entry := range bucket.gens {
+			if !entry.updatedAt.IsZero() && now.Sub(entry.updatedAt) >= memAuthStateTTL {
+				delete(bucket.gens, genFP)
+				continue
+			}
+			if entry.updatedAt.After(latest) {
+				latest = entry.updatedAt
+			}
+		}
+		if len(bucket.gens) == 0 {
+			delete(s.memAuthState, acctKey)
+			continue
+		}
+		if !latest.IsZero() {
+			bucket.updatedAt = latest
+		}
+	}
+	for len(s.memAuthState) > memAuthStateMaxAccounts {
+		s.evictOldestMemAuthAccountLocked()
+	}
+}
+
+func (s *Scheduler) evictOldestMemAuthAccountLocked() {
+	var oldestKey string
+	var oldestTime time.Time
+	first := true
+	for k, b := range s.memAuthState {
+		var ts time.Time
+		if b != nil {
+			ts = b.updatedAt
+		}
+		if first || ts.Before(oldestTime) || (ts.Equal(oldestTime) && k < oldestKey) {
+			first = false
+			oldestKey = k
+			oldestTime = ts
+		}
+	}
+	if !first {
+		delete(s.memAuthState, oldestKey)
+	}
+}
+
+func evictOldestMemAuthGenLocked(bucket *accountMemAuthBucket) {
+	if bucket == nil || len(bucket.gens) == 0 {
+		return
+	}
+	var oldestFP string
+	var oldestTime time.Time
+	first := true
+	for fp, entry := range bucket.gens {
+		if first || entry.updatedAt.Before(oldestTime) || (entry.updatedAt.Equal(oldestTime) && fp < oldestFP) {
+			first = false
+			oldestFP = fp
+			oldestTime = entry.updatedAt
+		}
+	}
+	if !first {
+		delete(bucket.gens, oldestFP)
+	}
+}
+
+func (s *Scheduler) recordMemoryAuthFailure(acctKey, genFP string, baseDiskFailures int, kind RefreshErrorKind, now time.Time) accountMemAuthGen {
+	acctKey = strings.TrimSpace(acctKey)
+	genFP = strings.ToLower(strings.TrimSpace(genFP))
+	if s == nil || acctKey == "" || genFP == "" {
+		return accountMemAuthGen{}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if now.IsZero() {
+		now = s.nowLocked()
+	}
 	if s.memAuthState == nil {
-		s.memAuthState = make(map[string]accountMemAuthState)
+		s.memAuthState = make(map[string]*accountMemAuthBucket)
 	}
-	st := s.memAuthState[acctKey]
-	if st.rtFP != "" && rtFP != "" && !strings.EqualFold(st.rtFP, rtFP) {
-		st = accountMemAuthState{}
+	s.pruneMemoryAuthStateLocked(now)
+
+	bucket, exists := s.memAuthState[acctKey]
+	if !exists || bucket == nil {
+		for len(s.memAuthState) >= memAuthStateMaxAccounts {
+			s.evictOldestMemAuthAccountLocked()
+		}
+		bucket = &accountMemAuthBucket{
+			gens:      make(map[string]accountMemAuthGen),
+			updatedAt: now,
+		}
+		s.memAuthState[acctKey] = bucket
 	}
-	if rtFP != "" {
-		st.rtFP = rtFP
+
+	st, genExists := bucket.gens[genFP]
+	if !genExists {
+		for len(bucket.gens) >= memAuthStateMaxGenerations {
+			evictOldestMemAuthGenLocked(bucket)
+		}
 	}
 	if st.consecutiveAuthFailures < baseDiskFailures {
 		st.consecutiveAuthFailures = baseDiskFailures
 	}
 	st.consecutiveAuthFailures++
-	if kind == RefreshErrorSessionDead && rtFP != "" {
-		st.revokedRTFP = rtFP
-		if now.IsZero() {
-			now = time.Now()
-		}
+	if kind == RefreshErrorSessionDead {
+		st.revoked = true
 		st.sessionRevokedAt = now.Unix()
 	}
-	s.memAuthState[acctKey] = st
+	st.updatedAt = now
+	bucket.gens[genFP] = st
+	bucket.updatedAt = now
 	return st
 }
 
@@ -274,24 +395,45 @@ func (s *Scheduler) clearMemoryAuthState(acctKey string) {
 	s.mu.Unlock()
 }
 
-func (s *Scheduler) isRevokedInMemoryLocked(acctKey, refreshToken string) bool {
-	if s == nil || strings.TrimSpace(acctKey) == "" {
-		return false
+func (s *Scheduler) lookupMemoryAuthStateLocked(acctKey, genFP string, now time.Time) (accountMemAuthGen, bool) {
+	acctKey = strings.TrimSpace(acctKey)
+	genFP = strings.ToLower(strings.TrimSpace(genFP))
+	if s == nil || acctKey == "" || genFP == "" {
+		return accountMemAuthGen{}, false
 	}
-	fp := authstore.TokenFingerprint(refreshToken)
-	if fp == "" {
-		return false
+	bucket := s.memAuthState[acctKey]
+	if bucket == nil {
+		return accountMemAuthGen{}, false
 	}
-	st, ok := s.memAuthState[acctKey]
-	return ok && st.revokedRTFP != "" && strings.EqualFold(st.revokedRTFP, fp)
+	st, ok := bucket.gens[genFP]
+	if !ok {
+		return accountMemAuthGen{}, false
+	}
+	if now.IsZero() {
+		now = s.nowLocked()
+	}
+	if !st.updatedAt.IsZero() && now.Sub(st.updatedAt) >= memAuthStateTTL {
+		delete(bucket.gens, genFP)
+		if len(bucket.gens) == 0 {
+			delete(s.memAuthState, acctKey)
+		}
+		return accountMemAuthGen{}, false
+	}
+	return st, true
 }
 
-func (s *Scheduler) isRevokedInMemory(acctKey, refreshToken string) bool {
+func (s *Scheduler) isRevokedInMemoryLocked(acctKey string, cred authstore.Credential, now time.Time) bool {
+	genFP := authGenerationFingerprint(cred)
+	st, ok := s.lookupMemoryAuthStateLocked(acctKey, genFP, now)
+	return ok && st.revoked
+}
+
+func (s *Scheduler) isRevokedInMemory(acctKey string, cred authstore.Credential) bool {
 	if s == nil {
 		return false
 	}
 	s.mu.Lock()
-	revoked := s.isRevokedInMemoryLocked(acctKey, refreshToken)
+	revoked := s.isRevokedInMemoryLocked(acctKey, cred, s.nowLocked())
 	s.mu.Unlock()
 	return revoked
 }
@@ -303,7 +445,7 @@ func (s *Scheduler) isSessionRevoked(acctKey string, cred authstore.Credential) 
 	if s == nil {
 		return false
 	}
-	if s.isRevokedInMemory(acctKey, cred.RefreshToken) {
+	if s.isRevokedInMemory(acctKey, cred) {
 		return true
 	}
 	if rc, ok := s.refresher.(revocationChecker); ok && rc != nil && rc.IsSessionRevoked(cred) {
@@ -1815,13 +1957,14 @@ func (s *Scheduler) Status() StatusSnapshot {
 	sort.Slice(runningTasks, func(i, j int) bool { return runningTasks[i] < runningTasks[j] })
 
 	return StatusSnapshot{
-		Running:             s.loopRunning,
-		SchedulerEnabled:    cfg.SchedulerEnabled,
-		ExperimentalEnabled: cfg.ExperimentalActivityTasksEnabled,
-		RunningTasks:        runningTasks,
-		NextRuns:            nextRuns,
-		LastRuns:            lastRuns,
-		AccountCounts:       s.accountCounts,
+		Running:                s.loopRunning,
+		SchedulerEnabled:       cfg.SchedulerEnabled,
+		ExperimentalEnabled:    cfg.ExperimentalActivityTasksEnabled,
+		RunningTasks:           runningTasks,
+		NextRuns:               nextRuns,
+		LastRuns:               lastRuns,
+		AccountCounts:          s.accountCounts,
+		SessionRevokedAccounts: s.sessionRevokedAccounts,
 	}
 }
 
@@ -1878,19 +2021,17 @@ func (s *Scheduler) buildAccountSnapshot(acct loadedAccount) AccountSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := s.nowLocked()
 	consecutiveFailures := acct.Cred.ConsecutiveAuthFailures
-	rtFP := authstore.TokenFingerprint(acct.Cred.RefreshToken)
-	if mem, ok := s.memAuthState[acct.Key]; ok {
-		if mem.rtFP == "" || (rtFP != "" && strings.EqualFold(mem.rtFP, rtFP)) {
-			if mem.consecutiveAuthFailures > consecutiveFailures {
-				consecutiveFailures = mem.consecutiveAuthFailures
-			}
+	genFP := authGenerationFingerprint(acct.Cred)
+	if mem, ok := s.lookupMemoryAuthStateLocked(acct.Key, genFP, now); ok {
+		if mem.consecutiveAuthFailures > consecutiveFailures {
+			consecutiveFailures = mem.consecutiveAuthFailures
 		}
 	}
 	sessionRevoked := acct.Cred.IsRevokedForCurrentRT() ||
-		s.isRevokedInMemoryLocked(acct.Key, acct.Cred.RefreshToken) ||
+		s.isRevokedInMemoryLocked(acct.Key, acct.Cred, now) ||
 		refresherRevoked
-
 	snap := AccountSnapshot{
 		AccountKey:              acct.Key,
 		AuthIndex:               acct.AuthIndex,
@@ -2428,6 +2569,7 @@ func (s *Scheduler) recordAccountTaskOutcome(key string, kind TaskKind, at time.
 
 func (s *Scheduler) updateAccountCounts(accounts []loadedAccount) {
 	counts := AccountCounts{Total: len(accounts)}
+	revokedCount := 0
 	for _, a := range accounts {
 		switch a.Region {
 		case region.RegionCN:
@@ -2438,9 +2580,13 @@ func (s *Scheduler) updateAccountCounts(accounts []loadedAccount) {
 		if a.Disabled {
 			counts.Disabled++
 		}
+		if s.isSessionRevoked(a.Key, a.Cred) {
+			revokedCount++
+		}
 	}
 	s.mu.Lock()
 	s.accountCounts = counts
+	s.sessionRevokedAccounts = revokedCount
 	s.mu.Unlock()
 }
 

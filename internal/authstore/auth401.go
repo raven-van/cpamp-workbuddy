@@ -225,91 +225,131 @@ func SafeAuthDisabledReason(failures int, kind, upstreamCode string, httpStatus 
 	return fmt.Sprintf("auto-disabled after %d consecutive auth failures (kind=%s code=%s http_status=%d)", failures, k, code, httpStatus)
 }
 
-// strictJSONCode decodes body as a single valid JSON object (no trailing tokens)
-// and extracts an exact integer business code from code/error_code/errorCode
-// (top-level, error.data, error, or data). Fractional floats (14018.5) and
-// decorated strings ("err-12153-x") are rejected.
+// ParseStrictJSONCode decodes body as a single valid JSON object (no trailing
+// tokens) and extracts an exact integer business code from code/error_code/errorCode
+// (checking error.data, error, data, and top-level in order). Non-zero integer
+// codes take precedence over 0 so envelopes like {"code":12153,"data":{"code":0}}
+// always return (12153, true); (0, true) is returned only when no non-zero code
+// exists and an exact 0 was observed. Fractional floats (12153.5), decorated
+// strings ("err-12153"), and truncated or non-JSON payloads are rejected.
+func ParseStrictJSONCode(body []byte) (int, bool) {
+	code, hasCode, _ := parseStrictJSONObjectCode(body)
+	return code, hasCode
+}
+
 func strictJSONCode(body []byte) (string, bool) {
+	code, hasCode, isJSON := parseStrictJSONObjectCode(body)
+	if !isJSON {
+		return "", false
+	}
+	if !hasCode {
+		return "", true
+	}
+	return strconv.Itoa(code), true
+}
+
+var strictJSONCodeKeys = []string{"code", "error_code", "errorCode"}
+
+func parseStrictJSONObjectCode(body []byte) (int, bool, bool) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return "", false
+		return 0, false, false
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
 	var obj map[string]any
 	if err := dec.Decode(&obj); err != nil || obj == nil {
-		return "", false
+		return 0, false, false
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
-		return "", false
+		return 0, false, false
 	}
+
+	sawZero := false
+	scanMap := func(m map[string]any) (int, bool) {
+		for _, key := range strictJSONCodeKeys {
+			n, ok := strictAnyInt(m[key])
+			if !ok {
+				continue
+			}
+			if n != 0 {
+				return n, true
+			}
+			sawZero = true
+		}
+		return 0, false
+	}
+
 	if errObj, ok := obj["error"].(map[string]any); ok {
 		if dataObj, ok := errObj["data"].(map[string]any); ok {
-			for _, key := range []string{"code", "error_code", "errorCode"} {
-				if c, ok := strictAnyIntCode(dataObj[key]); ok {
-					return c, true
-				}
+			if n, found := scanMap(dataObj); found {
+				return n, true, true
 			}
 		}
-		for _, key := range []string{"code", "error_code", "errorCode"} {
-			if c, ok := strictAnyIntCode(errObj[key]); ok {
-				return c, true
-			}
+		if n, found := scanMap(errObj); found {
+			return n, true, true
 		}
 	}
 	if dataObj, ok := obj["data"].(map[string]any); ok {
-		for _, key := range []string{"code", "error_code", "errorCode"} {
-			if c, ok := strictAnyIntCode(dataObj[key]); ok {
-				return c, true
-			}
+		if n, found := scanMap(dataObj); found {
+			return n, true, true
 		}
 	}
-	for _, key := range []string{"code", "error_code", "errorCode"} {
-		if c, ok := strictAnyIntCode(obj[key]); ok {
-			return c, true
-		}
+	if n, found := scanMap(obj); found {
+		return n, true, true
 	}
-	return "", true
+	if sawZero {
+		return 0, true, true
+	}
+	return 0, false, true
 }
 
-func strictAnyIntCode(v any) (string, bool) {
+func strictAnyInt(v any) (int, bool) {
 	switch c := v.(type) {
 	case nil:
-		return "", false
+		return 0, false
 	case json.Number:
-		return parseStrictIntCode(c.String())
+		return parseStrictInt(c.String())
 	case string:
-		return parseStrictIntCode(c)
+		return parseStrictInt(c)
 	case int64:
-		return strconv.FormatInt(c, 10), true
+		return int(c), true
 	case int:
-		return strconv.Itoa(c), true
+		return c, true
 	default:
-		return "", false
+		return 0, false
 	}
 }
 
-func parseStrictIntCode(raw string) (string, bool) {
+func parseStrictInt(raw string) (int, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "", false
+		return 0, false
 	}
 	start := 0
 	if s[0] == '-' {
 		if len(s) == 1 {
-			return "", false
+			return 0, false
 		}
 		start = 1
 	}
 	for i := start; i < len(s); i++ {
 		if s[i] < '0' || s[i] > '9' {
-			return "", false
+			return 0, false
 		}
 	}
-	n, err := strconv.ParseInt(s, 10, 64)
+	n, err := strconv.Atoi(s)
 	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+func parseStrictIntCode(raw string) (string, bool) {
+	n, ok := parseStrictInt(raw)
+	if !ok {
 		return "", false
 	}
-	return strconv.FormatInt(n, 10), true
+	return strconv.Itoa(n), true
 }

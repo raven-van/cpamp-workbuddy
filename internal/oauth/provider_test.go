@@ -1075,8 +1075,11 @@ func TestRefreshAuthCNSuccess(t *testing.T) {
 	if updated.LastRefreshAt != now.Unix() {
 		t.Errorf("last_refresh_at = %d", updated.LastRefreshAt)
 	}
-	if updated.Disabled || updated.DisabledReason != "" || updated.ConsecutiveAuthFailures != 0 {
-		t.Errorf("disable state not cleared: %+v", updated)
+	if updated.ConsecutiveAuthFailures != 0 {
+		t.Errorf("consecutive_auth_failures not reset: %+v", updated)
+	}
+	if !updated.Disabled || updated.DisabledBy != authstore.DisabledBySchedulerAuth || updated.DisabledReason != "auth_rejected" {
+		t.Errorf("auto-disable provenance must be preserved across RefreshAuth for CPA preserveAuthDisabledState: %+v", updated)
 	}
 	if resp.Auth.Provider != region.ProviderCN {
 		t.Errorf("auth provider = %q", resp.Auth.Provider)
