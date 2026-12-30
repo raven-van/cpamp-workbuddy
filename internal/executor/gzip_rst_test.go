@@ -72,13 +72,28 @@ func TestCNDesktopBodyExtensionsNonDestructiveAndFenced(t *testing.T) {
 	if bodyDesk["cache_retention"] == nil || bodyDesk["reasoning_summary"] == nil {
 		t.Fatalf("desktop body missing cache_retention/reasoning_summary: %+v", bodyDesk)
 	}
-	extraVars, ok := bodyDesk["extra_vars"].(map[string]any)
-	if !ok {
-		t.Fatalf("desktop body missing extra_vars map: %+v", bodyDesk["extra_vars"])
+	// Upstream Go server unmarshals Request.extra_vars as map[string]string;
+	// verify strict map[string]string compatibility end-to-end.
+	var strictDesk struct {
+		ExtraVars map[string]string `json:"extra_vars"`
 	}
-	hm, ok := extraVars["harnessMetadata"].(map[string]any)
-	if !ok || hm["clientVersion"] != "5.13.4" || hm["cliVersion"] != "2.185.0" {
-		t.Fatalf("unexpected harnessMetadata: %+v", extraVars["harnessMetadata"])
+	if err := json.Unmarshal(outDesk, &strictDesk); err != nil {
+		t.Fatalf("desktop body extra_vars must unmarshal into map[string]string: %v", err)
+	}
+	hmRaw, ok := strictDesk.ExtraVars["harnessMetadata"]
+	if !ok || hmRaw == "" {
+		t.Fatalf("desktop body missing string extra_vars.harnessMetadata: %+v", strictDesk.ExtraVars)
+	}
+	var hm map[string]any
+	if err := json.Unmarshal([]byte(hmRaw), &hm); err != nil {
+		t.Fatalf("extra_vars.harnessMetadata must be valid JSON string: %v (raw=%q)", err, hmRaw)
+	}
+	if hm["schemaVersion"] != float64(1) || hm["harnessVersion"] != "2.185.0" {
+		t.Fatalf("unexpected harnessMetadata payload: %+v", hm)
+	}
+	agentObj, _ := hm["agent"].(map[string]any)
+	if agentObj["depth"] != float64(0) {
+		t.Fatalf("unexpected harnessMetadata.agent: %+v", hm["agent"])
 	}
 
 	// 2. Client-provided values are NEVER overwritten; sibling extra_vars preserved.
@@ -87,7 +102,7 @@ func TestCNDesktopBodyExtensionsNonDestructiveAndFenced(t *testing.T) {
 		"messages":[{"role":"user","content":"hello"}],
 		"cache_retention":"long",
 		"reasoning_summary":"concise",
-		"extra_vars":{"customKey":"keep-me","harnessMetadata":{"client":"Custom"}}
+		"extra_vars":{"customKey":"keep-me","harnessMetadata":"{\"schemaVersion\":1,\"custom\":true}"}
 	}`)
 	outCustom, _, err := PrepareRequestForProfile(customRaw, region.RegionCN, region.CNProfileDesktop, resolved, cfg)
 	if err != nil {
@@ -98,12 +113,17 @@ func TestCNDesktopBodyExtensionsNonDestructiveAndFenced(t *testing.T) {
 	if bodyCustom["cache_retention"] != "long" || bodyCustom["reasoning_summary"] != "concise" {
 		t.Fatalf("client-provided fields were overwritten: %+v", bodyCustom)
 	}
-	evCustom := bodyCustom["extra_vars"].(map[string]any)
-	if evCustom["customKey"] != "keep-me" {
-		t.Fatalf("extra_vars.customKey was dropped: %+v", evCustom)
+	var strictCustom struct {
+		ExtraVars map[string]string `json:"extra_vars"`
 	}
-	if evCustom["harnessMetadata"].(map[string]any)["client"] != "Custom" {
-		t.Fatalf("client-provided extra_vars.harnessMetadata was overwritten: %+v", evCustom["harnessMetadata"])
+	if err := json.Unmarshal(outCustom, &strictCustom); err != nil {
+		t.Fatalf("custom extra_vars must unmarshal into map[string]string: %v", err)
+	}
+	if strictCustom.ExtraVars["customKey"] != "keep-me" {
+		t.Fatalf("extra_vars.customKey was dropped: %+v", strictCustom.ExtraVars)
+	}
+	if strictCustom.ExtraVars["harnessMetadata"] != `{"schemaVersion":1,"custom":true}` {
+		t.Fatalf("client-provided extra_vars.harnessMetadata was overwritten: %q", strictCustom.ExtraVars["harnessMetadata"])
 	}
 
 	// 3. Disabled toggle skips injection.

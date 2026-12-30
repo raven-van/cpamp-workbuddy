@@ -691,15 +691,28 @@ func applyCNDesktopBodyExtensions(body map[string]any, cfg config.Config) {
 		body["reasoning_summary"] = "auto"
 	}
 	opts := cfg.HeaderOptions()
-	harnessMeta := map[string]any{
-		"client":        "WorkBuddy",
-		"clientVersion": region.ResolvedDesktopClientVersion(opts),
-		"cliVersion":    region.ResolvedDesktopCLIVersion(opts),
-		"platform":      region.DesktopClientPlatform,
+	// Upstream WorkBuddy Go backend unmarshals Request.extra_vars as
+	// map[string]string; official 5.13.x clients JSON-stringify harnessMetadata.
+	type harnessAgent struct {
+		Depth int `json:"depth"`
 	}
+	type harnessMetadataPayload struct {
+		SchemaVersion  int          `json:"schemaVersion"`
+		HarnessVersion string       `json:"harnessVersion"`
+		Agent          harnessAgent `json:"agent"`
+	}
+	harnessBytes, err := json.Marshal(harnessMetadataPayload{
+		SchemaVersion:  1,
+		HarnessVersion: region.ResolvedDesktopCLIVersion(opts),
+		Agent:          harnessAgent{Depth: 0},
+	})
+	if err != nil {
+		return
+	}
+	harnessMeta := string(harnessBytes)
 	rawExtra, exists := body["extra_vars"]
 	if !exists || rawExtra == nil {
-		body["extra_vars"] = map[string]any{
+		body["extra_vars"] = map[string]string{
 			"harnessMetadata": harnessMeta,
 		}
 		return
