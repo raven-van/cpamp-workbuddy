@@ -387,6 +387,35 @@ func TestClassifySessionResponseStrictCodesAndTokenRejected(t *testing.T) {
 			resp:       pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{"active":true}}`)},
 			wantActive: true,
 		},
+		{
+			name:       "http200_empty_body_active",
+			resp:       pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: nil},
+			wantActive: true,
+		},
+		{
+			name:       "http204_empty_body_active",
+			resp:       pluginapi.HTTPResponse{StatusCode: http.StatusNoContent, Body: []byte("   \n")},
+			wantActive: true,
+		},
+		{
+			name: "http200_html_gateway_page_unknown",
+			resp: pluginapi.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Headers:    http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+				Body:       []byte(`<!DOCTYPE html><html><body>Login Required</body></html>`),
+			},
+			wantActive:  false,
+			wantRevoked: false,
+		},
+		{
+			name: "http200_invalid_non_json_unknown",
+			resp: pluginapi.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Body:       []byte(`plain text gateway response`),
+			},
+			wantActive:  false,
+			wantRevoked: false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -566,4 +595,122 @@ func TestProviderATOnlyRevocationInMemoryAndReloginRootPreference(t *testing.T) 
 			t.Fatalf("call %d X-Device-Id = %q, want %q", i, got, wantDevID)
 		}
 	}
+}
+
+func TestPollLoginManualDisableDuringPostLoginHookPreserved(t *testing.T) {
+	cfg := config.Default()
+	cfg.CNProfile = region.CNProfileDesktop
+	cfg.CNSessionLifecycleEnabled = true
+	cfg.PostLoginCheckin = false
+
+	uid := "uid-manual-disable-hook"
+	fileName := (authstore.Credential{Type: region.ProviderCN, Realm: string(region.RegionCN), UID: uid}).FileName()
+
+	// Disk initially holds an auto-disabled credential.
+	initialCred := authstore.Credential{
+		Type:         region.ProviderCN,
+		Realm:        string(region.RegionCN),
+		UID:          uid,
+		AccessToken:  "at-old",
+		RefreshToken: "rt-old",
+		CNProfile:    region.CNProfileDesktop,
+		DeviceID:     "stable-dev-id",
+		Disabled:     true,
+		DisabledBy:   authstore.DisabledBySchedulerAuth,
+	}
+	initialRaw, _ := authstore.Marshal(initialCred)
+
+	var hostMu sync.Mutex
+	files := map[string]json.RawMessage{fileName: initialRaw}
+	authHost := &dynamicSessionAuthHost{
+		entries: []pluginapi.HostAuthFileEntry{{
+			ID:        fileName,
+			AuthIndex: fileName,
+			Name:      fileName,
+			Provider:  region.ProviderCN,
+		}},
+		getFn: func(authIndex string) (pluginapi.HostAuthGetResponse, error) {
+			hostMu.Lock()
+			defer hostMu.Unlock()
+			return pluginapi.HostAuthGetResponse{
+				AuthIndex: authIndex,
+				Name:      fileName,
+				JSON:      append(json.RawMessage(nil), files[authIndex]...),
+			}, nil
+		},
+	}
+
+	// During ReportSession hook (network I/O), simulate the user manually disabling the account on disk.
+	httpMock := &sessionStubHTTP{
+		doFn: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			switch {
+			case strings.Contains(req.URL, "/v2/plugin/auth/state"):
+				return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{"state":"st-hook-man","authUrl":"https://www.workbuddy.cn/login?state=st-hook-man"}}`)}, nil
+			case strings.Contains(req.URL, "/v2/plugin/auth/token"):
+				return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{"accessToken":"at-new","refreshToken":"rt-new","expiresIn":3600,"domain":"www.workbuddy.cn","uid":"` + uid + `"}}`)}, nil
+			case strings.HasSuffix(req.URL, "/v2/plugin/account"):
+				return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{"uid":"` + uid + `","domain":"www.workbuddy.cn"}}`)}, nil
+			case strings.HasSuffix(req.URL, "/v2/plugin/auth/sessions/report"):
+				manualCred := initialCred.Clone()
+				manualCred.Disabled = true
+				manualCred.DisabledBy = authstore.DisabledByUser
+				manualCred.DisabledReason = "operator paused during relogin"
+				manualRaw, _ := authstore.Marshal(manualCred)
+				hostMu.Lock()
+				files[fileName] = manualRaw
+				hostMu.Unlock()
+				return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{}}`)}, nil
+			default:
+				return pluginapi.HTTPResponse{StatusCode: http.StatusNotFound}, nil
+			}
+		},
+	}
+
+	tracker := authstore.NewReloginTracker()
+	p := New(httpMock, nil, func() config.Config { return cfg })
+	p.SetAuthHost(authHost)
+	p.SetReloginTracker(tracker)
+
+	start, err := p.StartLogin(context.Background(), pluginapi.AuthLoginStartRequest{Provider: region.ProviderCN})
+	if err != nil {
+		t.Fatalf("StartLogin error: %v", err)
+	}
+	poll, err := p.PollLogin(context.Background(), pluginapi.AuthLoginPollRequest{
+		Provider: region.ProviderCN,
+		State:    start.State,
+	})
+	if err != nil || poll.Status != pluginapi.AuthLoginStatusSuccess {
+		t.Fatalf("PollLogin failed: status=%q err=%v", poll.Status, err)
+	}
+
+	// applyReloginExistingState ran AFTER ReportSession, saw the manual disable,
+	// so Auth.Metadata MUST NOT emit "disabled": false (nor clear disabled_by).
+	if _, hasDisabled := poll.Auth.Metadata["disabled"]; hasDisabled {
+		t.Fatalf("manual disable during hook must NOT emit disabled key in Auth.Metadata: %+v", poll.Auth.Metadata)
+	}
+	if _, hasDisabledBy := poll.Auth.Metadata["disabled_by"]; hasDisabledBy {
+		t.Fatalf("manual disable during hook must NOT emit disabled_by key in Auth.Metadata: %+v", poll.Auth.Metadata)
+	}
+	// Existing device identity must still be preserved.
+	if poll.Auth.Metadata["device_id"] != "stable-dev-id" {
+		t.Fatalf("expected preserved device_id=stable-dev-id, got %v", poll.Auth.Metadata["device_id"])
+	}
+}
+
+type dynamicSessionAuthHost struct {
+	entries []pluginapi.HostAuthFileEntry
+	getFn   func(authIndex string) (pluginapi.HostAuthGetResponse, error)
+}
+
+func (h *dynamicSessionAuthHost) AuthList(_ context.Context) ([]pluginapi.HostAuthFileEntry, error) {
+	return h.entries, nil
+}
+func (h *dynamicSessionAuthHost) AuthGet(_ context.Context, authIndex string) (pluginapi.HostAuthGetResponse, error) {
+	return h.getFn(authIndex)
+}
+func (h *dynamicSessionAuthHost) AuthGetRuntime(_ context.Context, authIndex string) (pluginapi.HostAuthFileEntry, error) {
+	return pluginapi.HostAuthFileEntry{AuthIndex: authIndex, Name: authIndex}, nil
+}
+func (h *dynamicSessionAuthHost) AuthSave(_ context.Context, _ string, _ json.RawMessage) (pluginapi.HostAuthSaveResponse, error) {
+	return pluginapi.HostAuthSaveResponse{}, nil
 }

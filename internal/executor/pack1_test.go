@@ -176,7 +176,7 @@ func TestExecutorAuthErrorObserverClassification(t *testing.T) {
 				var gotAuthID string
 				var gotKind authstore.Auth401Kind
 				var gotStatus int
-				exec.SetAuthErrorObserver(func(_ context.Context, authID string, _ authstore.Credential, cls authstore.Auth401Classification, httpStatus int) {
+				exec.SetAuthErrorObserver(func(_ context.Context, authID string, _ authstore.Credential, cls authstore.Auth401Classification, httpStatus int, _ time.Time) {
 					obsCalls++
 					gotAuthID = authID
 					gotKind = cls.Kind

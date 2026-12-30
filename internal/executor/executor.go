@@ -86,7 +86,7 @@ type Executor struct {
 
 	observerMu      sync.RWMutex
 	quotaErrFunc    func(authIndex string)
-	authErrFunc     func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int)
+	authErrFunc     func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int, observedAt time.Time)
 	revocationCheck func(cred authstore.Credential) bool
 	sessionProbe    SessionStatusProbe
 
@@ -109,7 +109,7 @@ func (e *Executor) SetQuotaErrorObserver(fn func(authIndex string)) {
 // SetAuthErrorObserver registers a callback invoked whenever an upstream HTTP 401
 // classifies as Auth401SessionRevoked or Auth401TokenRejected. Bare gateway HTML
 // 401s (Auth401GatewayHTML) never trigger this observer.
-func (e *Executor) SetAuthErrorObserver(fn func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int)) {
+func (e *Executor) SetAuthErrorObserver(fn func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int, observedAt time.Time)) {
 	if e == nil {
 		return
 	}
@@ -182,6 +182,7 @@ func (e *Executor) observeAuth401Classified(ctx context.Context, authID string, 
 	if cls.Kind != authstore.Auth401SessionRevoked && cls.Kind != authstore.Auth401TokenRejected {
 		return
 	}
+	observedAt := nowFn()
 	if cls.Kind == authstore.Auth401SessionRevoked {
 		if b := e.Breaker(); b != nil {
 			b.RecordRevocation(cred.RegionEnum(), cred.UID)
@@ -191,7 +192,7 @@ func (e *Executor) observeAuth401Classified(ctx context.Context, authID string, 
 	fn := e.authErrFunc
 	e.observerMu.RUnlock()
 	if fn != nil {
-		fn(ctx, authID, cred, cls, status)
+		fn(ctx, authID, cred, cls, status, observedAt)
 	}
 }
 
@@ -374,10 +375,11 @@ func (e *Executor) handleTransportError(
 		}
 	}
 	// 4. Unknown / probe error (404, 5xx, timeout, non-desktop, or nil prober):
-	// do not retry the large payload, and avoid falsely claiming a definite 413.
+	// return request_scoped with HTTP 502 so CPA does not failover/replay the
+	// large payload onto another credential and we do not falsely claim a definite 413.
 	return &pluginabi.Error{
-		Code:             "upstream_error",
-		Message:          "large request payload reset by upstream gateway (session status unknown)",
+		Code:             pluginabi.ErrorCodeRequestScoped,
+		Message:          "upstream connection reset on large request (session status unknown)",
 		HTTPStatus:       http.StatusBadGateway,
 		Retryable:        false,
 		CredentialScoped: false,

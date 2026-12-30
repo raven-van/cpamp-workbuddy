@@ -20,6 +20,7 @@ import (
 	"github.com/raven-van/cpamp-workbuddy/internal/authstore"
 	"github.com/raven-van/cpamp-workbuddy/internal/config"
 	"github.com/raven-van/cpamp-workbuddy/internal/hostclient"
+	"github.com/raven-van/cpamp-workbuddy/internal/oauth"
 	"github.com/raven-van/cpamp-workbuddy/internal/region"
 )
 
@@ -320,7 +321,7 @@ func TestLargePayloadRSTStopsAtOneAttemptAndProbesSessionStatus(t *testing.T) {
 		var authObserved atomic.Int32
 		exec := New(httpMock, &fakeBridge{}, res, nil, func() config.Config { return cfg })
 		exec.SetSessionStatusProbe(probe)
-		exec.SetAuthErrorObserver(func(context.Context, string, authstore.Credential, authstore.Auth401Classification, int) {
+		exec.SetAuthErrorObserver(func(context.Context, string, authstore.Credential, authstore.Auth401Classification, int, time.Time) {
 			authObserved.Add(1)
 		})
 
@@ -383,7 +384,7 @@ func TestLargePayloadRSTStopsAtOneAttemptAndProbesSessionStatus(t *testing.T) {
 		exec.SetSessionStatusProbe(probe)
 		// Pre-record 1 other CN account revocation so this 2nd account opens the breaker.
 		exec.Breaker().RecordRevocation(region.RegionCN, "uid-other-cn")
-		exec.SetAuthErrorObserver(func(_ context.Context, authID string, _ authstore.Credential, cls authstore.Auth401Classification, status int) {
+		exec.SetAuthErrorObserver(func(_ context.Context, authID string, _ authstore.Credential, cls authstore.Auth401Classification, status int, _ time.Time) {
 			observedAuthID = authID
 			observedCls = cls
 			observedStatus = status
@@ -599,10 +600,99 @@ func TestLargePayloadRSTStopsAtOneAttemptAndProbesSessionStatus(t *testing.T) {
 				if attempts.Load() != 1 {
 					t.Fatalf("attempts = %d, want 1 (must not retry large payload)", attempts.Load())
 				}
-				if abiErr.HTTPStatus != http.StatusBadGateway || abiErr.Code != "upstream_error" || abiErr.Retryable || abiErr.CredentialScoped {
+				if abiErr.HTTPStatus != http.StatusBadGateway ||
+					abiErr.Code != pluginabi.ErrorCodeRequestScoped ||
+					abiErr.Retryable ||
+					abiErr.CredentialScoped ||
+					abiErr.Message != "upstream connection reset on large request (session status unknown)" {
 					t.Fatalf("unexpected unknown-probe error: %+v", abiErr)
+				}
+
+				// Verify the exact CPA ABI wire envelope JSON carries request_scoped + 502 + credential_scoped=false.
+				wireBytes, marshalErr := json.Marshal(pluginabi.Envelope{OK: false, Error: abiErr})
+				if marshalErr != nil {
+					t.Fatalf("marshal pluginabi.Envelope failed: %v", marshalErr)
+				}
+				var wire struct {
+					OK    bool           `json:"ok"`
+					Error map[string]any `json:"error"`
+				}
+				if unmarshalErr := json.Unmarshal(wireBytes, &wire); unmarshalErr != nil {
+					t.Fatalf("unmarshal pluginabi.Envelope failed: %v", unmarshalErr)
+				}
+				if wire.OK {
+					t.Fatalf("wire envelope ok=true, want false: %s", string(wireBytes))
+				}
+				if wire.Error["code"] != pluginabi.ErrorCodeRequestScoped {
+					t.Fatalf("wire error.code = %v, want %q (%s)", wire.Error["code"], pluginabi.ErrorCodeRequestScoped, string(wireBytes))
+				}
+				if wire.Error["http_status"] != float64(http.StatusBadGateway) {
+					t.Fatalf("wire error.http_status = %v, want %d (%s)", wire.Error["http_status"], http.StatusBadGateway, string(wireBytes))
+				}
+				if cs, hasCS := wire.Error["credential_scoped"]; hasCS && cs != false {
+					t.Fatalf("wire error.credential_scoped = %v, want false (%s)", cs, string(wireBytes))
 				}
 			})
 		}
 	})
+
+	t.Run("probe_html_200_via_oauth_provider_returns_502_request_scoped_not_413", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.CNMaxRPM = 0
+		cfg.CNProfile = region.CNProfileDesktop
+
+		var attempts atomic.Int32
+		execHTTP := &fakeHTTP{
+			do: func(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				attempts.Add(1)
+				return pluginapi.HTTPResponse{}, io.EOF
+			},
+		}
+		probeHTTP := &fakeHTTP{
+			do: func(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				return pluginapi.HTTPResponse{
+					StatusCode: http.StatusOK,
+					Headers:    http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+					Body:       []byte("<!DOCTYPE html><html><body>Gateway Login Page</body></html>"),
+				}, nil
+			},
+		}
+		oauthProv := oauth.New(probeHTTP, nil, func() config.Config { return cfg })
+		exec := New(execHTTP, &fakeBridge{}, res, nil, func() config.Config { return cfg })
+		exec.SetSessionStatusProbe(oauthSessionProbeBridge{oauth: oauthProv})
+
+		_, err := exec.Execute(context.Background(), pluginapi.ExecutorRequest{
+			AuthProvider: region.ProviderCN,
+			AuthID:       "auth-eof-html200",
+			Model:        "deepseek-v4.1-flash",
+			Payload:      hugePayload,
+			StorageJSON:  deskRaw,
+		})
+		var abiErr *pluginabi.Error
+		if !errors.As(err, &abiErr) {
+			t.Fatalf("expected *pluginabi.Error, got %T (%v)", err, err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts = %d, want 1", attempts.Load())
+		}
+		if abiErr.HTTPStatus != http.StatusBadGateway || abiErr.Code != pluginabi.ErrorCodeRequestScoped || abiErr.CredentialScoped {
+			t.Fatalf("HTML 200 probe must return 502 request_scoped (never 413), got %+v", abiErr)
+		}
+	})
+}
+
+type oauthSessionProbeBridge struct {
+	oauth *oauth.Provider
+}
+
+func (a oauthSessionProbeBridge) ProbeSessionStatus(ctx context.Context, cred authstore.Credential) (SessionProbeResult, error) {
+	res, err := a.oauth.ProbeSessionStatus(ctx, cred)
+	return SessionProbeResult{
+		Active:         res.Active,
+		Revoked:        res.Revoked,
+		TokenRejected:  res.TokenRejected,
+		HTTPStatus:     res.HTTPStatus,
+		UpstreamCode:   res.UpstreamCode,
+		Classification: res.Classification,
+	}, err
 }

@@ -145,7 +145,7 @@ func TestRecordExternalAuthFailurePersistenceAndGuards(t *testing.T) {
 		// 1. Gateway HTML 401 -> zero saves, zero penalty.
 		sched.RecordExternalAuthFailure(context.Background(), c.FileName(), c, authstore.Auth401Classification{
 			Kind: authstore.Auth401GatewayHTML,
-		}, http.StatusUnauthorized)
+		}, http.StatusUnauthorized, now)
 		if len(host.savedCalls()) != 0 {
 			t.Fatalf("GatewayHTML wrote %d saves, want 0", len(host.savedCalls()))
 		}
@@ -154,7 +154,7 @@ func TestRecordExternalAuthFailurePersistenceAndGuards(t *testing.T) {
 		sched.RecordExternalAuthFailure(context.Background(), c.FileName(), c, authstore.Auth401Classification{
 			Kind:         authstore.Auth401TokenRejected,
 			UpstreamCode: "401",
-		}, http.StatusUnauthorized)
+		}, http.StatusUnauthorized, now)
 		if len(host.savedCalls()) != 0 {
 			t.Fatalf("TokenRejected with AutoDisableOnAuthRejected=false wrote %d saves, want 0", len(host.savedCalls()))
 		}
@@ -163,7 +163,7 @@ func TestRecordExternalAuthFailurePersistenceAndGuards(t *testing.T) {
 		sched.RecordExternalAuthFailure(context.Background(), c.FileName(), c, authstore.Auth401Classification{
 			Kind:         authstore.Auth401SessionRevoked,
 			UpstreamCode: "12153",
-		}, http.StatusUnauthorized)
+		}, http.StatusUnauthorized, now)
 
 		if len(host.savedCalls()) != 1 {
 			t.Fatalf("SessionRevoked saves = %d, want 1", len(host.savedCalls()))
@@ -192,7 +192,7 @@ func TestRecordExternalAuthFailurePersistenceAndGuards(t *testing.T) {
 		sched.RecordExternalAuthFailure(context.Background(), c.FileName(), c, authstore.Auth401Classification{
 			Kind:         authstore.Auth401SessionRevoked,
 			UpstreamCode: "12153",
-		}, http.StatusUnauthorized)
+		}, http.StatusUnauthorized, now)
 
 		resp, _ := host.AuthGet(context.Background(), "idx-ext-nodis")
 		disk, _, _ := authstore.Parse(resp.JSON, region.ProviderCN)
@@ -243,7 +243,7 @@ func TestRecordExternalAuthFailurePersistenceAndGuards(t *testing.T) {
 		sched.RecordExternalAuthFailure(context.Background(), cMan.FileName(), cMan, authstore.Auth401Classification{
 			Kind:         authstore.Auth401SessionRevoked,
 			UpstreamCode: "12153",
-		}, http.StatusUnauthorized)
+		}, http.StatusUnauthorized, now)
 		respMan, _ := host.AuthGet(context.Background(), "idx-ext-manual")
 		diskMan, _, _ := authstore.Parse(respMan.JSON, region.ProviderCN)
 		if !diskMan.IsRevokedForCurrentRT() || diskMan.ConsecutiveAuthFailures != 1 {
@@ -260,7 +260,7 @@ func TestRecordExternalAuthFailurePersistenceAndGuards(t *testing.T) {
 		sched.RecordExternalAuthFailure(context.Background(), cNew.FileName(), cStale, authstore.Auth401Classification{
 			Kind:         authstore.Auth401SessionRevoked,
 			UpstreamCode: "12153",
-		}, http.StatusUnauthorized)
+		}, http.StatusUnauthorized, now)
 		respGen, _ := host.AuthGet(context.Background(), "idx-ext-gen")
 		diskGen, _, _ := authstore.Parse(respGen.JSON, region.ProviderCN)
 		if diskGen.Disabled || diskGen.IsRevokedForCurrentRT() || diskGen.RefreshToken != "rt-new-gen" {
@@ -272,7 +272,7 @@ func TestRecordExternalAuthFailurePersistenceAndGuards(t *testing.T) {
 		sched.RecordExternalAuthFailure(context.Background(), "team-a/"+cSub.FileName(), cSub, authstore.Auth401Classification{
 			Kind:         authstore.Auth401SessionRevoked,
 			UpstreamCode: "12153",
-		}, http.StatusUnauthorized)
+		}, http.StatusUnauthorized, now)
 		if len(base.savedCalls()) != savesBefore {
 			t.Fatalf("subdirectory auth file must not call AuthSave")
 		}

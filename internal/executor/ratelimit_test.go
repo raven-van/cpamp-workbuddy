@@ -193,7 +193,7 @@ func TestCNRateLimiterGlobalBypassAndExecutorIntegration(t *testing.T) {
 	exec.RateLimiter().SetJitterFunc(func() float64 { return 0 })
 
 	var authObserverCalls atomic.Int32
-	exec.SetAuthErrorObserver(func(context.Context, string, authstore.Credential, authstore.Auth401Classification, int) {
+	exec.SetAuthErrorObserver(func(context.Context, string, authstore.Credential, authstore.Auth401Classification, int, time.Time) {
 		authObserverCalls.Add(1)
 	})
 

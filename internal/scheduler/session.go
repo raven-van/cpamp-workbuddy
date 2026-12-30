@@ -516,7 +516,7 @@ func (s *Scheduler) handleSessionOutcome(
 		if code == "" {
 			code = "12153"
 		}
-		_, _, _ = s.handleAuthFailureMeta(ctx, cfg, acct, cred, RefreshErrorSessionDead, code, status, true)
+		_, _, _ = s.handleAuthFailureMeta(ctx, cfg, acct, cred, RefreshErrorSessionDead, code, status, true, s.now())
 		s.mu.Lock()
 		delete(s.sessionStates, acct.Key)
 		s.mu.Unlock()

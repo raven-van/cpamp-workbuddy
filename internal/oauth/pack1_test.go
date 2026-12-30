@@ -190,12 +190,14 @@ func TestMarkSessionRevokedAndRevocationObserver(t *testing.T) {
 	var observedAuthID string
 	var observedKind authstore.Auth401Kind
 	var observedStatus int
+	var observedAt time.Time
 	var obsCalls atomic.Int32
-	p.SetRevocationObserver(func(_ context.Context, authID string, _ authstore.Credential, cls authstore.Auth401Classification, httpStatus int) {
+	p.SetRevocationObserver(func(_ context.Context, authID string, _ authstore.Credential, cls authstore.Auth401Classification, httpStatus int, at time.Time) {
 		obsCalls.Add(1)
 		observedAuthID = authID
 		observedKind = cls.Kind
 		observedStatus = httpStatus
+		observedAt = at
 	})
 
 	cred2 := authstore.Credential{
@@ -214,8 +216,8 @@ func TestMarkSessionRevokedAndRevocationObserver(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected RefreshAuth error on 12153")
 	}
-	if obsCalls.Load() != 1 || observedAuthID != cred2.FileName() || observedKind != authstore.Auth401SessionRevoked || observedStatus != http.StatusUnauthorized {
-		t.Fatalf("unexpected observer invocation: calls=%d authID=%q kind=%q status=%d", obsCalls.Load(), observedAuthID, observedKind, observedStatus)
+	if obsCalls.Load() != 1 || observedAuthID != cred2.FileName() || observedKind != authstore.Auth401SessionRevoked || observedStatus != http.StatusUnauthorized || observedAt.IsZero() {
+		t.Fatalf("unexpected observer invocation: calls=%d authID=%q kind=%q status=%d observedAt=%v", obsCalls.Load(), observedAuthID, observedKind, observedStatus, observedAt)
 	}
 
 	// WithSuppressRevocationObserver must suppress observer notification.

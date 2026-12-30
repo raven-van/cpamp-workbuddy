@@ -63,55 +63,143 @@ func TestATOnlyRevocationFingerprintPersistReloadAndRecovery(t *testing.T) {
 		t.Fatalf("replaced AT must clear persisted revocation marker: %+v", reloaded2)
 	}
 
-	// Legacy bare hex RT fingerprint remains recognized for backward compatibility.
-	legacyRT := Credential{
+	// RT credentials emit rollback-compatible bare hex SHA-256 (no "rt:" prefix).
+	rtCred := Credential{
+		Type:         region.ProviderCN,
+		Realm:        string(region.RegionCN),
+		UID:          "uid-rt-bare",
+		AccessToken:  "at-1",
+		RefreshToken: "rt-bare-1",
+	}
+	wantRTBare := TokenFingerprint("rt-bare-1")
+	if got := rtCred.SessionRevocationFingerprint(); got != wantRTBare {
+		t.Fatalf("RT SessionRevocationFingerprint() = %q, want bare hex %q", got, wantRTBare)
+	}
+	rtCred.MarkSessionRevoked(now)
+	if rtCred.RevokedRTFingerprint != wantRTBare {
+		t.Fatalf("RT MarkSessionRevoked wrote %q, want bare hex %q", rtCred.RevokedRTFingerprint, wantRTBare)
+	}
+	rawRT, err := Marshal(rtCred)
+	if err != nil {
+		t.Fatalf("Marshal(rtCred) error: %v", err)
+	}
+	parsedRT, _, err := Parse(rawRT, region.ProviderCN)
+	if err != nil {
+		t.Fatalf("Parse(rtCred) error: %v", err)
+	}
+	if !parsedRT.IsRevokedForCurrentRT() || parsedRT.RevokedRTFingerprint != wantRTBare {
+		t.Fatalf("reloaded bare hex RT fingerprint mismatch: %+v", parsedRT)
+	}
+
+	// Prefixed "rt:<hex>" RT fingerprints remain accepted on read for compatibility.
+	prefixedRT := Credential{
 		Type:                 region.ProviderCN,
 		Realm:                string(region.RegionCN),
-		UID:                  "uid-legacy-rt",
+		UID:                  "uid-prefixed-rt",
 		AccessToken:          "at-1",
-		RefreshToken:         "rt-legacy-1",
-		RevokedRTFingerprint: TokenFingerprint("rt-legacy-1"),
+		RefreshToken:         "rt-prefixed-1",
+		RevokedRTFingerprint: "rt:" + TokenFingerprint("rt-prefixed-1"),
 		SessionRevokedAt:     now.Unix(),
 	}
-	if !legacyRT.IsRevokedForCurrentRT() {
-		t.Fatal("legacy bare hex RT fingerprint must still be recognized as revoked")
+	if !prefixedRT.IsRevokedForCurrentRT() {
+		t.Fatal("prefixed rt:<hex> fingerprint must remain recognized as revoked")
 	}
-	rawLegacy, err := Marshal(legacyRT)
+	rawPrefixed, err := Marshal(prefixedRT)
 	if err != nil {
-		t.Fatalf("Marshal(legacyRT) error: %v", err)
+		t.Fatalf("Marshal(prefixedRT) error: %v", err)
 	}
-	parsedLegacy, _, err := Parse(rawLegacy, region.ProviderCN)
+	parsedPrefixed, _, err := Parse(rawPrefixed, region.ProviderCN)
 	if err != nil {
-		t.Fatalf("Parse(legacyRT) error: %v", err)
+		t.Fatalf("Parse(prefixedRT) error: %v", err)
 	}
-	if !parsedLegacy.IsRevokedForCurrentRT() {
-		t.Fatalf("reloaded legacy bare hex RT fingerprint lost revocation state: %+v", parsedLegacy)
+	if !parsedPrefixed.IsRevokedForCurrentRT() {
+		t.Fatalf("reloaded prefixed rt:<hex> fingerprint lost revocation state: %+v", parsedPrefixed)
 	}
 }
 
-func TestReloginTrackerOrdering(t *testing.T) {
+func TestCredentialGenerationKey(t *testing.T) {
+	c1 := Credential{AccessToken: "at-1", RefreshToken: "rt-1"}
+	want := TokenFingerprint("at-1") + ":" + TokenFingerprint("rt-1")
+	if got := c1.GenerationKey(); got != want {
+		t.Fatalf("GenerationKey() = %q, want %q", got, want)
+	}
+	// Rotating AT while keeping RT must produce a distinct generation key.
+	c2 := Credential{AccessToken: "at-2", RefreshToken: "rt-1"}
+	if c2.GenerationKey() == c1.GenerationKey() {
+		t.Fatalf("AT rotation with same RT must yield distinct GenerationKey: %q", c2.GenerationKey())
+	}
+	// AT-only credential produces "<sha256(at)>:".
+	cAT := Credential{AccessToken: "at-only"}
+	if got := cAT.GenerationKey(); got != TokenFingerprint("at-only")+":" {
+		t.Fatalf("AT-only GenerationKey() = %q", got)
+	}
+	// Empty credential produces "".
+	if got := (Credential{}).GenerationKey(); got != "" {
+		t.Fatalf("empty GenerationKey() = %q, want empty", got)
+	}
+}
+
+func TestReloginTrackerOrderingAndLockAccount(t *testing.T) {
 	tr := NewReloginTracker()
 	t1 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	t2 := t1.Add(time.Second)
 
-	if tr.HasNewerRelogin(region.RegionCN, "u1", "rt:old", t1) {
+	gOld := Credential{AccessToken: "at-old", RefreshToken: "rt-old"}.GenerationKey()
+	gNew := Credential{AccessToken: "at-new", RefreshToken: "rt-new"}.GenerationKey()
+	gSameRTNewAT := Credential{AccessToken: "at-new", RefreshToken: "rt-old"}.GenerationKey()
+
+	if tr.HasNewerRelogin(region.RegionCN, "u1", gOld, t1) {
 		t.Fatal("empty tracker must report false")
 	}
 
-	tr.Record(region.RegionCN, "u1", "rt:new", t2)
-	if !tr.HasNewerRelogin(region.RegionCN, "u1", "rt:old", t1) {
-		t.Fatal("newer relogin with different fp must return true")
+	tr.Record(region.RegionCN, "u1", gNew, t2)
+	if !tr.HasNewerRelogin(region.RegionCN, "u1", gOld, t1) {
+		t.Fatal("newer relogin with different generation key must return true")
 	}
-	if !tr.HasNewerRelogin(region.RegionCN, "u1", "rt:old", t2) {
-		t.Fatal("same-timestamp relogin with different fp must return true")
+	if !tr.HasNewerRelogin(region.RegionCN, "u1", gOld, t2) {
+		t.Fatal("same-timestamp relogin with different generation key must return true")
 	}
-	if tr.HasNewerRelogin(region.RegionCN, "u1", "rt:new", t1) {
-		t.Fatal("matching fingerprint must not report newer relogin")
+	if !tr.HasNewerRelogin(region.RegionCN, "u1", gOld, time.Time{}) {
+		t.Fatal("zero observedAt with different generation key must return true")
 	}
-	if tr.HasNewerRelogin(region.RegionCN, "u1", "rt:old", t2.Add(time.Second)) {
+	if tr.HasNewerRelogin(region.RegionCN, "u1", gNew, t1) {
+		t.Fatal("matching generation key must not report newer relogin")
+	}
+	if tr.HasNewerRelogin(region.RegionCN, "u1", gOld, t2.Add(time.Second)) {
 		t.Fatal("revocation observed AFTER relogin must not be blocked by older relogin")
 	}
-	if tr.HasNewerRelogin(region.RegionGlobal, "u1", "rt:old", t1) {
+	if tr.HasNewerRelogin(region.RegionGlobal, "u1", gOld, t1) {
 		t.Fatal("different region must remain isolated")
+	}
+
+	// Same RT with rotated AT is a distinct generation key.
+	tr.Record(region.RegionCN, "u2", gSameRTNewAT, t2)
+	if !tr.HasNewerRelogin(region.RegionCN, "u2", gOld, t1) {
+		t.Fatal("AT-only rotation relogin must be treated as newer generation")
+	}
+
+	// LockAccount serializes concurrent callers on the same (region, uid)
+	// while allowing different regions/UIDs to proceed without blocking.
+	unlock := tr.LockAccount(region.RegionCN, "u1")
+	acquired := make(chan struct{})
+	go func() {
+		u2 := tr.LockAccount(region.RegionCN, "u1")
+		close(acquired)
+		u2()
+	}()
+	select {
+	case <-acquired:
+		t.Fatal("second LockAccount on same (region, uid) acquired while first held")
+	case <-time.After(30 * time.Millisecond):
+	}
+	// Different region must not be blocked.
+	unlockOther := tr.LockAccount(region.RegionGlobal, "u1")
+	unlockOther()
+
+	unlock()
+	select {
+	case <-acquired:
+	case <-time.After(time.Second):
+		t.Fatal("second LockAccount did not acquire after first unlocked")
 	}
 }

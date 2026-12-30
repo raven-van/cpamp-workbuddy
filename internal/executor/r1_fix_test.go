@@ -64,7 +64,7 @@ func TestSSEHTTP200Code12153TriggersRevocationBreakerAndShortCircuit(t *testing.
 				defer revMu.Unlock()
 				return revokedFPs[c.SessionRevocationFingerprint()]
 			})
-			exec.SetAuthErrorObserver(func(_ context.Context, _ string, c authstore.Credential, cls authstore.Auth401Classification, status int) {
+			exec.SetAuthErrorObserver(func(_ context.Context, _ string, c authstore.Credential, cls authstore.Auth401Classification, status int, _ time.Time) {
 				if cls.Kind == authstore.Auth401SessionRevoked && status == http.StatusUnauthorized {
 					revMu.Lock()
 					revokedFPs[c.SessionRevocationFingerprint()] = true

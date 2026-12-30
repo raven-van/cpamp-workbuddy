@@ -209,14 +209,17 @@ func TestReloginTrackerAbortsStaleRevocationSave(t *testing.T) {
 	s.SetClock(func() time.Time { return now })
 	s.SetReloginTracker(tracker)
 
-	// Record a newer re-login with a different fingerprint for the same (region, uid).
-	tracker.Record(region.RegionCN, credOld.UID, "rt:"+authstore.TokenFingerprint("rt-new"), now.Add(time.Second))
+	// Record a newer re-login with a different generation key for the same (region, uid).
+	credNew := credOld.Clone()
+	credNew.AccessToken = "at-new"
+	credNew.RefreshToken = "rt-new"
+	tracker.Record(region.RegionCN, credOld.UID, credNew.GenerationKey(), now.Add(time.Second))
 
 	// Delayed revocation persistence for credOld arrives before CPA overwrote disk file.
 	s.RecordExternalAuthFailure(context.Background(), credOld.FileName(), credOld, authstore.Auth401Classification{
 		Kind:         authstore.Auth401SessionRevoked,
 		UpstreamCode: "12153",
-	}, http.StatusUnauthorized)
+	}, http.StatusUnauthorized, now)
 
 	host.mu.Lock()
 	saves := len(host.saves)
@@ -264,12 +267,12 @@ func TestAsyncDedupAndAlreadyRevokedShortCircuitAndAutoDisabledKeepalive12153(t 
 
 		cls := authstore.Auth401Classification{Kind: authstore.Auth401SessionRevoked, UpstreamCode: "12153"}
 		// First async dispatch enters AuthGet and pauses.
-		s.RecordExternalAuthFailureAsync(context.Background(), cred.FileName(), cred, cls, http.StatusUnauthorized)
+		s.RecordExternalAuthFailureAsync(context.Background(), cred.FileName(), cred, cls, http.StatusUnauthorized, now)
 		<-entered
 
 		// Concurrent burst of 10 identical calls must be deduplicated in flight.
 		for range 10 {
-			s.RecordExternalAuthFailureAsync(context.Background(), cred.FileName(), cred, cls, http.StatusUnauthorized)
+			s.RecordExternalAuthFailureAsync(context.Background(), cred.FileName(), cred, cls, http.StatusUnauthorized, now)
 		}
 		close(release)
 
@@ -286,7 +289,7 @@ func TestAsyncDedupAndAlreadyRevokedShortCircuitAndAutoDisabledKeepalive12153(t 
 		}
 
 		// Subsequent synchronous call on already-revoked & disabled file must skip redundant write.
-		s.RecordExternalAuthFailure(context.Background(), cred.FileName(), cred, cls, http.StatusUnauthorized)
+		s.RecordExternalAuthFailure(context.Background(), cred.FileName(), cred, cls, http.StatusUnauthorized, now)
 		host.mu.Lock()
 		savesAfterRepeat := len(host.saves)
 		host.mu.Unlock()
@@ -338,6 +341,104 @@ func TestAsyncDedupAndAlreadyRevokedShortCircuitAndAutoDisabledKeepalive12153(t 
 			t.Fatalf("auto-disabled probe 12153 must persist revoked_rt_fp regardless of AutoDisableOnAuthRejected: %+v", persisted)
 		}
 	})
+}
+
+func TestAsyncDedupGenerationKeyAllowsNewGenerationWhileOldInFlight(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	credG0 := authstore.Credential{
+		Type:         region.ProviderCN,
+		Realm:        string(region.RegionCN),
+		UID:          "uid-gen-dedup",
+		AccessToken:  "at-g0",
+		RefreshToken: "rt-g0",
+	}
+	credG1 := credG0.Clone()
+	credG1.AccessToken = "at-g1"
+	credG1.RefreshToken = "rt-g1"
+
+	host := newFakeAuthHost()
+	host.addCredential("idx-gen-dedup", credG0.FileName(), credG0, nil)
+
+	// Block G0's AuthGet (inside mutateCredentialWithReloginGuard) until G1 is
+	// committed to disk and G1's 12153 async save has been dispatched.
+	g0InFlight := make(chan struct{}, 1)
+	releaseG0 := make(chan struct{})
+	var armBlock atomic.Bool
+	slowHost := &blockingGetAuthHost{
+		fakeAuthHost: host,
+		onGet: func() {
+			if armBlock.CompareAndSwap(true, false) {
+				select {
+				case g0InFlight <- struct{}{}:
+				default:
+				}
+				<-releaseG0
+			}
+		},
+	}
+
+	cfg := config.Default()
+	cfg.AutoDisableOnSessionRevoked = true
+	s := New(slowHost, nil, nil, nil, nil, cfg)
+	s.SetClock(func() time.Time { return now })
+
+	// Pre-populate cached metadata so G0 reaches mutateCredentialWithReloginGuard -> AuthGet directly.
+	if _, err := s.enumerateAccounts(context.Background()); err != nil {
+		t.Fatalf("enumerateAccounts error: %v", err)
+	}
+	armBlock.Store(true)
+
+	cls := authstore.Auth401Classification{Kind: authstore.Auth401SessionRevoked, UpstreamCode: "12153"}
+	// 1. Dispatch G0 revocation async and wait until it is actively in-flight inside AuthGet.
+	s.RecordExternalAuthFailureAsync(context.Background(), credG0.FileName(), credG0, cls, http.StatusUnauthorized, now)
+	<-g0InFlight
+
+	// 2. Commit freshly re-logged G1 onto disk while G0 is still in-flight.
+	rawG1, err := authstore.Marshal(credG1)
+	if err != nil {
+		t.Fatalf("Marshal(credG1) error: %v", err)
+	}
+	host.mu.Lock()
+	host.payload["idx-gen-dedup"] = rawG1
+	host.mu.Unlock()
+
+	// 3. Trigger 12153 on G1 while G0 is still in-flight: must NOT be dropped by dedup!
+	s.RecordExternalAuthFailureAsync(context.Background(), credG1.FileName(), credG1, cls, http.StatusUnauthorized, now.Add(time.Second))
+
+	// 4. Release G0 and wait for both async tasks to finish.
+	close(releaseG0)
+	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := s.Quiesce(shutCtx); err != nil {
+		t.Fatalf("Quiesce error: %v", err)
+	}
+
+	// G0 must have skipped writing (AT/RT generation guard saw G1 on disk),
+	// while G1 must NOT have been deduped and must have persisted revoked_rt_fp + disabled=true.
+	host.mu.Lock()
+	saves := len(host.saves)
+	host.mu.Unlock()
+	if saves != 1 {
+		t.Fatalf("expected exactly 1 save (G1 persisted, G0 skipped), got %d", saves)
+	}
+	resp, err := host.AuthGet(context.Background(), "idx-gen-dedup")
+	if err != nil {
+		t.Fatalf("AuthGet error: %v", err)
+	}
+	persisted, _, err := authstore.Parse(resp.JSON, region.ProviderCN)
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	if persisted.AccessToken != "at-g1" || persisted.RefreshToken != "rt-g1" {
+		t.Fatalf("disk tokens corrupted: at=%q rt=%q", persisted.AccessToken, persisted.RefreshToken)
+	}
+	if !persisted.IsRevokedForCurrentRT() || persisted.RevokedRTFingerprint != authstore.TokenFingerprint("rt-g1") {
+		t.Fatalf("G1 revoked_rt_fp not persisted: %+v", persisted)
+	}
+	if !persisted.Disabled || persisted.DisabledBy != authstore.DisabledBySchedulerAuth {
+		t.Fatalf("G1 not auto-disabled: disabled=%v by=%q", persisted.Disabled, persisted.DisabledBy)
+	}
 }
 
 type blockingGetAuthHost struct {

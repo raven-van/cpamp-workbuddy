@@ -229,3 +229,38 @@ func TestExecutorTripsCNBreakerAndShortCircuitsOnlyCN(t *testing.T) {
 		t.Fatalf("Global upstream calls = %d, want 2", glUpstreamCalls.Load())
 	}
 }
+
+func TestCNRevocationBreakerDoesNotOverwriteNewerTimestampWithOlderEvent(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	now := t0.Add(4 * time.Minute)
+
+	b := NewCNRevocationBreaker(CNBreakerConfig{
+		Enabled:   true,
+		Threshold: 2,
+		Window:    5 * time.Minute,
+		Pause:     10 * time.Minute,
+	})
+	b.SetClock(func() time.Time { return now })
+
+	// 1. Record uid-1 at t0+4m (expires at t0+9m).
+	if b.RecordRevocationAt(region.RegionCN, "uid-1", t0.Add(4*time.Minute)) {
+		t.Fatal("breaker should stay closed after 1st UID")
+	}
+
+	// 2. Late older event for uid-1 arrives at now=t0+4m30s with observedAt=t0+1m
+	//    (which would expire at t0+6m if it overwrote the newer timestamp).
+	now = t0.Add(4*time.Minute + 30*time.Second)
+	if b.RecordRevocationAt(region.RegionCN, "uid-1", t0.Add(1*time.Minute)) {
+		t.Fatal("duplicate UID must not trip breaker")
+	}
+
+	// 3. Advance to t0+6m30s: past t0+1m+5m, but still within t0+4m+5m!
+	//    A 2nd distinct UID must still trip the breaker because uid-1 kept t0+4m.
+	now = t0.Add(6*time.Minute + 30*time.Second)
+	if !b.RecordRevocationAt(region.RegionCN, "uid-2", now) {
+		t.Fatal("breaker must trip: late older event for uid-1 must not pull its expiry earlier")
+	}
+	if !b.IsOpen(region.RegionCN) {
+		t.Fatal("expected CN breaker to be open")
+	}
+}

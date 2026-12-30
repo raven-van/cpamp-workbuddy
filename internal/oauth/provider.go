@@ -94,7 +94,7 @@ type Provider struct {
 	reloginTracker *authstore.ReloginTracker
 
 	observerMu         sync.RWMutex
-	revocationObserver func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int)
+	revocationObserver func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int, observedAt time.Time)
 }
 
 type suppressRevocationObserverKey struct{}
@@ -161,7 +161,7 @@ func (p *Provider) getReloginTracker() *authstore.ReloginTracker {
 
 // SetRevocationObserver registers a callback invoked when refreshOnce confirms
 // Auth401SessionRevoked so revocation metadata can be persisted to disk.
-func (p *Provider) SetRevocationObserver(fn func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int)) {
+func (p *Provider) SetRevocationObserver(fn func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int, observedAt time.Time)) {
 	if p == nil {
 		return
 	}
@@ -170,7 +170,7 @@ func (p *Provider) SetRevocationObserver(fn func(ctx context.Context, authID str
 	p.observerMu.Unlock()
 }
 
-func (p *Provider) notifyRevocation(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int) {
+func (p *Provider) notifyRevocation(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int, observedAt time.Time) {
 	if p == nil || shouldSuppressRevocationObserver(ctx) {
 		return
 	}
@@ -178,7 +178,7 @@ func (p *Provider) notifyRevocation(ctx context.Context, authID string, cred aut
 	fn := p.revocationObserver
 	p.observerMu.RUnlock()
 	if fn != nil {
-		fn(ctx, authID, cred, cls, httpStatus)
+		fn(ctx, authID, cred, cls, httpStatus, observedAt)
 	}
 }
 
@@ -835,7 +835,9 @@ func (p *Provider) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollReq
 		}
 	}
 
-	p.applyReloginExistingState(ctx, reg, cfg, &cred)
+	// Run network post-login hooks (ReportSession / Checkin) FIRST so that any
+	// user disable or concurrent revocation write that happens during hooks is
+	// reflected when applyReloginExistingState inspects fresh disk state below.
 	if hookErr := p.runPostLoginHooks(ctx, reg, cfg, ep, cred); hookErr != nil {
 		p.deleteSession(req.State)
 		return pluginapi.AuthLoginPollResponse{
@@ -846,12 +848,19 @@ func (p *Provider) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollReq
 
 	p.deleteSession(req.State)
 
+	tracker := p.getReloginTracker()
+	if tracker != nil && strings.TrimSpace(cred.UID) != "" {
+		unlock := tracker.LockAccount(reg, cred.UID)
+		defer unlock()
+	}
+
+	p.applyReloginExistingState(ctx, reg, cfg, &cred)
 	authData, err := cred.ToAuthData("", now)
 	if err != nil {
 		return pluginapi.AuthLoginPollResponse{}, fmt.Errorf("poll workbuddy login: build auth data: %w", err)
 	}
-	if tracker := p.getReloginTracker(); tracker != nil {
-		tracker.Record(reg, cred.UID, cred.SessionRevocationFingerprint(), p.now())
+	if tracker != nil {
+		tracker.Record(reg, cred.UID, cred.GenerationKey(), p.now())
 	}
 	return pluginapi.AuthLoginPollResponse{
 		Status: pluginapi.AuthLoginStatusSuccess,
@@ -1229,6 +1238,13 @@ func classifySessionResponse(resp pluginapi.HTTPResponse) (SessionStatusResult, 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if hasStrictCode && strictCode != 0 {
 			return res, fmt.Errorf("upstream code %d", strictCode)
+		}
+		if len(body) == 0 {
+			res.Active = true
+			return res, nil
+		}
+		if body[0] == '<' || !json.Valid(body) {
+			return res, fmt.Errorf("upstream status %d: non-JSON response body", resp.StatusCode)
 		}
 		res.Active = true
 		return res, nil
@@ -1962,9 +1978,10 @@ func (p *Provider) refreshOnce(ctx context.Context, authID, key string, reg regi
 		)
 		switch cls.Kind {
 		case authstore.Auth401SessionRevoked:
-			p.markGenRevoked(key, rtFP, p.now())
+			observedAt := p.now()
+			p.markGenRevoked(key, rtFP, observedAt)
 			p.log(ctx, "warn", "workbuddy token refresh session revoked", diag)
-			p.notifyRevocation(ctx, authID, cred, cls, resp.StatusCode)
+			p.notifyRevocation(ctx, authID, cred, cls, resp.StatusCode, observedAt)
 			return authstore.Credential{}, ErrSessionDead
 		case authstore.Auth401GatewayHTML, authstore.Auth401TokenRejected:
 			p.log(ctx, "warn", "workbuddy token refresh edge rejected", diag)

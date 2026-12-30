@@ -536,14 +536,26 @@ func TokenFingerprint12(token string) string {
 	return fp
 }
 
+// GenerationKey returns a composite generation identifier combining both
+// AccessToken and RefreshToken SHA-256 fingerprints ("<sha256(at)>:<sha256(rt)>"),
+// or "" when both tokens are empty.
+func (c Credential) GenerationKey() string {
+	atFP := TokenFingerprint(c.AccessToken)
+	rtFP := TokenFingerprint(c.RefreshToken)
+	if atFP == "" && rtFP == "" {
+		return ""
+	}
+	return atFP + ":" + rtFP
+}
+
 // SessionRevocationFingerprint returns the revocation marker fingerprint bound
 // to the credential's active token generation:
-//   - "rt:" + sha256Hex(RefreshToken) when RefreshToken is non-empty
+//   - sha256Hex(RefreshToken) (bare hex, rollback-compatible) when RefreshToken is non-empty
 //   - "at:" + sha256Hex(AccessToken) when RefreshToken is empty and AccessToken is non-empty
 //   - "" when neither token is set
 func (c Credential) SessionRevocationFingerprint() string {
 	if rtFP := TokenFingerprint(c.RefreshToken); rtFP != "" {
-		return "rt:" + rtFP
+		return rtFP
 	}
 	if atFP := TokenFingerprint(c.AccessToken); atFP != "" {
 		return "at:" + atFP
@@ -557,8 +569,9 @@ func revokedFingerprintMatches(revokedFP, refreshToken, accessToken string) bool
 		return false
 	}
 	if rtFP := TokenFingerprint(refreshToken); rtFP != "" {
-		// Accept both prefixed "rt:<hex>" and legacy bare "<hex>" RT fingerprints.
-		return revokedFP == "rt:"+rtFP || revokedFP == rtFP
+		// Accept both bare "<hex>" and prefixed "rt:<hex>" RT fingerprints for
+		// bidirectional compatibility across upgrades and rollbacks.
+		return revokedFP == rtFP || revokedFP == "rt:"+rtFP
 	}
 	if atFP := TokenFingerprint(accessToken); atFP != "" {
 		return revokedFP == "at:"+atFP

@@ -727,6 +727,31 @@ func (s *Scheduler) mutateCredentialWithReloginGuard(
 	unlock := s.lockAccount(firstNonEmpty(acct.AuthIndex, acct.FileName, acct.Key))
 	defer unlock()
 
+	reloginReg := acct.Region
+	if !reloginReg.Valid() {
+		reloginReg = acct.Cred.RegionEnum()
+	}
+	reloginUID := strings.TrimSpace(acct.Cred.UID)
+	var unlockRelogin func()
+	if reloginReg.Valid() && reloginUID != "" {
+		unlockRelogin = s.lockReloginAccount(reloginReg, reloginUID)
+		defer func() {
+			if unlockRelogin != nil {
+				unlockRelogin()
+			}
+		}()
+	}
+
+	if !reloginGuardObservedAt.IsZero() && reloginReg.Valid() && reloginUID != "" {
+		if genKey := acct.Cred.GenerationKey(); genKey != "" && s.hasNewerRelogin(reloginReg, reloginUID, genKey, reloginGuardObservedAt) {
+			s.log(ctx, "info", "scheduler aborted stale revocation save: newer re-login recorded", map[string]any{
+				"account":    acct.Key,
+				"uid_masked": acct.Cred.MaskedUID(),
+			})
+			return acct.Cred, errAbortedByNewerRelogin
+		}
+	}
+
 	resp, err := s.authHost.AuthGet(ctx, acct.AuthIndex)
 	if err != nil {
 		s.log(ctx, "error", "scheduler failed to reload latest credential before save; aborting save", map[string]any{
@@ -755,6 +780,15 @@ func (s *Scheduler) mutateCredentialWithReloginGuard(
 		return latest, ErrSubdirectoryAuthReadOnly
 	}
 
+	if unlockRelogin == nil && latest.RegionEnum().Valid() && strings.TrimSpace(latest.UID) != "" {
+		unlockRelogin = s.lockReloginAccount(latest.RegionEnum(), latest.UID)
+		defer func() {
+			if unlockRelogin != nil {
+				unlockRelogin()
+			}
+		}()
+	}
+
 	changed := true
 	if mutate != nil {
 		changed = mutate(&latest)
@@ -762,17 +796,17 @@ func (s *Scheduler) mutateCredentialWithReloginGuard(
 	if !changed {
 		return latest, nil
 	}
-	// Note: CPA's host.auth.save is a non-CAS full-file write. Reloading via
-	// AuthGet and checking the shared in-process ReloginTracker immediately
-	// before host.auth.save prevents delayed revocation persistence from
-	// overwriting a re-login completed in this process; out-of-process edits
-	// remain bounded by the host's non-CAS save API.
+	// Note: CPA's host.auth.save is a non-CAS full-file write. Holding the
+	// shared ReloginTracker per-account lock across AuthGet + HasNewerRelogin +
+	// host.auth.save serializes delayed revocation persistence against PollLogin
+	// completion in this process; out-of-process edits remain bounded by the
+	// host's non-CAS save API.
 	if !reloginGuardObservedAt.IsZero() || latest.IsRevokedForCurrentRT() {
 		obsAt := reloginGuardObservedAt
 		if obsAt.IsZero() && latest.SessionRevokedAt > 0 {
 			obsAt = time.Unix(latest.SessionRevokedAt, 0)
 		}
-		if s.hasNewerRelogin(latest.RegionEnum(), latest.UID, latest.SessionRevocationFingerprint(), obsAt) {
+		if s.hasNewerRelogin(latest.RegionEnum(), latest.UID, latest.GenerationKey(), obsAt) {
 			s.log(ctx, "info", "scheduler aborted stale revocation save: newer re-login recorded", map[string]any{
 				"account":    acct.Key,
 				"uid_masked": latest.MaskedUID(),
@@ -847,7 +881,7 @@ func (s *Scheduler) handleAuthFailure(
 	cause error,
 ) (authstore.Credential, bool, error) {
 	code, status := extractSafeAuthMeta(kind, cause)
-	return s.handleAuthFailureMeta(ctx, cfg, acct, cred, kind, code, status, true)
+	return s.handleAuthFailureMeta(ctx, cfg, acct, cred, kind, code, status, true, s.now())
 }
 
 func extractSafeAuthMeta(kind RefreshErrorKind, cause error) (upstreamCode string, httpStatus int) {
@@ -875,6 +909,7 @@ func (s *Scheduler) RecordExternalAuthFailure(
 	cred authstore.Credential,
 	cls authstore.Auth401Classification,
 	httpStatus int,
+	observedAt time.Time,
 ) {
 	if s == nil {
 		return
@@ -888,6 +923,9 @@ func (s *Scheduler) RecordExternalAuthFailure(
 	default:
 		return
 	}
+	if observedAt.IsZero() {
+		observedAt = s.now()
+	}
 
 	cfg := s.snapshotConfig()
 	acct, found := s.resolveExternalAccount(ctx, authID, cred)
@@ -899,11 +937,11 @@ func (s *Scheduler) RecordExternalAuthFailure(
 			authGenerationFingerprint(cred),
 			cred.ConsecutiveAuthFailures,
 			kind,
-			s.now(),
+			observedAt,
 		)
 		return
 	}
-	_, _, _ = s.handleAuthFailureMeta(ctx, cfg, acct, cred, kind, cls.UpstreamCode, httpStatus, false)
+	_, _, _ = s.handleAuthFailureMeta(ctx, cfg, acct, cred, kind, cls.UpstreamCode, httpStatus, false, observedAt)
 }
 
 func (s *Scheduler) resolveExternalAccount(ctx context.Context, authID string, cred authstore.Credential) (loadedAccount, bool) {
@@ -1005,8 +1043,12 @@ func (s *Scheduler) handleAuthFailureMeta(
 	upstreamCode string,
 	httpStatus int,
 	recordBreaker bool,
+	observedAt time.Time,
 ) (authstore.Credential, bool, error) {
-	now := s.now()
+	now := observedAt
+	if now.IsZero() {
+		now = s.now()
+	}
 	isConfirmedRevocation := kind == RefreshErrorSessionDead
 
 	// Default Option A contract for non-confirmed auth rejections: when
@@ -1052,10 +1094,7 @@ func (s *Scheduler) handleAuthFailureMeta(
 	autoDisabled := false
 	poolEmptyProtected := false
 	sameGeneration := false
-	reloginGuardAt := time.Time{}
-	if isConfirmedRevocation {
-		reloginGuardAt = now
-	}
+	reloginGuardAt := now
 	updated, saveErr := s.mutateCredentialWithReloginGuard(ctx, acct, reloginGuardAt, func(latest *authstore.Credential) bool {
 		// Strict generation isolation: if another writer (e.g. CPA host or re-login)
 		// already replaced AT or RT, never penalize, revoke, disable, or save over it.
@@ -1199,7 +1238,7 @@ func (s *Scheduler) classifyTaskAuthResponse(
 		// Bare edge HTML 401 without revocation evidence: do not penalize or auto-disable.
 		return "failed", fmt.Sprintf("%s upstream edge gateway rejected request (status=%d)", label, resp.StatusCode), true
 	case authstore.Auth401SessionRevoked:
-		_, autoDisabled, saveErr := s.handleAuthFailureMeta(ctx, cfg, acct, acct.Cred, RefreshErrorSessionDead, cls.UpstreamCode, resp.StatusCode, true)
+		_, autoDisabled, saveErr := s.handleAuthFailureMeta(ctx, cfg, acct, acct.Cred, RefreshErrorSessionDead, cls.UpstreamCode, resp.StatusCode, true, s.now())
 		if saveErr != nil {
 			return "failed", fmt.Sprintf("%s session revoked (code=%s status=%d; persist failed)", label, codeLabel, resp.StatusCode), true
 		}
@@ -1208,7 +1247,7 @@ func (s *Scheduler) classifyTaskAuthResponse(
 		}
 		return "auth_failed", fmt.Sprintf("%s session revoked (code=%s status=%d)", label, codeLabel, resp.StatusCode), true
 	default:
-		_, autoDisabled, saveErr := s.handleAuthFailureMeta(ctx, cfg, acct, acct.Cred, RefreshErrorAuthRejected, cls.UpstreamCode, resp.StatusCode, true)
+		_, autoDisabled, saveErr := s.handleAuthFailureMeta(ctx, cfg, acct, acct.Cred, RefreshErrorAuthRejected, cls.UpstreamCode, resp.StatusCode, true, s.now())
 		if saveErr != nil {
 			return "failed", fmt.Sprintf("%s auth rejected (code=%s status=%d; persist failed)", label, codeLabel, resp.StatusCode), true
 		}

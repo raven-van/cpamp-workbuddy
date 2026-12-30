@@ -13,22 +13,24 @@ const reloginTrackerMaxEntries = 2048
 // ReloginRecord captures the latest completed OAuth re-login generation for a
 // (region, uid) pair.
 type ReloginRecord struct {
-	Fingerprint string
-	RecordedAt  time.Time
+	GenerationKey string
+	RecordedAt    time.Time
 }
 
 // ReloginTracker coordinates completed OAuth re-logins against asynchronous
 // revocation persistence so a delayed revocation write never overwrites a newer
 // credential generation returned by PollLogin.
 type ReloginTracker struct {
-	mu      sync.RWMutex
-	records map[string]ReloginRecord
+	mu        sync.RWMutex
+	records   map[string]ReloginRecord
+	acctLocks map[string]*sync.Mutex
 }
 
 // NewReloginTracker constructs an empty ReloginTracker.
 func NewReloginTracker() *ReloginTracker {
 	return &ReloginTracker{
-		records: make(map[string]ReloginRecord),
+		records:   make(map[string]ReloginRecord),
+		acctLocks: make(map[string]*sync.Mutex),
 	}
 }
 
@@ -40,14 +42,45 @@ func reloginTrackerKey(reg region.Region, uid string) string {
 	return string(reg) + ":" + uid
 }
 
-// Record stores the newly completed re-login fingerprint and timestamp for (reg, uid).
-func (t *ReloginTracker) Record(reg region.Region, uid, fingerprint string, at time.Time) {
+// LockAccount acquires a per-(region, uid) mutex to serialize plugin-internal
+// re-login publish against asynchronous revocation persistence. Returns a
+// release function (safe to call once; no-op when tracker or key is empty).
+func (t *ReloginTracker) LockAccount(reg region.Region, uid string) func() {
+	if t == nil {
+		return func() {}
+	}
+	key := reloginTrackerKey(reg, uid)
+	if key == "" {
+		return func() {}
+	}
+
+	t.mu.Lock()
+	if t.acctLocks == nil {
+		t.acctLocks = make(map[string]*sync.Mutex)
+	}
+	acctMu, ok := t.acctLocks[key]
+	if !ok {
+		acctMu = &sync.Mutex{}
+		t.acctLocks[key] = acctMu
+	}
+	t.mu.Unlock()
+
+	acctMu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(acctMu.Unlock)
+	}
+}
+
+// Record stores the newly completed re-login composite AT/RT generation key
+// and timestamp for (reg, uid).
+func (t *ReloginTracker) Record(reg region.Region, uid, genKey string, at time.Time) {
 	if t == nil {
 		return
 	}
 	key := reloginTrackerKey(reg, uid)
-	fp := strings.ToLower(strings.TrimSpace(fingerprint))
-	if key == "" || fp == "" {
+	gk := strings.ToLower(strings.TrimSpace(genKey))
+	if key == "" || gk == "" {
 		return
 	}
 	if at.IsZero() {
@@ -78,14 +111,15 @@ func (t *ReloginTracker) Record(reg region.Region, uid, fingerprint string, at t
 		}
 	}
 	t.records[key] = ReloginRecord{
-		Fingerprint: fp,
-		RecordedAt:  at,
+		GenerationKey: gk,
+		RecordedAt:    at,
 	}
 }
 
-// HasNewerRelogin reports whether a different token generation was recorded for
-// (reg, uid) at or after observedAt.
-func (t *ReloginTracker) HasNewerRelogin(reg region.Region, uid, oldFingerprint string, observedAt time.Time) bool {
+// HasNewerRelogin reports whether a different AT/RT token generation was
+// recorded for (reg, uid) at or after observedAt (or unconditionally when
+// observedAt is zero).
+func (t *ReloginTracker) HasNewerRelogin(reg region.Region, uid, staleGenKey string, observedAt time.Time) bool {
 	if t == nil {
 		return false
 	}
@@ -93,18 +127,18 @@ func (t *ReloginTracker) HasNewerRelogin(reg region.Region, uid, oldFingerprint 
 	if key == "" {
 		return false
 	}
-	oldFP := strings.ToLower(strings.TrimSpace(oldFingerprint))
+	staleGK := strings.ToLower(strings.TrimSpace(staleGenKey))
 
 	t.mu.RLock()
 	rec, ok := t.records[key]
 	t.mu.RUnlock()
-	if !ok || rec.Fingerprint == "" {
+	if !ok || rec.GenerationKey == "" {
 		return false
 	}
-	if oldFP != "" && rec.Fingerprint == oldFP {
+	if staleGK != "" && rec.GenerationKey == staleGK {
 		return false
 	}
-	if !observedAt.IsZero() && rec.RecordedAt.Before(observedAt) {
+	if !observedAt.IsZero() && observedAt.After(rec.RecordedAt) {
 		return false
 	}
 	return true

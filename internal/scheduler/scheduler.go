@@ -194,7 +194,7 @@ type Scheduler struct {
 	cnBreaker              CNRevocationBreaker
 	reloginTracker         *authstore.ReloginTracker
 	// inflightExternalAuth deduplicates concurrent RecordExternalAuthFailureAsync
-	// dispatches keyed by accountKey + ":" + authErrorKind.
+	// dispatches keyed by accountKey + ":" + authErrorKind + ":" + generationKey.
 	inflightExternalAuth map[string]struct{}
 
 	// Independent CN desktop 5.13.x online session lifecycle loop state.
@@ -332,14 +332,27 @@ func (s *Scheduler) SetReloginTracker(t *authstore.ReloginTracker) {
 	s.mu.Unlock()
 }
 
-func (s *Scheduler) hasNewerRelogin(reg region.Region, uid, oldFP string, observedAt time.Time) bool {
+func (s *Scheduler) getReloginTracker() *authstore.ReloginTracker {
 	if s == nil {
-		return false
+		return nil
 	}
 	s.mu.Lock()
 	t := s.reloginTracker
 	s.mu.Unlock()
-	return t != nil && t.HasNewerRelogin(reg, uid, oldFP, observedAt)
+	return t
+}
+
+func (s *Scheduler) lockReloginAccount(reg region.Region, uid string) func() {
+	t := s.getReloginTracker()
+	if t == nil || !reg.Valid() || strings.TrimSpace(uid) == "" {
+		return func() {}
+	}
+	return t.LockAccount(reg, uid)
+}
+
+func (s *Scheduler) hasNewerRelogin(reg region.Region, uid, staleGenKey string, observedAt time.Time) bool {
+	t := s.getReloginTracker()
+	return t != nil && t.HasNewerRelogin(reg, uid, staleGenKey, observedAt)
 }
 
 // SetHostAuthDir records the resolved CPA AuthDir for opt-in write-path validation.
@@ -585,12 +598,15 @@ func (s *Scheduler) IsSessionRevoked(cred authstore.Credential) bool {
 // RecordExternalAuthFailureAsync persists an external executor/oauth auth
 // failure asynchronously under scheduler lifecycle tracking with a 3-second
 // detached timeout so request error responses are never blocked.
+// observedAt is captured synchronously at failure observation time so delayed
+// persistence still detects any re-login completed after observation.
 func (s *Scheduler) RecordExternalAuthFailureAsync(
 	ctx context.Context,
 	authID string,
 	cred authstore.Credential,
 	cls authstore.Auth401Classification,
 	httpStatus int,
+	observedAt time.Time,
 ) {
 	if s == nil {
 		return
@@ -598,7 +614,10 @@ func (s *Scheduler) RecordExternalAuthFailureAsync(
 	if cls.Kind != authstore.Auth401SessionRevoked && cls.Kind != authstore.Auth401TokenRejected {
 		return
 	}
-	dedupKey := accountKey(cred, authID) + ":" + string(cls.Kind)
+	if observedAt.IsZero() {
+		observedAt = s.now()
+	}
+	dedupKey := accountKey(cred, authID) + ":" + string(cls.Kind) + ":" + cred.GenerationKey()
 	s.mu.Lock()
 	if s.shutDown {
 		s.mu.Unlock()
@@ -633,7 +652,7 @@ func (s *Scheduler) RecordExternalAuthFailureAsync(
 			stop := context.AfterFunc(baseCtx, cancel)
 			defer stop()
 		}
-		s.RecordExternalAuthFailure(runCtx, authID, cred, cls, httpStatus)
+		s.RecordExternalAuthFailure(runCtx, authID, cred, cls, httpStatus, observedAt)
 	}()
 }
 

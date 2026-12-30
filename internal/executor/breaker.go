@@ -186,7 +186,9 @@ func (b *CNRevocationBreaker) RecordRevocationAt(reg region.Region, uid string, 
 	if ts.After(now) {
 		ts = now
 	}
-	b.events[uid] = ts
+	if existing, ok := b.events[uid]; !ok || ts.After(existing) {
+		b.events[uid] = ts
+	}
 
 	if b.open {
 		if len(b.events) > b.triggeredCount {

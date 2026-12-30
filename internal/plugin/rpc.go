@@ -188,7 +188,7 @@ func New(hostClient *hostclient.Client) *Runtime {
 	rt.scheduler.SetReloginTracker(rt.reloginTracker)
 	rt.scheduler.SetSessionLifecycleClient(sessionLifecycleAdapter{oauth: rt.oauth})
 	rt.executor.SetSessionStatusProbe(sessionStatusProbeAdapter{oauth: rt.oauth})
-	rt.oauth.SetRevocationObserver(func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int) {
+	rt.oauth.SetRevocationObserver(func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int, observedAt time.Time) {
 		if cls.Kind == authstore.Auth401SessionRevoked && rt.executor != nil {
 			if b := rt.executor.Breaker(); b != nil {
 				b.RecordRevocation(cred.RegionEnum(), cred.UID)
@@ -197,7 +197,7 @@ func New(hostClient *hostclient.Client) *Runtime {
 		if rt.scheduler == nil {
 			return
 		}
-		rt.scheduler.RecordExternalAuthFailureAsync(ctx, authID, cred, cls, httpStatus)
+		rt.scheduler.RecordExternalAuthFailureAsync(ctx, authID, cred, cls, httpStatus, observedAt)
 	})
 	rt.executor.SetRevocationChecker(func(cred authstore.Credential) bool {
 		if rt.oauth != nil && rt.oauth.IsSessionRevoked(cred) {
@@ -208,12 +208,12 @@ func New(hostClient *hostclient.Client) *Runtime {
 		}
 		return false
 	})
-	rt.executor.SetAuthErrorObserver(func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int) {
+	rt.executor.SetAuthErrorObserver(func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int, observedAt time.Time) {
 		if cls.Kind == authstore.Auth401SessionRevoked && rt.oauth != nil {
 			rt.oauth.MarkSessionRevoked(cred)
 		}
 		if rt.scheduler != nil {
-			rt.scheduler.RecordExternalAuthFailureAsync(ctx, authID, cred, cls, httpStatus)
+			rt.scheduler.RecordExternalAuthFailureAsync(ctx, authID, cred, cls, httpStatus, observedAt)
 		}
 	})
 	rt.executor.SetQuotaErrorObserver(func(authIndex string) {
