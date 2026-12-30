@@ -107,19 +107,21 @@ type Scheduler struct {
 	errClassifier      RefreshErrorClassifier
 
 	// Lifecycle coordination (zero-goroutine-leak drain).
-	started        bool
-	quiesced       bool
-	shutDown       bool
-	taskBaseCtx    context.Context
-	taskBaseCancel context.CancelFunc
-	loopRunning    bool
-	loopStopping   bool
-	loopCancel     context.CancelFunc
-	loopDone       chan struct{}
-	reconfigCh     chan struct{}
-	activeTasks    int
-	tasksIdleCh    chan struct{}
-	runningTasks   map[TaskKind]bool
+	started            bool
+	quiesced           bool
+	shutDown           bool
+	deferredStopCh     chan struct{}
+	deferredStopClosed bool
+	taskBaseCtx        context.Context
+	taskBaseCancel     context.CancelFunc
+	loopRunning        bool
+	loopStopping       bool
+	loopCancel         context.CancelFunc
+	loopDone           chan struct{}
+	reconfigCh         chan struct{}
+	activeTasks        int
+	tasksIdleCh        chan struct{}
+	runningTasks       map[TaskKind]bool
 	// runningAccountTasks tracks per-account single-account runs keyed by
 	// accountKey + ":" + taskKind, so a manual account run does not overlap
 	// with another run of the same kind on the same account.
@@ -237,6 +239,7 @@ func New(
 		accountBaseGap:           0,
 		randIntn:                 cryptoRandIntn,
 		errClassifier:            RefreshErrorClassifierFunc(ClassifyRefreshError),
+		deferredStopCh:           make(chan struct{}),
 		taskBaseCtx:              taskCtx,
 		taskBaseCancel:           taskCancel,
 		reconfigCh:               make(chan struct{}, 1),
@@ -353,6 +356,43 @@ func (s *Scheduler) lockReloginAccount(reg region.Region, uid string) func() {
 func (s *Scheduler) hasNewerRelogin(reg region.Region, uid, staleGenKey string, observedAt time.Time) bool {
 	t := s.getReloginTracker()
 	return t != nil && t.HasNewerRelogin(reg, uid, staleGenKey, observedAt)
+}
+
+func (s *Scheduler) supersededWindowRemaining(reg region.Region, uid, staleGenKey string, at time.Time) (time.Duration, bool) {
+	t := s.getReloginTracker()
+	if t == nil {
+		return 0, false
+	}
+	return t.SupersededRemaining(reg, uid, staleGenKey, at)
+}
+
+func (s *Scheduler) supersededWindow() time.Duration {
+	t := s.getReloginTracker()
+	if t == nil {
+		return 0
+	}
+	return t.SupersededWindow()
+}
+
+func (s *Scheduler) ensureDeferredStopChLocked() <-chan struct{} {
+	if s.deferredStopCh == nil {
+		s.deferredStopCh = make(chan struct{})
+		if s.quiesced || s.shutDown {
+			close(s.deferredStopCh)
+			s.deferredStopClosed = true
+		}
+	}
+	return s.deferredStopCh
+}
+
+func (s *Scheduler) closeDeferredStopLocked() {
+	if s.deferredStopCh == nil {
+		s.deferredStopCh = make(chan struct{})
+	}
+	if !s.deferredStopClosed {
+		close(s.deferredStopCh)
+		s.deferredStopClosed = true
+	}
 }
 
 // SetHostAuthDir records the resolved CPA AuthDir for opt-in write-path validation.
@@ -632,6 +672,7 @@ func (s *Scheduler) RecordExternalAuthFailureAsync(
 	}
 	s.inflightExternalAuth[dedupKey] = struct{}{}
 	baseCtx := s.taskBaseCtx
+	deferredStopCh := s.ensureDeferredStopChLocked()
 	s.beginActiveTaskLocked()
 	s.mu.Unlock()
 
@@ -646,13 +687,89 @@ func (s *Scheduler) RecordExternalAuthFailureAsync(
 		if parent == nil {
 			parent = context.Background()
 		}
-		runCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
-		defer cancel()
-		if baseCtx != nil {
-			stop := context.AfterFunc(baseCtx, cancel)
-			defer stop()
+		detached := context.WithoutCancel(parent)
+
+		runOnce := func(obsAt time.Time) bool {
+			runCtx, cancel := context.WithTimeout(detached, 3*time.Second)
+			defer cancel()
+			if baseCtx != nil {
+				stop := context.AfterFunc(baseCtx, cancel)
+				defer stop()
+			}
+			return s.recordExternalAuthFailureInternal(runCtx, authID, cred, cls, httpStatus, obsAt)
 		}
-		s.RecordExternalAuthFailure(runCtx, authID, cred, cls, httpStatus, observedAt)
+
+		abortedByRelogin := runOnce(observedAt)
+		if !abortedByRelogin || cls.Kind != authstore.Auth401SessionRevoked {
+			return
+		}
+
+		// Confirmed revocation was deferred by a pending PollLogin commit window.
+		// Hold dedupKey across a single bounded wait until window expiry, then
+		// re-verify disk state once: if CPA committed the newer generation, the
+		// disk AT/RT guard skips writing; if CPA aborted leaving the stale
+		// generation on disk, persist revocation from this single 12153 event.
+		rem, pending := s.supersededWindowRemaining(cred.RegionEnum(), cred.UID, cred.GenerationKey(), observedAt)
+		if !pending {
+			return
+		}
+
+		margin := 50 * time.Millisecond
+		if win := s.supersededWindow(); win > 0 && win < 200*time.Millisecond {
+			margin = 10 * time.Millisecond
+		}
+
+		expAt := observedAt.Add(rem)
+		wait := rem + margin
+		if now := s.now(); now.After(observedAt) {
+			if now.After(expAt) {
+				wait = 0
+			} else {
+				wait = expAt.Sub(now) + margin
+			}
+		}
+
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			var baseDone <-chan struct{}
+			if baseCtx != nil {
+				baseDone = baseCtx.Done()
+			}
+			select {
+			case <-timer.C:
+			case <-deferredStopCh:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return
+			case <-baseDone:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return
+			}
+		}
+
+		select {
+		case <-deferredStopCh:
+			return
+		default:
+		}
+		if baseCtx != nil && baseCtx.Err() != nil {
+			return
+		}
+
+		retryObservedAt := s.now()
+		if minRetryAt := expAt.Add(margin); retryObservedAt.Before(minRetryAt) {
+			retryObservedAt = minRetryAt
+		}
+		_ = runOnce(retryObservedAt)
 	}()
 }
 
@@ -1138,6 +1255,7 @@ func (s *Scheduler) Reconfigure(cfg config.Config) {
 func (s *Scheduler) Quiesce(ctx context.Context) error {
 	s.mu.Lock()
 	s.quiesced = true
+	s.closeDeferredStopLocked()
 	var loopDone, sessDone chan struct{}
 	if s.loopRunning {
 		s.loopStopping = true
@@ -1166,6 +1284,7 @@ func (s *Scheduler) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.shutDown = true
 	s.quiesced = true
+	s.closeDeferredStopLocked()
 	var loopDone, sessDone chan struct{}
 	if s.loopRunning {
 		s.loopStopping = true

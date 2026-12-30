@@ -145,6 +145,16 @@ func (t *ReloginTracker) nowLocked() time.Time {
 	return time.Now()
 }
 
+// SupersededWindow returns the active bounded commit window duration.
+func (t *ReloginTracker) SupersededWindow() time.Duration {
+	if t == nil {
+		return defaultReloginSupersededWindow
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.supersededWindowLocked()
+}
+
 func (t *ReloginTracker) supersededWindowLocked() time.Duration {
 	if t != nil && t.supersededWindow > 0 {
 		return t.supersededWindow
@@ -290,4 +300,36 @@ func (t *ReloginTracker) HasNewerRelogin(reg region.Region, uid, staleGenKey str
 		return false
 	}
 	return true
+}
+
+// SupersededRemaining reports whether staleGenKey is currently within its
+// explicitly superseded commit window at timestamp at (using tracker clock
+// when at is zero). When pending, it returns the remaining duration until
+// window expiry (which may be 0 right at the boundary) and true.
+func (t *ReloginTracker) SupersededRemaining(reg region.Region, uid, staleGenKey string, at time.Time) (time.Duration, bool) {
+	if t == nil {
+		return 0, false
+	}
+	key := reloginTrackerKey(reg, uid)
+	staleGK := strings.ToLower(strings.TrimSpace(staleGenKey))
+	if key == "" || staleGK == "" {
+		return 0, false
+	}
+
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	rec, ok := t.records[key]
+	if !ok || rec.GenerationKey == "" || staleGK == rec.GenerationKey {
+		return 0, false
+	}
+	if exp, superseded := rec.Superseded[staleGK]; superseded {
+		ref := at
+		if ref.IsZero() {
+			ref = t.nowLocked()
+		}
+		if !ref.After(exp) {
+			return exp.Sub(ref), true
+		}
+	}
+	return 0, false
 }

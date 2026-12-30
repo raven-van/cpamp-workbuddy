@@ -1,6 +1,7 @@
 package authstore
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -319,5 +320,132 @@ func TestReloginTrackerSupersededBoundedTTL(t *testing.T) {
 	}
 	if tr.HasNewerRelogin(region.RegionCN, "u-ttl", g1, t2.Add(16*time.Second)) {
 		t.Fatal("newly superseded G1 at t2+16s must expire")
+	}
+}
+
+func TestReloginTrackerSupersededRemainingWindowAndExpiryFirstPruning(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	// 1. Nil tracker, unknown account, empty key, and active key all return (0, false).
+	var nilTracker *ReloginTracker
+	if rem, ok := nilTracker.SupersededRemaining(region.RegionCN, "u1", "gk", t0); ok || rem != 0 {
+		t.Fatalf("nil tracker SupersededRemaining = (%v, %v), want (0, false)", rem, ok)
+	}
+
+	tr := NewReloginTracker()
+	nowVal := t0
+	tr.SetClock(func() time.Time { return nowVal })
+
+	if got := tr.SupersededWindow(); got != defaultReloginSupersededWindow {
+		t.Fatalf("default SupersededWindow() = %v, want %v", got, defaultReloginSupersededWindow)
+	}
+
+	// Custom window via SetSupersededWindow, and reset via non-positive values.
+	tr.SetSupersededWindow(120 * time.Millisecond)
+	if got := tr.SupersededWindow(); got != 120*time.Millisecond {
+		t.Fatalf("custom SupersededWindow() = %v, want 120ms", got)
+	}
+
+	g0 := Credential{AccessToken: "at-rem-0", RefreshToken: "rt-rem-0"}.GenerationKey()
+	g1 := Credential{AccessToken: "at-rem-1", RefreshToken: "rt-rem-1"}.GenerationKey()
+
+	if rem, ok := tr.SupersededRemaining(region.RegionCN, "u-rem", g0, t0); ok || rem != 0 {
+		t.Fatalf("untracked account SupersededRemaining = (%v, %v), want (0, false)", rem, ok)
+	}
+
+	tr.RecordWithPrevious(region.RegionCN, "u-rem", g0, g1, t0)
+
+	// Empty key and active key return (0, false).
+	if rem, ok := tr.SupersededRemaining(region.RegionCN, "u-rem", "", t0); ok || rem != 0 {
+		t.Fatalf("empty staleGenKey SupersededRemaining = (%v, %v), want (0, false)", rem, ok)
+	}
+	if rem, ok := tr.SupersededRemaining(region.RegionCN, "u-rem", g1, t0); ok || rem != 0 {
+		t.Fatalf("active generation SupersededRemaining = (%v, %v), want (0, false)", rem, ok)
+	}
+
+	// Inside 120ms window (including case-insensitive key matching).
+	if rem, ok := tr.SupersededRemaining(region.RegionCN, "u-rem", strings.ToUpper(g0), t0.Add(45*time.Millisecond)); !ok || rem != 75*time.Millisecond {
+		t.Fatalf("inside window SupersededRemaining = (%v, %v), want (75ms, true)", rem, ok)
+	}
+	// Exact boundary returns (0, true).
+	if rem, ok := tr.SupersededRemaining(region.RegionCN, "u-rem", g0, t0.Add(120*time.Millisecond)); !ok || rem != 0 {
+		t.Fatalf("exact boundary SupersededRemaining = (%v, %v), want (0, true)", rem, ok)
+	}
+	// Strictly past boundary returns (0, false).
+	if rem, ok := tr.SupersededRemaining(region.RegionCN, "u-rem", g0, t0.Add(121*time.Millisecond)); ok || rem != 0 {
+		t.Fatalf("past boundary SupersededRemaining = (%v, %v), want (0, false)", rem, ok)
+	}
+	// Zero timestamp uses tracker clock.
+	nowVal = t0.Add(20 * time.Millisecond)
+	if rem, ok := tr.SupersededRemaining(region.RegionCN, "u-rem", g0, time.Time{}); !ok || rem != 100*time.Millisecond {
+		t.Fatalf("zero timestamp inside window SupersededRemaining = (%v, %v), want (100ms, true)", rem, ok)
+	}
+	nowVal = t0.Add(150 * time.Millisecond)
+	if rem, ok := tr.SupersededRemaining(region.RegionCN, "u-rem", g0, time.Time{}); ok || rem != 0 {
+		t.Fatalf("zero timestamp past window SupersededRemaining = (%v, %v), want (0, false)", rem, ok)
+	}
+
+	// Non-positive SetSupersededWindow restores defaultReloginSupersededWindow (15s).
+	tr.SetSupersededWindow(0)
+	if got := tr.SupersededWindow(); got != defaultReloginSupersededWindow {
+		t.Fatalf("SetSupersededWindow(0) = %v, want %v", got, defaultReloginSupersededWindow)
+	}
+	tr.SetSupersededWindow(-time.Second)
+	if got := tr.SupersededWindow(); got != defaultReloginSupersededWindow {
+		t.Fatalf("SetSupersededWindow(-1s) = %v, want %v", got, defaultReloginSupersededWindow)
+	}
+
+	// 2. Expiry-first pruning in addSuperseded when exceeding 8 entries:
+	//    add 4 older entries that expire before t0+20s, then add 6 fresh entries
+	//    at t0+20s..25s (total 10 > 8). Expired entries must be pruned ahead of
+	//    active entries so all 6 active entries remain pending.
+	trPrune := NewReloginTracker()
+	trPrune.SetSupersededWindow(10 * time.Second)
+
+	makeGen := func(tag string) string {
+		return Credential{AccessToken: "at-p-" + tag, RefreshToken: "rt-p-" + tag}.GenerationKey()
+	}
+
+	// Record 4 old transitions (g0->g1->g2->g3->g4) at t0+0s..t0+3s.
+	// Superseded: g0(exp t0+10s), g1(exp t0+11s), g2(exp t0+12s), g3(exp t0+13s); active: g4.
+	oldGens := []string{makeGen("0"), makeGen("1"), makeGen("2"), makeGen("3"), makeGen("4")}
+	for i := 1; i < len(oldGens); i++ {
+		trPrune.RecordWithPrevious(region.RegionCN, "u-prune", oldGens[i-1], oldGens[i], t0.Add(time.Duration(i-1)*time.Second))
+	}
+
+	// Now at t0+20s..t0+25s, all 4 old superseded entries (exp <= t0+13s) are expired.
+	// Add 6 more transitions (g4->g5->g6->g7->g8->g9->g10):
+	// superseded adds g4, g5, g6, g7, g8, g9 (6 active entries, exp t0+30s..t0+35s).
+	// Total would be 4 + 6 = 10 > 8, triggering expiry-first pruning.
+	freshPrev := oldGens[4]
+	freshSuperseded := make([]string, 0, 6)
+	for i := range 6 {
+		nextGen := makeGen("fresh-" + string(rune('a'+i)))
+		ts := t0.Add(time.Duration(20+i) * time.Second)
+		trPrune.RecordWithPrevious(region.RegionCN, "u-prune", freshPrev, nextGen, ts)
+		freshSuperseded = append(freshSuperseded, freshPrev)
+		freshPrev = nextGen
+	}
+
+	checkAt := t0.Add(26 * time.Second)
+	for i, gk := range freshSuperseded {
+		rem, pending := trPrune.SupersededRemaining(region.RegionCN, "u-prune", gk, checkAt)
+		if !pending || rem <= 0 {
+			t.Fatalf("active fresh superseded gen[%d] must survive expiry-first pruning, got (%v, %v)", i, rem, pending)
+		}
+	}
+	// Verify internal map size is bounded <= 8 and expired old entries were removed.
+	trPrune.mu.RLock()
+	rec := trPrune.records[reloginTrackerKey(region.RegionCN, "u-prune")]
+	supLen := len(rec.Superseded)
+	for i := range 4 {
+		if _, stillPresent := rec.Superseded[oldGens[i]]; stillPresent {
+			trPrune.mu.RUnlock()
+			t.Fatalf("expired old generation oldGens[%d] must have been pruned ahead of active entries", i)
+		}
+	}
+	trPrune.mu.RUnlock()
+	if supLen != len(freshSuperseded) || supLen > reloginTrackerMaxSuperseded {
+		t.Fatalf("Superseded map length = %d, want %d (<= %d)", supLen, len(freshSuperseded), reloginTrackerMaxSuperseded)
 	}
 }

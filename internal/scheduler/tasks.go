@@ -911,8 +911,19 @@ func (s *Scheduler) RecordExternalAuthFailure(
 	httpStatus int,
 	observedAt time.Time,
 ) {
+	_ = s.recordExternalAuthFailureInternal(ctx, authID, cred, cls, httpStatus, observedAt)
+}
+
+func (s *Scheduler) recordExternalAuthFailureInternal(
+	ctx context.Context,
+	authID string,
+	cred authstore.Credential,
+	cls authstore.Auth401Classification,
+	httpStatus int,
+	observedAt time.Time,
+) (abortedByRelogin bool) {
 	if s == nil {
-		return
+		return false
 	}
 	var kind RefreshErrorKind
 	switch cls.Kind {
@@ -921,7 +932,7 @@ func (s *Scheduler) RecordExternalAuthFailure(
 	case authstore.Auth401TokenRejected:
 		kind = RefreshErrorAuthRejected
 	default:
-		return
+		return false
 	}
 	if observedAt.IsZero() {
 		observedAt = s.now()
@@ -939,9 +950,10 @@ func (s *Scheduler) RecordExternalAuthFailure(
 			kind,
 			observedAt,
 		)
-		return
+		return false
 	}
-	_, _, _ = s.handleAuthFailureMeta(ctx, cfg, acct, cred, kind, cls.UpstreamCode, httpStatus, false, observedAt)
+	_, _, aborted, _ := s.handleAuthFailureMetaInternal(ctx, cfg, acct, cred, kind, cls.UpstreamCode, httpStatus, false, observedAt)
+	return aborted
 }
 
 func (s *Scheduler) resolveExternalAccount(ctx context.Context, authID string, cred authstore.Credential) (loadedAccount, bool) {
@@ -1045,6 +1057,21 @@ func (s *Scheduler) handleAuthFailureMeta(
 	recordBreaker bool,
 	observedAt time.Time,
 ) (authstore.Credential, bool, error) {
+	updated, autoDisabled, _, err := s.handleAuthFailureMetaInternal(ctx, cfg, acct, cred, kind, upstreamCode, httpStatus, recordBreaker, observedAt)
+	return updated, autoDisabled, err
+}
+
+func (s *Scheduler) handleAuthFailureMetaInternal(
+	ctx context.Context,
+	cfg config.Config,
+	acct loadedAccount,
+	cred authstore.Credential,
+	kind RefreshErrorKind,
+	upstreamCode string,
+	httpStatus int,
+	recordBreaker bool,
+	observedAt time.Time,
+) (authstore.Credential, bool, bool, error) {
 	now := observedAt
 	if now.IsZero() {
 		now = s.now()
@@ -1061,7 +1088,7 @@ func (s *Scheduler) handleAuthFailureMeta(
 		if reloaded, ok := s.reloadAccountCredential(ctx, acct); ok {
 			if strings.TrimSpace(reloaded.AccessToken) != strings.TrimSpace(cred.AccessToken) ||
 				strings.TrimSpace(reloaded.RefreshToken) != strings.TrimSpace(cred.RefreshToken) {
-				return reloaded, false, nil
+				return reloaded, false, false, nil
 			}
 			latest = reloaded
 		}
@@ -1070,7 +1097,7 @@ func (s *Scheduler) handleAuthFailureMeta(
 		if mem.consecutiveAuthFailures > latest.ConsecutiveAuthFailures {
 			latest.ConsecutiveAuthFailures = mem.consecutiveAuthFailures
 		}
-		return latest, false, nil
+		return latest, false, false, nil
 	}
 
 	threshold := cfg.AuthFailureDisableThreshold
@@ -1157,7 +1184,7 @@ func (s *Scheduler) handleAuthFailureMeta(
 		return true
 	})
 	if errors.Is(saveErr, errAbortedByNewerRelogin) {
-		return updated, false, nil
+		return updated, false, true, nil
 	}
 	if errors.Is(saveErr, ErrSubdirectoryAuthReadOnly) {
 		if strings.TrimSpace(updated.AccessToken) == strings.TrimSpace(cred.AccessToken) &&
@@ -1186,7 +1213,7 @@ func (s *Scheduler) handleAuthFailureMeta(
 			"auto_disabled": false,
 			"error":         saveErr.Error(),
 		})
-		return updated, false, saveErr
+		return updated, false, false, saveErr
 	}
 	if poolEmptyProtected {
 		s.log(ctx, "info", "scheduler pool-empty guard kept account enabled", map[string]any{
@@ -1202,7 +1229,7 @@ func (s *Scheduler) handleAuthFailureMeta(
 		}
 		s.mu.Unlock()
 	}
-	return updated, autoDisabled, nil
+	return updated, autoDisabled, false, nil
 }
 
 func (s *Scheduler) classifyTaskAuthResponse(

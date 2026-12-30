@@ -11,10 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 
 	"github.com/raven-van/cpamp-workbuddy/internal/authstore"
 	"github.com/raven-van/cpamp-workbuddy/internal/config"
+	"github.com/raven-van/cpamp-workbuddy/internal/executor"
 	"github.com/raven-van/cpamp-workbuddy/internal/hostclient"
 	"github.com/raven-van/cpamp-workbuddy/internal/oauth"
 	"github.com/raven-van/cpamp-workbuddy/internal/region"
@@ -483,7 +485,7 @@ func TestPollLoginAndStaleRevocationSerializedByReloginTracker(t *testing.T) {
 			t.Fatalf("Parse PollLogin StorageJSON failed: handled=%v err=%v", handled, parseErr)
 		}
 
-		// Sanity-check tracker directly: G0 is superseded unconditionally at t2 > t1,
+		// Sanity-check tracker directly: G0 is superseded within the 15s commit window at t2 > t1,
 		// while G1 is active at t3 > t1.
 		if !tracker.HasNewerRelogin(region.RegionCN, uid, credG0.GenerationKey(), t2) {
 			t.Fatal("HasNewerRelogin(G0, t2>t1) must return true for explicitly superseded G0")
@@ -715,6 +717,453 @@ func TestPollLoginAndStaleRevocationSerializedByReloginTracker(t *testing.T) {
 		}
 		if persistedG0.AccessToken != credG0.AccessToken || persistedG0.RefreshToken != credG0.RefreshToken {
 			t.Fatalf("persisted credential must remain G0, got AT=%q RT=%q", persistedG0.AccessToken, persistedG0.RefreshToken)
+		}
+	})
+}
+
+type r2StubModelResolver struct{}
+
+func (r2StubModelResolver) ResolveForRegion(reg region.Region, requestedModel string) (executor.ModelResolution, error) {
+	return executor.ModelResolution{
+		Region:     reg,
+		ExternalID: requestedModel,
+		UpstreamID: requestedModel,
+	}, nil
+}
+
+func TestSingle12153DeferredPersistenceAcrossCommitWindow(t *testing.T) {
+	newWiredStack := func(
+		t *testing.T,
+		uid string,
+		authIndex string,
+		window time.Duration,
+		onSave func(name string, raw json.RawMessage),
+		onGet func(authIndex string),
+		onList func(),
+	) (
+		credG0 authstore.Credential,
+		rawG0 json.RawMessage,
+		host *r2RaceAuthHost,
+		tracker *authstore.ReloginTracker,
+		prov *oauth.Provider,
+		sched *scheduler.Scheduler,
+		exec *executor.Executor,
+		execUpstreamCalls *atomic.Int32,
+		observerCalls *atomic.Int32,
+	) {
+		t.Helper()
+		credG0 = authstore.Credential{
+			Type:         region.ProviderCN,
+			Realm:        string(region.RegionCN),
+			UID:          uid,
+			AccessToken:  "at-g0-" + uid,
+			RefreshToken: "rt-g0-" + uid,
+			CNProfile:    region.CNProfileDesktop,
+			DeviceID:     "dev-" + uid,
+		}
+		var err error
+		rawG0, err = authstore.Marshal(credG0)
+		if err != nil {
+			t.Fatalf("Marshal(credG0) error: %v", err)
+		}
+
+		host = &r2RaceAuthHost{
+			entries: []pluginapi.HostAuthFileEntry{{
+				ID:        credG0.FileName(),
+				AuthIndex: authIndex,
+				Name:      credG0.FileName(),
+				Provider:  region.ProviderCN,
+			}},
+			files: map[string]json.RawMessage{
+				authIndex: rawG0,
+			},
+			onSave: onSave,
+			onGet:  onGet,
+			onList: onList,
+		}
+
+		cfg := config.Default()
+		cfg.CNProfile = region.CNProfileDesktop
+		cfg.AutoDisableOnSessionRevoked = true
+		cfg.PostLoginCheckin = false
+		cfg.CNSessionLifecycleEnabled = false
+		cfg.CNMaxRPM = 0
+		cfgFn := func() config.Config { return cfg }
+
+		tracker = authstore.NewReloginTracker()
+		tracker.SetSupersededWindow(window)
+
+		execUpstreamCalls = &atomic.Int32{}
+		observerCalls = &atomic.Int32{}
+
+		httpMock := &r2StubHTTP{
+			doFn: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				switch {
+				case strings.Contains(req.URL, "/v2/plugin/auth/state"):
+					return pluginapi.HTTPResponse{
+						StatusCode: http.StatusOK,
+						Body:       []byte(`{"code":0,"data":{"state":"st-` + uid + `","authUrl":"https://www.workbuddy.cn/login?state=st-` + uid + `"}}`),
+					}, nil
+				case strings.Contains(req.URL, "/v2/plugin/auth/token"):
+					return pluginapi.HTTPResponse{
+						StatusCode: http.StatusOK,
+						Body:       []byte(`{"code":0,"data":{"accessToken":"at-g1-` + uid + `","refreshToken":"rt-g1-` + uid + `","expiresIn":3600,"domain":"www.workbuddy.cn","uid":"` + uid + `"}}`),
+					}, nil
+				case strings.HasSuffix(req.URL, "/v2/plugin/account"):
+					return pluginapi.HTTPResponse{
+						StatusCode: http.StatusOK,
+						Body:       []byte(`{"code":0,"data":{"uid":"` + uid + `","domain":"www.workbuddy.cn"}}`),
+					}, nil
+				default:
+					execUpstreamCalls.Add(1)
+					return pluginapi.HTTPResponse{
+						StatusCode: http.StatusUnauthorized,
+						Headers:    http.Header{"Content-Type": []string{"application/json"}},
+						Body:       []byte(`{"code":12153,"msg":"Offline user session not found"}`),
+					}, nil
+				}
+			},
+		}
+
+		// Production wiring identical to rpc.go:195-217.
+		prov = oauth.New(httpMock, nil, cfgFn)
+		prov.SetAuthHost(host)
+		prov.SetReloginTracker(tracker)
+
+		exec = executor.New(httpMock, nil, r2StubModelResolver{}, nil, cfgFn)
+		sched = scheduler.New(host, httpMock, nil, nil, nil, cfg)
+		sched.SetCNRevocationBreaker(exec.Breaker())
+		sched.SetReloginTracker(tracker)
+
+		exec.SetRevocationChecker(func(cred authstore.Credential) bool {
+			if prov.IsSessionRevoked(cred) {
+				return true
+			}
+			if sched.IsSessionRevoked(cred) {
+				return true
+			}
+			return false
+		})
+		exec.SetAuthErrorObserver(func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int, observedAt time.Time) {
+			observerCalls.Add(1)
+			if cls.Kind == authstore.Auth401SessionRevoked {
+				prov.MarkSessionRevoked(cred)
+			}
+			sched.RecordExternalAuthFailureAsync(ctx, authID, cred, cls, httpStatus, observedAt)
+		})
+		return
+	}
+
+	t.Run("uncommitted_g1_single_12153_persists_after_window", func(t *testing.T) {
+		savedCh := make(chan json.RawMessage, 2)
+		credG0, rawG0, host, _, prov, sched, exec, execUpstreamCalls, observerCalls := newWiredStack(
+			t,
+			"uid-single-12153-abort",
+			"idx-single-abort",
+			120*time.Millisecond,
+			func(_ string, raw json.RawMessage) {
+				savedCh <- append(json.RawMessage(nil), raw...)
+			},
+			nil,
+			nil,
+		)
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = sched.Shutdown(shutCtx)
+			_ = exec.Shutdown(shutCtx)
+		}()
+
+		// 1. PollLogin completes G1 and records RecordWithPrevious(..., G0, G1, t1).
+		//    CPA does NOT commit G1 to disk (host.files still holds G0).
+		startResp, err := prov.StartLogin(context.Background(), pluginapi.AuthLoginStartRequest{Provider: region.ProviderCN})
+		if err != nil {
+			t.Fatalf("StartLogin error: %v", err)
+		}
+		pollResp, err := prov.PollLogin(context.Background(), pluginapi.AuthLoginPollRequest{
+			Provider: region.ProviderCN,
+			State:    startResp.State,
+		})
+		if err != nil || pollResp.Status != pluginapi.AuthLoginStatusSuccess {
+			t.Fatalf("PollLogin failed: status=%q err=%v", pollResp.Status, err)
+		}
+
+		// 2. Single in-flight G0 Executor.Execute receives upstream HTTP 401 12153
+		//    inside the 120ms window -> observer calls MarkSessionRevoked(G0) and
+		//    RecordExternalAuthFailureAsync ONCE.
+		reqG0 := pluginapi.ExecutorRequest{
+			AuthID:       credG0.FileName(),
+			AuthProvider: region.ProviderCN,
+			Model:        "deepseek-v4.1-flash",
+			StorageJSON:  rawG0,
+			Payload:      []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`),
+		}
+		_, err = exec.Execute(context.Background(), reqG0)
+		var abiErr *pluginabi.Error
+		if !errors.As(err, &abiErr) || abiErr.Code != executor.ErrorCodeTerminalUnauthorized {
+			t.Fatalf("first G0 Execute err = %+v, want terminal_unauthorized", err)
+		}
+		if got := execUpstreamCalls.Load(); got != 1 {
+			t.Fatalf("upstream calls after first G0 Execute = %d, want 1", got)
+		}
+		if got := observerCalls.Load(); got != 1 {
+			t.Fatalf("observer calls after first G0 Execute = %d, want 1", got)
+		}
+
+		// 3. Immediately inside the 120ms window: AuthSave has NOT written yet AND a
+		//    subsequent Executor.Execute for G0 short-circuits with zero upstream calls.
+		host.mu.Lock()
+		savesInWindow := len(host.saves)
+		host.mu.Unlock()
+		if savesInWindow != 0 {
+			t.Fatalf("AuthSave must not write inside the 120ms commit window, got %d saves", savesInWindow)
+		}
+		_, err2 := exec.Execute(context.Background(), reqG0)
+		var abiErr2 *pluginabi.Error
+		if !errors.As(err2, &abiErr2) || abiErr2.Code != executor.ErrorCodeTerminalUnauthorized {
+			t.Fatalf("second G0 Execute err = %+v, want terminal_unauthorized short-circuit", err2)
+		}
+		if got := execUpstreamCalls.Load(); got != 1 {
+			t.Fatalf("second G0 Execute must short-circuit with 0 upstream HTTP calls, got %d total", got)
+		}
+		if got := observerCalls.Load(); got != 1 {
+			t.Fatalf("second G0 Execute must not trigger a second observer call, got %d total", got)
+		}
+
+		// 4. Wait for the 120ms window + single deferred retry to persist G0.
+		select {
+		case rawSaved := <-savedCh:
+			persisted, handled, parseErr := authstore.Parse(rawSaved, region.ProviderCN)
+			if parseErr != nil || !handled {
+				t.Fatalf("Parse persisted G0 failed: handled=%v err=%v", handled, parseErr)
+			}
+			wantFP := credG0.SessionRevocationFingerprint()
+			if persisted.RevokedRTFingerprint != wantFP || !persisted.IsRevokedForCurrentRT() {
+				t.Fatalf("persisted G0 revoked_rt_fp = %q, want %q", persisted.RevokedRTFingerprint, wantFP)
+			}
+			if !persisted.Disabled || persisted.DisabledBy != authstore.DisabledBySchedulerAuth {
+				t.Fatalf("persisted G0 disabled=%v disabled_by=%q, want true / %q", persisted.Disabled, persisted.DisabledBy, authstore.DisabledBySchedulerAuth)
+			}
+			if persisted.AccessToken != credG0.AccessToken || persisted.RefreshToken != credG0.RefreshToken {
+				t.Fatalf("persisted credential must remain G0, got AT=%q RT=%q", persisted.AccessToken, persisted.RefreshToken)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for deferred single-12153 persistence of uncommitted G0")
+		}
+
+		// Confirm exactly one write occurred.
+		host.mu.Lock()
+		totalSaves := len(host.saves)
+		host.mu.Unlock()
+		if totalSaves != 1 {
+			t.Fatalf("expected exactly 1 AuthSave from single 12153, got %d", totalSaves)
+		}
+	})
+
+	t.Run("committed_g1_single_12153_never_writes_and_keeps_g1_intact", func(t *testing.T) {
+		var execPhase atomic.Bool
+		var g1Committed atomic.Bool
+		attempt1Entered := make(chan struct{}, 1)
+		retryCheckedG1 := make(chan struct{}, 1)
+		var trackerRef *authstore.ReloginTracker
+		var g0Key string
+
+		credG0, rawG0, host, tracker, prov, sched, exec, _, _ := newWiredStack(
+			t,
+			"uid-single-12153-commit",
+			"idx-single-commit",
+			120*time.Millisecond,
+			nil,
+			func(_ string) {
+				if !execPhase.Load() {
+					return
+				}
+				if !g1Committed.Load() {
+					select {
+					case attempt1Entered <- struct{}{}:
+					default:
+					}
+					return
+				}
+				// Signal only when the deferred retry executes AuthGet after
+				// both G1 commit and 120ms window expiry.
+				if trackerRef != nil && !trackerRef.HasNewerRelogin(region.RegionCN, "uid-single-12153-commit", g0Key, time.Now()) {
+					select {
+					case retryCheckedG1 <- struct{}{}:
+					default:
+					}
+				}
+			},
+			nil,
+		)
+		trackerRef = tracker
+		g0Key = credG0.GenerationKey()
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = sched.Shutdown(shutCtx)
+			_ = exec.Shutdown(shutCtx)
+		}()
+
+		// 1. PollLogin completes G1.
+		startResp, err := prov.StartLogin(context.Background(), pluginapi.AuthLoginStartRequest{Provider: region.ProviderCN})
+		if err != nil {
+			t.Fatalf("StartLogin error: %v", err)
+		}
+		pollResp, err := prov.PollLogin(context.Background(), pluginapi.AuthLoginPollRequest{
+			Provider: region.ProviderCN,
+			State:    startResp.State,
+		})
+		if err != nil || pollResp.Status != pluginapi.AuthLoginStatusSuccess {
+			t.Fatalf("PollLogin failed: status=%q err=%v", pollResp.Status, err)
+		}
+		credG1, handled, parseErr := authstore.Parse(pollResp.Auth.StorageJSON, region.ProviderCN)
+		if parseErr != nil || !handled {
+			t.Fatalf("Parse PollLogin G1 failed: handled=%v err=%v", handled, parseErr)
+		}
+
+		// 2. Single G0 12153 inside the 120ms window; let attempt 1 observe G0 on
+		//    disk and enter the deferred wait before CPA writes G1.
+		execPhase.Store(true)
+		reqG0 := pluginapi.ExecutorRequest{
+			AuthID:       credG0.FileName(),
+			AuthProvider: region.ProviderCN,
+			Model:        "deepseek-v4.1-flash",
+			StorageJSON:  rawG0,
+			Payload:      []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`),
+		}
+		_, err = exec.Execute(context.Background(), reqG0)
+		var abiErr *pluginabi.Error
+		if !errors.As(err, &abiErr) || abiErr.Code != executor.ErrorCodeTerminalUnauthorized {
+			t.Fatalf("G0 Execute err = %+v, want terminal_unauthorized", err)
+		}
+		select {
+		case <-attempt1Entered:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for async attempt 1 to inspect G0")
+		}
+		time.Sleep(20 * time.Millisecond)
+
+		// 3. Still inside the 120ms window, simulate CPA committing G1 to disk.
+		host.mu.Lock()
+		host.files["idx-single-commit"] = append(json.RawMessage(nil), pollResp.Auth.StorageJSON...)
+		host.mu.Unlock()
+		g1Committed.Store(true)
+
+		// 4. Wait until the deferred retry fires after the 120ms window and reloads G1.
+		select {
+		case <-retryCheckedG1:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for deferred retry to inspect committed G1 on disk")
+		}
+
+		// Drain async goroutine cleanly before inspecting disk state.
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := sched.Quiesce(shutCtx); err != nil {
+			t.Fatalf("Quiesce error: %v", err)
+		}
+
+		host.mu.Lock()
+		totalSaves := len(host.saves)
+		rawOnDisk := append(json.RawMessage(nil), host.files["idx-single-commit"]...)
+		host.mu.Unlock()
+		if totalSaves != 0 {
+			t.Fatalf("deferred retry must NOT write after CPA committed G1, got %d saves", totalSaves)
+		}
+		diskCred, _, _ := authstore.Parse(rawOnDisk, region.ProviderCN)
+		if diskCred.Disabled || diskCred.IsRevokedForCurrentRT() ||
+			diskCred.AccessToken != credG1.AccessToken || diskCred.RefreshToken != credG1.RefreshToken {
+			t.Fatalf("committed G1 on disk must remain intact and enabled, got %+v", diskCred)
+		}
+	})
+
+	t.Run("shutdown_during_pending_deferred_wait_returns_promptly", func(t *testing.T) {
+		for _, mode := range []string{"shutdown", "quiesce"} {
+			t.Run(mode, func(t *testing.T) {
+				attempt1Listed := make(chan struct{}, 1)
+				var listPhase atomic.Bool
+
+				credG0, rawG0, host, _, prov, sched, exec, _, _ := newWiredStack(
+					t,
+					"uid-single-12153-"+mode,
+					"idx-single-"+mode,
+					10*time.Second,
+					nil,
+					nil,
+					func() {
+						if listPhase.Load() {
+							select {
+							case attempt1Listed <- struct{}{}:
+							default:
+							}
+						}
+					},
+				)
+				defer func() {
+					shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer cancel()
+					_ = sched.Shutdown(shutCtx)
+					_ = exec.Shutdown(shutCtx)
+				}()
+
+				startResp, err := prov.StartLogin(context.Background(), pluginapi.AuthLoginStartRequest{Provider: region.ProviderCN})
+				if err != nil {
+					t.Fatalf("StartLogin error: %v", err)
+				}
+				pollResp, err := prov.PollLogin(context.Background(), pluginapi.AuthLoginPollRequest{
+					Provider: region.ProviderCN,
+					State:    startResp.State,
+				})
+				if err != nil || pollResp.Status != pluginapi.AuthLoginStatusSuccess {
+					t.Fatalf("PollLogin failed: status=%q err=%v", pollResp.Status, err)
+				}
+
+				listPhase.Store(true)
+				reqG0 := pluginapi.ExecutorRequest{
+					AuthID:       credG0.FileName(),
+					AuthProvider: region.ProviderCN,
+					Model:        "deepseek-v4.1-flash",
+					StorageJSON:  rawG0,
+					Payload:      []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`),
+				}
+				_, err = exec.Execute(context.Background(), reqG0)
+				var abiErr *pluginabi.Error
+				if !errors.As(err, &abiErr) || abiErr.Code != executor.ErrorCodeTerminalUnauthorized {
+					t.Fatalf("G0 Execute err = %+v, want terminal_unauthorized", err)
+				}
+
+				// Wait until attempt 1 has started (and quickly enters the 10s deferred timer).
+				select {
+				case <-attempt1Listed:
+				case <-time.After(time.Second):
+					t.Fatal("timed out waiting for async attempt 1 to begin")
+				}
+				time.Sleep(20 * time.Millisecond)
+
+				stopStart := time.Now()
+				stopCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				if mode == "shutdown" {
+					err = sched.Shutdown(stopCtx)
+				} else {
+					err = sched.Quiesce(stopCtx)
+				}
+				elapsed := time.Since(stopStart)
+				if err != nil {
+					t.Fatalf("%s during pending 10s deferred wait failed: %v (elapsed=%v)", mode, err, elapsed)
+				}
+				if elapsed >= time.Second {
+					t.Fatalf("%s took %v, want < 1s", mode, elapsed)
+				}
+
+				host.mu.Lock()
+				saves := len(host.saves)
+				host.mu.Unlock()
+				if saves != 0 {
+					t.Fatalf("expected 0 saves when cancelled during pending wait, got %d", saves)
+				}
+			})
 		}
 	})
 }
