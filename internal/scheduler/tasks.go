@@ -863,6 +863,9 @@ func (s *Scheduler) RecordExternalAuthFailure(
 	cfg := s.snapshotConfig()
 	acct, found := s.resolveExternalAccount(ctx, authID, cred)
 	if !found {
+		if kind == RefreshErrorSessionDead {
+			s.recordCNBreakerRevocation(cred.RegionEnum(), cred.UID)
+		}
 		s.recordMemoryAuthFailure(
 			accountKey(cred, authID),
 			authGenerationFingerprint(cred),
@@ -1083,11 +1086,18 @@ func (s *Scheduler) handleAuthFailureMeta(
 		}
 	}
 	if sameGeneration {
+		if isConfirmedRevocation {
+			s.recordCNBreakerRevocation(acct.Region, cred.UID)
+		}
 		baseDisk := max(0, updated.ConsecutiveAuthFailures-1)
 		if errors.Is(saveErr, ErrSubdirectoryAuthReadOnly) {
 			baseDisk = updated.ConsecutiveAuthFailures
 		}
 		s.recordMemoryAuthFailure(acct.Key, authGenerationFingerprint(updated), baseDisk, kind, now)
+	} else if isConfirmedRevocation && saveErr != nil {
+		// Even if persistence failed due to a host I/O error (not a newer token generation),
+		// upstream confirmed revocation for this CN UID.
+		s.recordCNBreakerRevocation(acct.Region, cred.UID)
 	}
 	if saveErr != nil {
 		autoDisabled = false

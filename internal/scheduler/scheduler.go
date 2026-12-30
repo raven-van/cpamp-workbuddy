@@ -67,6 +67,13 @@ type revocationChecker interface {
 	IsSessionRevoked(cred authstore.Credential) bool
 }
 
+// CNRevocationBreaker abstracts the CN cascading revocation circuit breaker
+// without coupling internal/scheduler to internal/executor.
+type CNRevocationBreaker interface {
+	IsOpen(reg region.Region) bool
+	RecordRevocation(reg region.Region, uid string) bool
+}
+
 type cachedAccountMeta struct {
 	provider     string
 	uid          string
@@ -176,6 +183,7 @@ type Scheduler struct {
 	// host.auth.save paths can refuse blind writes to subdirectory auth files.
 	hostAuthDir            string
 	unsupportedResetLogged bool
+	cnBreaker              CNRevocationBreaker
 }
 
 // New constructs a Scheduler with the given narrow host/domain dependencies and config.
@@ -228,6 +236,38 @@ func New(
 		authIDToIndex:       make(map[string]string),
 		authMetaByIndex:     make(map[string]cachedAccountMeta),
 		memAuthState:        make(map[string]*accountMemAuthBucket),
+	}
+}
+
+// SetCNRevocationBreaker attaches the shared CN cascading revocation circuit breaker.
+func (s *Scheduler) SetCNRevocationBreaker(b CNRevocationBreaker) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cnBreaker = b
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) isCNBreakerOpen() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	b := s.cnBreaker
+	s.mu.Unlock()
+	return b != nil && b.IsOpen(region.RegionCN)
+}
+
+func (s *Scheduler) recordCNBreakerRevocation(reg region.Region, uid string) {
+	if s == nil || reg != region.RegionCN {
+		return
+	}
+	s.mu.Lock()
+	b := s.cnBreaker
+	s.mu.Unlock()
+	if b != nil {
+		b.RecordRevocation(reg, uid)
 	}
 }
 
@@ -1824,6 +1864,12 @@ func (s *Scheduler) runAccountTask(
 	pacer *AccountPacer,
 	manual bool,
 ) AccountTaskResult {
+	if acct.Region == region.RegionCN && s.isCNBreakerOpen() {
+		acctRes := newAccountResult(acct)
+		acctRes.Status = "skipped_circuit_open"
+		acctRes.Message = "CN revocation circuit breaker is open"
+		return acctRes
+	}
 	switch kind {
 	case TaskCheckin:
 		return s.runCheckinAccount(ctx, cfg, acct, pacer)

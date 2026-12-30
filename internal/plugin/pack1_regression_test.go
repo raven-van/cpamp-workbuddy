@@ -146,7 +146,7 @@ func TestPack1PHXSessionRevokedEndToEndRegression(t *testing.T) {
 	// Default auth-disable config: auto_disable_on_auth_rejected=false, auto_disable_on_session_revoked=true.
 	// Disable periodic background schedule loop so wall-clock hour does not fire unrelated tasks.
 	if _, abiErr := callRPC[map[string]any](t, rt, pluginabi.MethodPluginRegister, map[string]any{
-		"config_yaml":          []byte("enabled: true\npost_login_checkin: false\nscheduler_enabled: false\n"),
+		"config_yaml":          []byte("enabled: true\npost_login_checkin: false\nscheduler_enabled: false\ncn_max_rpm: 0\ncn_revocation_breaker_enabled: false\n"),
 		"schema_version":       pluginabi.SchemaVersion,
 		"multi_auth_providers": true,
 	}); abiErr != nil {

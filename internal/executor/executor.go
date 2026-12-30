@@ -70,6 +70,10 @@ type Executor struct {
 	quotaErrFunc    func(authIndex string)
 	authErrFunc     func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int)
 	revocationCheck func(cred authstore.Credential) bool
+
+	guardMu     sync.RWMutex
+	rateLimiter *CNRateLimiter
+	breaker     *CNRevocationBreaker
 }
 
 // SetQuotaErrorObserver registers a callback invoked whenever an upstream call
@@ -138,6 +142,11 @@ func (e *Executor) observeAuth401(ctx context.Context, authID string, cred auths
 	cls := authstore.ClassifyAuth401(status, headers, body, "")
 	if cls.Kind != authstore.Auth401SessionRevoked && cls.Kind != authstore.Auth401TokenRejected {
 		return
+	}
+	if cls.Kind == authstore.Auth401SessionRevoked {
+		if b := e.Breaker(); b != nil {
+			b.RecordRevocation(cred.RegionEnum(), cred.UID)
+		}
 	}
 	e.observerMu.RLock()
 	fn := e.authErrFunc
@@ -237,6 +246,7 @@ func New(httpClient hostclient.HTTPClient, streamBridge hostclient.StreamBridge,
 	if cfgFn == nil {
 		cfgFn = config.Default
 	}
+	initialCfg := cfgFn()
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Executor{
 		httpClient:      httpClient,
@@ -247,7 +257,92 @@ func New(httpClient hostclient.HTTPClient, streamBridge hostclient.StreamBridge,
 		activeUpstreams: make(map[*hostclient.HTTPStream]struct{}),
 		lifecycleCtx:    ctx,
 		lifecycleEnd:    cancel,
+		rateLimiter:     NewCNRateLimiter(initialCfg.CNMaxRPM, initialCfg.CNRateLimitMaxWaitSeconds),
+		breaker:         NewCNRevocationBreaker(CNBreakerConfigFromConfig(initialCfg)),
 	}
+}
+
+// Reconfigure applies updated runtime config to the CN rate limiter and circuit breaker.
+func (e *Executor) Reconfigure(cfg config.Config) {
+	if e == nil {
+		return
+	}
+	if rl := e.RateLimiter(); rl != nil {
+		rl.Reconfigure(cfg.CNMaxRPM, cfg.CNRateLimitMaxWaitSeconds)
+	}
+	if b := e.Breaker(); b != nil {
+		b.Reconfigure(CNBreakerConfigFromConfig(cfg))
+	}
+}
+
+// RateLimiter returns the executor's CN per-account soft rate limiter.
+func (e *Executor) RateLimiter() *CNRateLimiter {
+	if e == nil {
+		return nil
+	}
+	e.guardMu.RLock()
+	rl := e.rateLimiter
+	e.guardMu.RUnlock()
+	return rl
+}
+
+// SetRateLimiter replaces the executor's CN rate limiter (primarily for tests).
+func (e *Executor) SetRateLimiter(rl *CNRateLimiter) {
+	if e == nil {
+		return
+	}
+	e.guardMu.Lock()
+	e.rateLimiter = rl
+	e.guardMu.Unlock()
+}
+
+// Breaker returns the executor's CN cascading revocation circuit breaker.
+func (e *Executor) Breaker() *CNRevocationBreaker {
+	if e == nil {
+		return nil
+	}
+	e.guardMu.RLock()
+	b := e.breaker
+	e.guardMu.RUnlock()
+	return b
+}
+
+// SetBreaker replaces the executor's CN revocation circuit breaker.
+func (e *Executor) SetBreaker(b *CNRevocationBreaker) {
+	if e == nil {
+		return
+	}
+	e.guardMu.Lock()
+	e.breaker = b
+	e.guardMu.Unlock()
+}
+
+func (e *Executor) checkCNBreaker(reg region.Region, cfg config.Config) *pluginabi.Error {
+	if e == nil || reg != region.RegionCN {
+		return nil
+	}
+	b := e.Breaker()
+	if b == nil {
+		return nil
+	}
+	b.Reconfigure(CNBreakerConfigFromConfig(cfg))
+	return b.Check(reg)
+}
+
+func (e *Executor) waitCNRateLimit(ctx context.Context, reg region.Region, cred authstore.Credential, authID string, cfg config.Config) error {
+	if e == nil || reg != region.RegionCN {
+		return nil
+	}
+	rl := e.RateLimiter()
+	if rl == nil {
+		return nil
+	}
+	rl.Reconfigure(cfg.CNMaxRPM, cfg.CNRateLimitMaxWaitSeconds)
+	uid := strings.TrimSpace(cred.UID)
+	if uid == "" {
+		uid = strings.TrimSpace(authID)
+	}
+	return rl.Wait(ctx, reg, uid)
 }
 
 // Identifier returns the canonical executor identifier.
@@ -366,20 +461,45 @@ func (e *Executor) logAuth401(ctx context.Context, status int, headers http.Head
 	))
 }
 
-func conversationIDFor(req pluginapi.ExecutorRequest, bodyConv string, reg region.Region, cred authstore.Credential) string {
-	if strings.TrimSpace(bodyConv) != "" {
-		return bodyConv
+const (
+	convCanonicalSessionNamespace = "wb2a:conv:canonical_session:v1"
+	convMessageSeedNamespace      = "wb2a:conv:messages:v1"
+)
+
+func extractCanonicalSessionID(meta map[string]any) string {
+	if len(meta) == 0 {
+		return ""
 	}
+	raw, ok := meta["canonical_session_id"]
+	if !ok || raw == nil {
+		return ""
+	}
+	if s, ok := raw.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func conversationIDFor(req pluginapi.ExecutorRequest, bodyConv string, msgSeed conversationMessageSeed, _ region.Region, cred authstore.Credential) string {
+	// 1. Explicit body.metadata.{conversation_id,conversationId,session_id,sessionId}
+	//    or body.{conversation_id,conversationId}.
+	if id := strings.TrimSpace(bodyConv); id != "" {
+		return id
+	}
+	// 2. Inbound request header X-Conversation-ID / X-Conversation-Id / Conversation-Id / X-Session-ID.
 	if id := ExtractConversationIDFromHeaders(req.Headers); id != "" {
 		return id
 	}
-	if reg == region.RegionCN {
-		switch cred.EffectiveCNProfile() {
-		case region.CNProfileDesktop, region.CNProfileCLILinux:
-			return region.NewUUIDv4()
-		}
+	// 3. CPA host req.Metadata["canonical_session_id"] mapped via deterministic UUIDv5.
+	if canonical := extractCanonicalSessionID(req.Metadata); canonical != "" {
+		return region.DeterministicUUIDv5(convCanonicalSessionNamespace, strings.TrimSpace(cred.UID), canonical)
 	}
-	return ""
+	// 4. Deterministic SHA-256 UUIDv5 derived from cred.UID + first system text + first user text.
+	if msgSeed.HasText() {
+		return region.DeterministicUUIDv5(convMessageSeedNamespace, strings.TrimSpace(cred.UID), msgSeed.FirstSystem, msgSeed.FirstUser)
+	}
+	// 5. Random UUIDv4 fallback ONLY when messages contain no extractable text.
+	return region.NewUUIDv4()
 }
 
 // Execute performs a non-streaming completion by always streaming upstream and
@@ -393,11 +513,17 @@ func (e *Executor) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (
 		return pluginapi.ExecutorResponse{}, ferr
 	}
 	cfg := e.cfg()
-	prepared, bodyConv, perr := PrepareRequest(req.Payload, reg, resolved, cfg)
+	if berr := e.checkCNBreaker(reg, cfg); berr != nil {
+		return pluginapi.ExecutorResponse{}, berr
+	}
+	prepared, bodyConv, msgSeed, perr := prepareRequestWithSeed(req.Payload, reg, resolved, cfg)
 	if perr != nil {
 		return pluginapi.ExecutorResponse{}, perr
 	}
-	conversationID := conversationIDFor(req, bodyConv, reg, cred)
+	conversationID := conversationIDFor(req, bodyConv, msgSeed, reg, cred)
+	if rlErr := e.waitCNRateLimit(ctx, reg, cred, req.AuthID, cfg); rlErr != nil {
+		return pluginapi.ExecutorResponse{}, rlErr
+	}
 
 	paths := region.ChatPathsForProfile(reg, cred.EffectiveCNProfile())
 	var (
@@ -492,11 +618,17 @@ func (e *Executor) ExecuteStreamWithID(ctx context.Context, req pluginapi.Execut
 		return StreamStartResult{}, ferr
 	}
 	cfg := e.cfg()
-	prepared, bodyConv, perr := PrepareRequest(req.Payload, reg, resolved, cfg)
+	if berr := e.checkCNBreaker(reg, cfg); berr != nil {
+		return StreamStartResult{}, berr
+	}
+	prepared, bodyConv, msgSeed, perr := prepareRequestWithSeed(req.Payload, reg, resolved, cfg)
 	if perr != nil {
 		return StreamStartResult{}, perr
 	}
-	conversationID := conversationIDFor(req, bodyConv, reg, cred)
+	conversationID := conversationIDFor(req, bodyConv, msgSeed, reg, cred)
+	if rlErr := e.waitCNRateLimit(ctx, reg, cred, req.AuthID, cfg); rlErr != nil {
+		return StreamStartResult{}, rlErr
+	}
 
 	paths := region.ChatPathsForProfile(reg, cred.EffectiveCNProfile())
 	var upstream *hostclient.HTTPStream

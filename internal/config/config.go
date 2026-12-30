@@ -40,6 +40,14 @@ type Config struct {
 	SanitizePrompts    bool `yaml:"sanitize_prompts" json:"sanitize_prompts"`
 	PostLoginCheckin   bool `yaml:"post_login_checkin" json:"post_login_checkin"`
 
+	// CN soft rate limiting and cascading revocation circuit breaker settings
+	CNMaxRPM                         int  `yaml:"cn_max_rpm" json:"cn_max_rpm"`
+	CNRateLimitMaxWaitSeconds        int  `yaml:"cn_rate_limit_max_wait_seconds" json:"cn_rate_limit_max_wait_seconds"`
+	CNRevocationBreakerEnabled       bool `yaml:"cn_revocation_breaker_enabled" json:"cn_revocation_breaker_enabled"`
+	CNRevocationBreakerThreshold     int  `yaml:"cn_revocation_breaker_threshold" json:"cn_revocation_breaker_threshold"`
+	CNRevocationBreakerWindowSeconds int  `yaml:"cn_revocation_breaker_window_seconds" json:"cn_revocation_breaker_window_seconds"`
+	CNRevocationBreakerPauseMinutes  int  `yaml:"cn_revocation_breaker_pause_minutes" json:"cn_revocation_breaker_pause_minutes"`
+
 	// Built-in background scheduler settings
 	SchedulerEnabled                 bool   `yaml:"scheduler_enabled" json:"scheduler_enabled"`
 	CheckinEnabled                   bool   `yaml:"checkin_enabled" json:"checkin_enabled"`
@@ -75,6 +83,12 @@ func Default() Config {
 		ReasoningAsContent:               true,
 		SanitizePrompts:                  true,
 		PostLoginCheckin:                 true,
+		CNMaxRPM:                         6,
+		CNRateLimitMaxWaitSeconds:        15,
+		CNRevocationBreakerEnabled:       true,
+		CNRevocationBreakerThreshold:     2,
+		CNRevocationBreakerWindowSeconds: 60,
+		CNRevocationBreakerPauseMinutes:  30,
 		SchedulerEnabled:                 true,
 		CheckinEnabled:                   true,
 		CheckinHours:                     []int{9, 21},
@@ -86,9 +100,9 @@ func Default() Config {
 		ActivityReportCount:              5,
 		TravelEnabled:                    true,
 		TravelHours:                      []int{9, 21},
-		RandomDelayMinutes:               15,
-		AccountDelayMinSeconds:           3,
-		AccountDelayMaxSeconds:           10,
+		RandomDelayMinutes:               20,
+		AccountDelayMinSeconds:           5,
+		AccountDelayMaxSeconds:           15,
 		AutoDisableOnSessionRevoked:      true,
 		AutoDisableOnAuthRejected:        false,
 		AuthFailureDisableThreshold:      3,
@@ -202,6 +216,21 @@ func (c Config) Validate() error {
 	}
 	if c.AuthFailureDisableThreshold < 1 || c.AuthFailureDisableThreshold > 20 {
 		return fmt.Errorf("auth_failure_disable_threshold=%d out of range [1, 20]", c.AuthFailureDisableThreshold)
+	}
+	if c.CNMaxRPM < 0 || c.CNMaxRPM > 60 {
+		return fmt.Errorf("cn_max_rpm=%d out of range [0, 60]", c.CNMaxRPM)
+	}
+	if c.CNRateLimitMaxWaitSeconds < 0 || c.CNRateLimitMaxWaitSeconds > 60 {
+		return fmt.Errorf("cn_rate_limit_max_wait_seconds=%d out of range [0, 60]", c.CNRateLimitMaxWaitSeconds)
+	}
+	if c.CNRevocationBreakerThreshold < 2 || c.CNRevocationBreakerThreshold > 20 {
+		return fmt.Errorf("cn_revocation_breaker_threshold=%d out of range [2, 20]", c.CNRevocationBreakerThreshold)
+	}
+	if c.CNRevocationBreakerWindowSeconds < 10 || c.CNRevocationBreakerWindowSeconds > 3600 {
+		return fmt.Errorf("cn_revocation_breaker_window_seconds=%d out of range [10, 3600]", c.CNRevocationBreakerWindowSeconds)
+	}
+	if c.CNRevocationBreakerPauseMinutes < 1 || c.CNRevocationBreakerPauseMinutes > 1440 {
+		return fmt.Errorf("cn_revocation_breaker_pause_minutes=%d out of range [1, 1440]", c.CNRevocationBreakerPauseMinutes)
 	}
 	for name, hours := range map[string][]int{
 		"checkin_hours":      c.CheckinHours,
@@ -343,6 +372,42 @@ func ConfigFields() []pluginapi.ConfigField {
 			Type:        pluginapi.ConfigFieldTypeBoolean,
 			Default:     def.PostLoginCheckin,
 			Description: "OAuth 登录成功后立即尝试每日签到及国际版试用额度领取（失败不影响登录）。",
+		},
+		{
+			Name:        "cn_max_rpm",
+			Type:        pluginapi.ConfigFieldTypeInteger,
+			Default:     def.CNMaxRPM,
+			Description: "国内版（workbuddy-cn）单账号每分钟最大软限流请求数（0-60，默认 6；0 表示关闭）。不影响国际版。",
+		},
+		{
+			Name:        "cn_rate_limit_max_wait_seconds",
+			Type:        pluginapi.ConfigFieldTypeInteger,
+			Default:     def.CNRateLimitMaxWaitSeconds,
+			Description: "国内版单账号软限流触发时允许平滑排队等待的最大秒数（0-60，默认 15；0 表示不等待直接返回 429）。",
+		},
+		{
+			Name:        "cn_revocation_breaker_enabled",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Default:     def.CNRevocationBreakerEnabled,
+			Description: "默认开启。启用国内版级联会话吊销（12153）池级熔断器，不影响国际版。",
+		},
+		{
+			Name:        "cn_revocation_breaker_threshold",
+			Type:        pluginapi.ConfigFieldTypeInteger,
+			Default:     def.CNRevocationBreakerThreshold,
+			Description: "时间窗口内触发国内版池级熔断所需的不同 CN 账号确认吊销数阈值（2-20，默认 2；单账号池不会误熔断）。",
+		},
+		{
+			Name:        "cn_revocation_breaker_window_seconds",
+			Type:        pluginapi.ConfigFieldTypeInteger,
+			Default:     def.CNRevocationBreakerWindowSeconds,
+			Description: "国内版级联吊销熔断统计时间窗口秒数（10-3600，默认 60）。",
+		},
+		{
+			Name:        "cn_revocation_breaker_pause_minutes",
+			Type:        pluginapi.ConfigFieldTypeInteger,
+			Default:     def.CNRevocationBreakerPauseMinutes,
+			Description: "国内版级联吊销熔断开启后暂停派发 CN 请求与后台任务的分钟数（1-1440，默认 30）。",
 		},
 		{
 			Name:        "scheduler_enabled",

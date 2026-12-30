@@ -181,7 +181,13 @@ func New(hostClient *hostclient.Client) *Runtime {
 		rt.cfg,
 	)
 	rt.scheduler.SetRefreshErrorClassifier(scheduler.RefreshErrorClassifierFunc(classifyOAuthRefreshError))
+	rt.scheduler.SetCNRevocationBreaker(rt.executor.Breaker())
 	rt.oauth.SetRevocationObserver(func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int) {
+		if cls.Kind == authstore.Auth401SessionRevoked && rt.executor != nil {
+			if b := rt.executor.Breaker(); b != nil {
+				b.RecordRevocation(cred.RegionEnum(), cred.UID)
+			}
+		}
 		if rt.scheduler == nil {
 			return
 		}
@@ -481,6 +487,9 @@ func (r *Runtime) handleRegister(raw []byte) (rpcRegistration, error) {
 	r.cfgMu.Unlock()
 
 	r.hostSchemaVersion.Store(req.SchemaVersion)
+	if r.executor != nil {
+		r.executor.Reconfigure(cfg)
+	}
 	if r.scheduler != nil {
 		r.scheduler.Reconfigure(cfg)
 		r.scheduler.Start()
@@ -509,6 +518,9 @@ func (r *Runtime) handleReconfigure(raw []byte) (rpcRegistration, error) {
 	}
 	if r.models != nil {
 		r.models.Invalidate()
+	}
+	if r.executor != nil {
+		r.executor.Reconfigure(cfg)
 	}
 	if r.scheduler != nil {
 		r.scheduler.Reconfigure(cfg)
@@ -786,6 +798,20 @@ func (b *managementBackendAdapter) Status(ctx context.Context) management.Status
 		lastRuns[string(k)] = &item
 	}
 
+	var breakerView *management.CNBreakerStatusView
+	if b.rt.executor != nil {
+		if br := b.rt.executor.Breaker(); br != nil {
+			bs := br.Snapshot()
+			breakerView = &management.CNBreakerStatusView{
+				Open:              bs.Open,
+				TriggeredAccounts: bs.TriggeredAccounts,
+				OpenedAt:          bs.OpenedAt,
+				ResumeAt:          bs.ResumeAt,
+				RemainingSeconds:  bs.RemainingSeconds,
+			}
+		}
+	}
+
 	return management.StatusView{
 		PluginID:                b.rt.management.PluginID(),
 		Version:                 Version,
@@ -803,8 +829,27 @@ func (b *managementBackendAdapter) Status(ctx context.Context) management.Status
 		AccountsCN:              cnCount,
 		AccountsGlobal:          globalCount,
 		SessionRevokedAccounts:  revokedCount,
+		CNRevocationBreaker:     breakerView,
 		NextRuns:                nextRuns,
 		LastRuns:                lastRuns,
+	}
+}
+
+func (b *managementBackendAdapter) ResetCNBreaker(_ context.Context) management.CNBreakerStatusView {
+	if b.rt.executor == nil {
+		return management.CNBreakerStatusView{}
+	}
+	br := b.rt.executor.Breaker()
+	if br == nil {
+		return management.CNBreakerStatusView{}
+	}
+	bs := br.Reset()
+	return management.CNBreakerStatusView{
+		Open:              bs.Open,
+		TriggeredAccounts: bs.TriggeredAccounts,
+		OpenedAt:          bs.OpenedAt,
+		ResumeAt:          bs.ResumeAt,
+		RemainingSeconds:  bs.RemainingSeconds,
 	}
 }
 

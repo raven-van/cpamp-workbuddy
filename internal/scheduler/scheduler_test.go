@@ -1847,7 +1847,7 @@ func TestScheduledRunShufflesAccountsAndAppliesDefaultStagger(t *testing.T) {
 	}
 
 	var sleeps []time.Duration
-	cfg := config.Default() // uses default AccountDelayMinSeconds=3, AccountDelayMaxSeconds=10
+	cfg := config.Default() // uses default AccountDelayMinSeconds=5, AccountDelayMaxSeconds=15
 	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
 	sched.SetClock(func() time.Time { return now })
 	sched.SetSleepFunc(func(_ context.Context, d time.Duration) error {
@@ -1868,13 +1868,13 @@ func TestScheduledRunShufflesAccountsAndAppliesDefaultStagger(t *testing.T) {
 	if got := strings.Join(gotScheduled, ","); got != "idx-b,idx-c,idx-d,idx-a" {
 		t.Fatalf("scheduled order = %q, want shuffled \"idx-b,idx-c,idx-d,idx-a\"", got)
 	}
-	// Default [3s, 10s] stagger with randIntn=0 -> 3 sleeps of 3s for 4 active accounts.
+	// Default [5s, 15s] stagger with randIntn=0 -> 3 sleeps of 5s for 4 active accounts.
 	if len(sleeps) != 3 {
 		t.Fatalf("default scheduled stagger sleeps = %v, want 3 delays", sleeps)
 	}
 	for i, d := range sleeps {
-		if d != 3*time.Second {
-			t.Fatalf("sleep[%d] = %v, want 3s", i, d)
+		if d != 5*time.Second {
+			t.Fatalf("sleep[%d] = %v, want 5s", i, d)
 		}
 	}
 

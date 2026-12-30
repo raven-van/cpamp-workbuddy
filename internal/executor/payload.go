@@ -22,13 +22,29 @@ var effortRank = map[string]int{
 	"max":     6,
 }
 
+// conversationMessageSeed holds normalized first system and first user text
+// extracted from normalized messages for deterministic X-Conversation-ID derivation.
+type conversationMessageSeed struct {
+	FirstSystem string
+	FirstUser   string
+}
+
+func (s conversationMessageSeed) HasText() bool {
+	return s.FirstSystem != "" || s.FirstUser != ""
+}
+
 // PrepareRequest normalizes an OpenAI chat-completions request body for the
 // WorkBuddy upstream and returns the prepared bytes plus any conversation ID
 // extracted from request metadata/headers.
 func PrepareRequest(rawPayload []byte, reg region.Region, resolved ModelResolution, cfg config.Config) ([]byte, string, error) {
+	out, convID, _, err := prepareRequestWithSeed(rawPayload, reg, resolved, cfg)
+	return out, convID, err
+}
+
+func prepareRequestWithSeed(rawPayload []byte, reg region.Region, resolved ModelResolution, cfg config.Config) ([]byte, string, conversationMessageSeed, error) {
 	trimmed := strings.TrimSpace(string(rawPayload))
 	if trimmed == "" {
-		return nil, "", &pluginabi.Error{
+		return nil, "", conversationMessageSeed{}, &pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
 			Message:    "request body is empty",
 			HTTPStatus: http.StatusBadRequest,
@@ -36,7 +52,7 @@ func PrepareRequest(rawPayload []byte, reg region.Region, resolved ModelResoluti
 	}
 	var body map[string]any
 	if err := json.Unmarshal([]byte(trimmed), &body); err != nil || body == nil {
-		return nil, "", &pluginabi.Error{
+		return nil, "", conversationMessageSeed{}, &pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
 			Message:    "invalid JSON request body",
 			HTTPStatus: http.StatusBadRequest,
@@ -44,6 +60,7 @@ func PrepareRequest(rawPayload []byte, reg region.Region, resolved ModelResoluti
 	}
 
 	conversationID := extractConversationID(body)
+	var msgSeed conversationMessageSeed
 
 	// Model + streaming enforcement.
 	upstreamModel := strings.TrimSpace(resolved.UpstreamID)
@@ -70,6 +87,9 @@ func PrepareRequest(rawPayload []byte, reg region.Region, resolved ModelResoluti
 	if rawMsgs, ok := body["messages"]; ok {
 		if msgs, ok := rawMsgs.([]any); ok {
 			msgs = normalizeMessages(msgs, cfg.SanitizePrompts)
+			// Extract seed from normalized user-provided messages before
+			// ensureGlobalSystem injects any synthetic default system prompt.
+			msgSeed = extractConversationMessageSeed(msgs)
 			if reg == region.RegionGlobal {
 				msgs = ensureGlobalSystem(msgs)
 			}
@@ -86,13 +106,76 @@ func PrepareRequest(rawPayload []byte, reg region.Region, resolved ModelResoluti
 
 	out, err := json.Marshal(body)
 	if err != nil {
-		return nil, "", &pluginabi.Error{
+		return nil, "", conversationMessageSeed{}, &pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
 			Message:    "failed to encode prepared request: " + err.Error(),
 			HTTPStatus: http.StatusBadRequest,
 		}
 	}
-	return out, conversationID, nil
+	return out, conversationID, msgSeed, nil
+}
+
+func extractConversationMessageSeed(msgs []any) conversationMessageSeed {
+	var seed conversationMessageSeed
+	for _, raw := range msgs {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := m["role"].(string)
+		switch strings.ToLower(strings.TrimSpace(role)) {
+		case "system":
+			if seed.FirstSystem == "" {
+				if text := extractNormalizedMessageText(m["content"]); text != "" {
+					seed.FirstSystem = text
+				}
+			}
+		case "user":
+			if seed.FirstUser == "" {
+				if text := extractNormalizedMessageText(m["content"]); text != "" {
+					seed.FirstUser = text
+				}
+			}
+		}
+		if seed.FirstSystem != "" && seed.FirstUser != "" {
+			break
+		}
+	}
+	return seed
+}
+
+func extractNormalizedMessageText(content any) string {
+	switch c := content.(type) {
+	case string:
+		return normalizeConversationWhitespace(c)
+	case []any:
+		parts := make([]string, 0, len(c))
+		for _, item := range c {
+			switch p := item.(type) {
+			case string:
+				if t := normalizeConversationWhitespace(p); t != "" {
+					parts = append(parts, t)
+				}
+			case map[string]any:
+				typ, _ := p["type"].(string)
+				typ = strings.ToLower(strings.TrimSpace(typ))
+				if typ == "" || typ == "text" {
+					if rawText, ok := p["text"].(string); ok {
+						if t := normalizeConversationWhitespace(rawText); t != "" {
+							parts = append(parts, t)
+						}
+					}
+				}
+			}
+		}
+		return strings.Join(parts, " ")
+	default:
+		return ""
+	}
+}
+
+func normalizeConversationWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func extractConversationID(body map[string]any) string {
@@ -118,8 +201,24 @@ func ExtractConversationIDFromHeaders(h http.Header) string {
 		return ""
 	}
 	for _, k := range []string{"X-Conversation-ID", "X-Conversation-Id", "Conversation-Id", "X-Session-ID"} {
-		if v := strings.TrimSpace(h.Get(k)); v != "" {
+		if v := headerLookupCI(h, k); v != "" {
 			return v
+		}
+	}
+	return ""
+}
+
+func headerLookupCI(h http.Header, name string) string {
+	if v := strings.TrimSpace(h.Get(name)); v != "" {
+		return v
+	}
+	for k, vals := range h {
+		if strings.EqualFold(k, name) {
+			for _, val := range vals {
+				if trimmed := strings.TrimSpace(val); trimmed != "" {
+					return trimmed
+				}
+			}
 		}
 	}
 	return ""

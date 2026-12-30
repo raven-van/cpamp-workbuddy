@@ -1266,7 +1266,9 @@ func TestExecuteStreamConcurrentShutdownAndDrain(t *testing.T) {
 			return s, nil
 		},
 	}
-	ex := New(httpFake, &fakeBridge{}, &fakeResolver{}, nopLogger{}, testCfg)
+	cfg := testCfg()
+	cfg.CNMaxRPM = 0
+	ex := New(httpFake, &fakeBridge{}, &fakeResolver{}, nopLogger{}, func() config.Config { return cfg })
 	req := pluginapi.ExecutorRequest{
 		AuthProvider: region.ProviderCN,
 		Model:        "glm-5",
