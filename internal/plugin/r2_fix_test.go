@@ -214,7 +214,7 @@ func TestPollLoginAndStaleRevocationSerializedByReloginTracker(t *testing.T) {
 		)
 		<-g0ListReached
 
-		// 2. Start PollLogin for G1; wait until it enters applyReloginExistingState under LockAccount.
+		// 2. Start PollLogin for G1; wait until it enters applyReloginExistingDisableState under LockAccount.
 		pollPhase.Store(true)
 		pollDone := make(chan pluginapi.AuthLoginPollResponse, 1)
 		pollErrCh := make(chan error, 1)
@@ -400,8 +400,9 @@ func TestPollLoginAndStaleRevocationSerializedByReloginTracker(t *testing.T) {
 
 	t.Run("superseded_g0_late_12153_after_poll_login_aborts_before_disk_commit_and_g1_12153_persists", func(t *testing.T) {
 		t1 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-		t2 := t1.Add(2 * time.Second) // strictly AFTER PollLogin RecordedAt (t1)
-		t3 := t1.Add(5 * time.Second) // G1's own revocation after CPA commits G1 to disk
+		t2 := t1.Add(2 * time.Second)       // strictly AFTER PollLogin RecordedAt (t1), inside 15s window
+		tLateG0 := t1.Add(20 * time.Second) // past 15s commit window after CPA commits G1 to disk
+		t3 := t1.Add(25 * time.Second)      // G1's own revocation after CPA commits G1 to disk
 
 		uid := "uid-r3-superseded-race"
 		credG0 := authstore.Credential{
@@ -514,12 +515,45 @@ func TestPollLoginAndStaleRevocationSerializedByReloginTracker(t *testing.T) {
 			t.Fatalf("disk credential must remain untouched after aborted G0 save, got %+v", diskCred)
 		}
 
-		// 3. CPA commits G1 to disk. Now G1 itself observes 12153 at t3 > t1;
-		//    HasNewerRelogin(G1, t3) returns false and G1 revocation persists normally.
+		// 3. CPA commits G1 to disk. Even past the 15s commit window (t1 + 20s),
+		//    a late G0 12153 is STILL rejected by the disk AT/RT generation mismatch
+		//    guard and never overwrites G1.
 		host.mu.Lock()
 		host.files["idx-sup-1"] = append(json.RawMessage(nil), pollResp.Auth.StorageJSON...)
 		host.mu.Unlock()
 
+		if tracker.HasNewerRelogin(region.RegionCN, uid, credG0.GenerationKey(), tLateG0) {
+			t.Fatal("HasNewerRelogin(G0, t1+20s) must return false past 15s commit window")
+		}
+
+		clockMu.Lock()
+		nowVal = tLateG0
+		clockMu.Unlock()
+
+		sched.RecordExternalAuthFailure(
+			context.Background(),
+			credG0.FileName(),
+			credG0,
+			authstore.Auth401Classification{Kind: authstore.Auth401SessionRevoked, UpstreamCode: "12153"},
+			http.StatusUnauthorized,
+			tLateG0,
+		)
+
+		host.mu.Lock()
+		savesAfterLateG0PostCommit := len(host.saves)
+		rawAfterLateG0PostCommit := append(json.RawMessage(nil), host.files["idx-sup-1"]...)
+		host.mu.Unlock()
+		if savesAfterLateG0PostCommit != 0 {
+			t.Fatalf("late G0 12153 at t1+20s after G1 commit must still be rejected by disk generation mismatch, got %d saves", savesAfterLateG0PostCommit)
+		}
+		diskAfterLateG0, _, _ := authstore.Parse(rawAfterLateG0PostCommit, region.ProviderCN)
+		if diskAfterLateG0.Disabled || diskAfterLateG0.IsRevokedForCurrentRT() ||
+			diskAfterLateG0.AccessToken != credG1.AccessToken || diskAfterLateG0.RefreshToken != credG1.RefreshToken {
+			t.Fatalf("committed G1 must remain active and untouched after late G0 12153, got %+v", diskAfterLateG0)
+		}
+
+		// 4. Now G1 itself observes 12153 at t3 > t1;
+		//    HasNewerRelogin(G1, t3) returns false and G1 revocation persists normally.
 		clockMu.Lock()
 		nowVal = t3
 		clockMu.Unlock()
@@ -546,6 +580,141 @@ func TestPollLoginAndStaleRevocationSerializedByReloginTracker(t *testing.T) {
 		}
 		if persistedG1.AccessToken != credG1.AccessToken || persistedG1.RefreshToken != credG1.RefreshToken {
 			t.Fatalf("persisted credential must remain G1, got AT=%q RT=%q", persistedG1.AccessToken, persistedG1.RefreshToken)
+		}
+	})
+
+	t.Run("superseded_g0_pending_window_then_uncommitted_cpa_abort_allows_future_12153", func(t *testing.T) {
+		t1 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		tInWindow := t1.Add(5 * time.Second)
+		tPastWindow := t1.Add(20 * time.Second)
+
+		uid := "uid-r4-uncommitted-abort"
+		credG0 := authstore.Credential{
+			Type:         region.ProviderCN,
+			Realm:        string(region.RegionCN),
+			UID:          uid,
+			AccessToken:  "at-g0-uncommitted",
+			RefreshToken: "rt-g0-uncommitted",
+			CNProfile:    region.CNProfileDesktop,
+			DeviceID:     "dev-uncommitted-1",
+		}
+		rawG0, _ := authstore.Marshal(credG0)
+
+		host := &r2RaceAuthHost{
+			entries: []pluginapi.HostAuthFileEntry{{
+				ID:        credG0.FileName(),
+				AuthIndex: "idx-uncommitted-1",
+				Name:      credG0.FileName(),
+				Provider:  region.ProviderCN,
+			}},
+			files: map[string]json.RawMessage{
+				"idx-uncommitted-1": rawG0,
+			},
+		}
+
+		cfg := config.Default()
+		cfg.CNProfile = region.CNProfileDesktop
+		cfg.AutoDisableOnSessionRevoked = true
+		cfg.PostLoginCheckin = false
+		cfg.CNSessionLifecycleEnabled = false
+
+		tracker := authstore.NewReloginTracker()
+		var clockMu sync.RWMutex
+		nowVal := tInWindow
+		sched := scheduler.New(host, nil, nil, nil, nil, cfg)
+		sched.SetClock(func() time.Time {
+			clockMu.RLock()
+			defer clockMu.RUnlock()
+			return nowVal
+		})
+		sched.SetReloginTracker(tracker)
+
+		httpMock := &r2StubHTTP{
+			doFn: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				switch {
+				case strings.Contains(req.URL, "/v2/plugin/auth/state"):
+					return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{"state":"st-uncommitted-1","authUrl":"https://www.workbuddy.cn/login?state=st-uncommitted-1"}}`)}, nil
+				case strings.Contains(req.URL, "/v2/plugin/auth/token"):
+					return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{"accessToken":"at-g1-uncommitted","refreshToken":"rt-g1-uncommitted","expiresIn":3600,"domain":"www.workbuddy.cn","uid":"` + uid + `"}}`)}, nil
+				case strings.HasSuffix(req.URL, "/v2/plugin/account"):
+					return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{"uid":"` + uid + `","domain":"www.workbuddy.cn"}}`)}, nil
+				default:
+					return pluginapi.HTTPResponse{StatusCode: http.StatusNotFound}, nil
+				}
+			},
+		}
+		prov := oauth.New(httpMock, nil, func() config.Config { return cfg })
+		prov.SetClock(func() time.Time { return t1 })
+		prov.SetAuthHost(host)
+		prov.SetReloginTracker(tracker)
+
+		// 1. PollLogin for G1 completes at t1, records RecordWithPrevious(..., G0, G1, t1),
+		//    and releases lock. Simulate CPA abort/write failure so G1 is NEVER written
+		//    to disk (host.files still holds G0).
+		startResp, err := prov.StartLogin(context.Background(), pluginapi.AuthLoginStartRequest{Provider: region.ProviderCN})
+		if err != nil {
+			t.Fatalf("StartLogin error: %v", err)
+		}
+		pollResp, err := prov.PollLogin(context.Background(), pluginapi.AuthLoginPollRequest{
+			Provider: region.ProviderCN,
+			State:    startResp.State,
+		})
+		if err != nil || pollResp.Status != pluginapi.AuthLoginStatusSuccess {
+			t.Fatalf("PollLogin failed: status=%q err=%v", pollResp.Status, err)
+		}
+
+		// 2. At t1 + 5s (inside 15s commit window): G0 12153 is blocked (AuthSave NOT called).
+		sched.RecordExternalAuthFailure(
+			context.Background(),
+			credG0.FileName(),
+			credG0,
+			authstore.Auth401Classification{Kind: authstore.Auth401SessionRevoked, UpstreamCode: "12153"},
+			http.StatusUnauthorized,
+			tInWindow,
+		)
+
+		host.mu.Lock()
+		savesInWindow := len(host.saves)
+		host.mu.Unlock()
+		if savesInWindow != 0 {
+			t.Fatalf("G0 12153 inside 15s commit window (t1+5s) must be blocked, got %d saves", savesInWindow)
+		}
+
+		// 3. At t1 + 20s (past 15s commit window, disk still has G0 because CPA never committed G1):
+		//    new G0 12153 IS persisted with revoked_rt_fp and disabled=true.
+		clockMu.Lock()
+		nowVal = tPastWindow
+		clockMu.Unlock()
+
+		sched.RecordExternalAuthFailure(
+			context.Background(),
+			credG0.FileName(),
+			credG0,
+			authstore.Auth401Classification{Kind: authstore.Auth401SessionRevoked, UpstreamCode: "12153"},
+			http.StatusUnauthorized,
+			tPastWindow,
+		)
+
+		host.mu.Lock()
+		savesPastWindow := len(host.saves)
+		rawAfterPastWindow := append(json.RawMessage(nil), host.files["idx-uncommitted-1"]...)
+		host.mu.Unlock()
+		if savesPastWindow != 1 {
+			t.Fatalf("G0 12153 past 15s commit window (t1+20s) on uncommitted disk G0 must persist, got %d saves", savesPastWindow)
+		}
+		persistedG0, handled, parseErr := authstore.Parse(rawAfterPastWindow, region.ProviderCN)
+		if parseErr != nil || !handled {
+			t.Fatalf("Parse persisted G0 failed: handled=%v err=%v", handled, parseErr)
+		}
+		if !persistedG0.Disabled || persistedG0.DisabledBy != authstore.DisabledBySchedulerAuth {
+			t.Fatalf("expected persisted G0 auto-disabled, got disabled=%v by=%q", persistedG0.Disabled, persistedG0.DisabledBy)
+		}
+		wantFP := credG0.SessionRevocationFingerprint()
+		if persistedG0.RevokedRTFingerprint != wantFP || !persistedG0.IsRevokedForCurrentRT() {
+			t.Fatalf("expected persisted G0 revoked_rt_fp=%q, got %q", wantFP, persistedG0.RevokedRTFingerprint)
+		}
+		if persistedG0.AccessToken != credG0.AccessToken || persistedG0.RefreshToken != credG0.RefreshToken {
+			t.Fatalf("persisted credential must remain G0, got AT=%q RT=%q", persistedG0.AccessToken, persistedG0.RefreshToken)
 		}
 	})
 }

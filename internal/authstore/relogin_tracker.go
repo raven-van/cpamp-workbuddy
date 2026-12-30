@@ -9,28 +9,32 @@ import (
 )
 
 const (
-	reloginTrackerMaxEntries    = 2048
-	reloginTrackerMaxSuperseded = 8
+	reloginTrackerMaxEntries       = 2048
+	reloginTrackerMaxSuperseded    = 8
+	defaultReloginSupersededWindow = 15 * time.Second
 )
 
 // ReloginRecord captures the latest completed OAuth re-login generation for a
 // (region, uid) pair along with a bounded set of generation keys explicitly
-// superseded by newer re-logins.
+// superseded by newer re-logins, each mapped to its commit-window expiry.
 type ReloginRecord struct {
 	GenerationKey   string
 	RecordedAt      time.Time
-	Superseded      map[string]struct{}
+	Superseded      map[string]time.Time
 	supersededOrder []string
 }
 
-func (r *ReloginRecord) addSuperseded(genKey string) {
+func (r *ReloginRecord) addSuperseded(genKey string, expiresAt, now time.Time) {
 	if genKey == "" {
 		return
 	}
 	if r.Superseded == nil {
-		r.Superseded = make(map[string]struct{}, reloginTrackerMaxSuperseded)
+		r.Superseded = make(map[string]time.Time, reloginTrackerMaxSuperseded)
 	}
-	if _, exists := r.Superseded[genKey]; exists {
+	if existingExp, exists := r.Superseded[genKey]; exists {
+		if expiresAt.After(existingExp) {
+			r.Superseded[genKey] = expiresAt
+		}
 		for i, k := range r.supersededOrder {
 			if k == genKey {
 				r.supersededOrder = append(r.supersededOrder[:i], r.supersededOrder[i+1:]...)
@@ -40,12 +44,29 @@ func (r *ReloginRecord) addSuperseded(genKey string) {
 		r.supersededOrder = append(r.supersededOrder, genKey)
 		return
 	}
-	r.Superseded[genKey] = struct{}{}
+	r.Superseded[genKey] = expiresAt
 	r.supersededOrder = append(r.supersededOrder, genKey)
-	for len(r.Superseded) > reloginTrackerMaxSuperseded && len(r.supersededOrder) > 0 {
-		oldest := r.supersededOrder[0]
-		r.supersededOrder = r.supersededOrder[1:]
-		delete(r.Superseded, oldest)
+	if len(r.Superseded) > reloginTrackerMaxSuperseded {
+		if !now.IsZero() {
+			kept := r.supersededOrder[:0]
+			for _, k := range r.supersededOrder {
+				exp, ok := r.Superseded[k]
+				if !ok {
+					continue
+				}
+				if now.After(exp) {
+					delete(r.Superseded, k)
+					continue
+				}
+				kept = append(kept, k)
+			}
+			r.supersededOrder = kept
+		}
+		for len(r.Superseded) > reloginTrackerMaxSuperseded && len(r.supersededOrder) > 0 {
+			oldest := r.supersededOrder[0]
+			r.supersededOrder = r.supersededOrder[1:]
+			delete(r.Superseded, oldest)
+		}
 	}
 }
 
@@ -69,17 +90,66 @@ func (r *ReloginRecord) removeSuperseded(genKey string) {
 // revocation persistence so a delayed revocation write never overwrites a newer
 // credential generation returned by PollLogin.
 type ReloginTracker struct {
-	mu        sync.RWMutex
-	records   map[string]ReloginRecord
-	acctLocks map[string]*sync.Mutex
+	mu               sync.RWMutex
+	records          map[string]ReloginRecord
+	acctLocks        map[string]*sync.Mutex
+	clock            func() time.Time
+	supersededWindow time.Duration
 }
 
 // NewReloginTracker constructs an empty ReloginTracker.
 func NewReloginTracker() *ReloginTracker {
 	return &ReloginTracker{
-		records:   make(map[string]ReloginRecord),
-		acctLocks: make(map[string]*sync.Mutex),
+		records:          make(map[string]ReloginRecord),
+		acctLocks:        make(map[string]*sync.Mutex),
+		clock:            time.Now,
+		supersededWindow: defaultReloginSupersededWindow,
 	}
+}
+
+// SetClock overrides the wall clock used when timestamps are omitted (primarily
+// for deterministic tests). Passing nil restores time.Now.
+func (t *ReloginTracker) SetClock(fn func() time.Time) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if fn == nil {
+		t.clock = time.Now
+	} else {
+		t.clock = fn
+	}
+	t.mu.Unlock()
+}
+
+// SetSupersededWindow overrides the bounded commit window during which
+// explicitly superseded generation keys remain blocked. Non-positive values
+// restore defaultReloginSupersededWindow.
+func (t *ReloginTracker) SetSupersededWindow(d time.Duration) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if d <= 0 {
+		t.supersededWindow = defaultReloginSupersededWindow
+	} else {
+		t.supersededWindow = d
+	}
+	t.mu.Unlock()
+}
+
+func (t *ReloginTracker) nowLocked() time.Time {
+	if t != nil && t.clock != nil {
+		return t.clock()
+	}
+	return time.Now()
+}
+
+func (t *ReloginTracker) supersededWindowLocked() time.Duration {
+	if t != nil && t.supersededWindow > 0 {
+		return t.supersededWindow
+	}
+	return defaultReloginSupersededWindow
 }
 
 func reloginTrackerKey(reg region.Region, uid string) string {
@@ -139,12 +209,11 @@ func (t *ReloginTracker) RecordWithPrevious(reg region.Region, uid, prevGenKey, 
 	if key == "" || newGK == "" {
 		return
 	}
-	if at.IsZero() {
-		at = time.Now()
-	}
-
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if at.IsZero() {
+		at = t.nowLocked()
+	}
 	if t.records == nil {
 		t.records = make(map[string]ReloginRecord)
 	}
@@ -167,11 +236,12 @@ func (t *ReloginTracker) RecordWithPrevious(reg region.Region, uid, prevGenKey, 
 			delete(t.records, oldestKey)
 		}
 	}
+	expiresAt := at.Add(t.supersededWindowLocked())
 	if rec.GenerationKey != "" && rec.GenerationKey != newGK {
-		rec.addSuperseded(rec.GenerationKey)
+		rec.addSuperseded(rec.GenerationKey, expiresAt, at)
 	}
 	if prevGK != "" && prevGK != newGK {
-		rec.addSuperseded(prevGK)
+		rec.addSuperseded(prevGK, expiresAt, at)
 	}
 	rec.removeSuperseded(newGK)
 	rec.GenerationKey = newGK
@@ -183,8 +253,11 @@ func (t *ReloginTracker) RecordWithPrevious(reg region.Region, uid, prevGenKey, 
 // re-login for (reg, uid):
 //   - Returns false when no record exists or staleGenKey matches the latest
 //     recorded generation (so the latest generation's own revocation persists).
-//   - Returns true unconditionally when staleGenKey is in the explicitly
-//     superseded set (even if observedAt > RecordedAt).
+//   - When staleGenKey is in the explicitly superseded set, returns true while
+//     within its bounded commit window (observedAt <= expiresAt, or now <=
+//     expiresAt when observedAt is zero) even when observedAt > RecordedAt; once
+//     past the commit window, returns false so an uncommitted re-login never
+//     permanently suppresses revocation of the generation still on disk.
 //   - Otherwise returns true when observedAt is zero or not after RecordedAt.
 func (t *ReloginTracker) HasNewerRelogin(reg region.Region, uid, staleGenKey string, observedAt time.Time) bool {
 	if t == nil {
@@ -206,8 +279,11 @@ func (t *ReloginTracker) HasNewerRelogin(reg region.Region, uid, staleGenKey str
 		return false
 	}
 	if staleGK != "" {
-		if _, superseded := rec.Superseded[staleGK]; superseded {
-			return true
+		if exp, superseded := rec.Superseded[staleGK]; superseded {
+			if observedAt.IsZero() {
+				return !t.nowLocked().After(exp)
+			}
+			return !observedAt.After(exp)
 		}
 	}
 	if !observedAt.IsZero() && observedAt.After(rec.RecordedAt) {
