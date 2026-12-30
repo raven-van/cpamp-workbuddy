@@ -76,11 +76,13 @@ func TestR3DefaultZeroAuthSaveMemoryRevocationAndSubdirRefusal(t *testing.T) {
 			},
 		}
 
-		// Default config has AutoDisableOnAuthRejected=false, KeepaliveEnabled=false, ProactiveRefreshEnabled=false.
+		// Default config has AutoDisableOnAuthRejected=false, AutoDisableOnSessionRevoked=true, KeepaliveEnabled=false, ProactiveRefreshEnabled=false.
+		// Setting AutoDisableOnSessionRevoked=false here exercises the persisted-revocation-without-disable + poolEmptyGuard path.
 		cfg := config.Default()
-		if cfg.AutoDisableOnAuthRejected || cfg.KeepaliveEnabled || cfg.ProactiveRefreshEnabled {
-			t.Fatalf("Option A defaults violated: %+v", cfg)
+		if cfg.AutoDisableOnAuthRejected || !cfg.AutoDisableOnSessionRevoked || cfg.KeepaliveEnabled || cfg.ProactiveRefreshEnabled {
+			t.Fatalf("defaults violated: %+v", cfg)
 		}
+		cfg.AutoDisableOnSessionRevoked = false
 		var refCalls atomic.Int32
 		ref := &fakeRefresher{
 			fn: func(_ context.Context, cred authstore.Credential) (authstore.Credential, error) {
@@ -95,7 +97,8 @@ func TestR3DefaultZeroAuthSaveMemoryRevocationAndSubdirRefusal(t *testing.T) {
 		sched.SetClock(func() time.Time { return now })
 		sched.SetSleepFunc(func(context.Context, time.Duration) error { return nil })
 
-		// 1. Trigger checkin on c1 -> 12153 recorded in memory ONLY (0 AuthSave calls).
+		// 1. Trigger checkin on c1 -> confirmed 12153 always persists revocation metadata
+		//    (even when AutoDisableOnAuthRejected=false) without disabling when AutoDisableOnSessionRevoked=false.
 		rec, err := sched.TriggerAccountTask(context.Background(), "idx-mem-1", TaskCheckin)
 		if err != nil {
 			t.Fatalf("TriggerAccountTask checkin: %v", err)
@@ -103,8 +106,8 @@ func TestR3DefaultZeroAuthSaveMemoryRevocationAndSubdirRefusal(t *testing.T) {
 		if len(rec.Results) != 1 || rec.Results[0].Status != "auth_failed" {
 			t.Fatalf("checkin results = %+v, want auth_failed", rec.Results)
 		}
-		if len(host.savedCalls()) != 0 {
-			t.Fatalf("default mode must make 0 AuthSave calls, got %d", len(host.savedCalls()))
+		if len(host.savedCalls()) != 1 {
+			t.Fatalf("confirmed 12153 must persist revocation metadata via AuthSave, got %d", len(host.savedCalls()))
 		}
 
 		// 2. Snapshot reflects SessionRevoked=true for c1.
@@ -144,8 +147,8 @@ func TestR3DefaultZeroAuthSaveMemoryRevocationAndSubdirRefusal(t *testing.T) {
 		if refCalls.Load() != 0 {
 			t.Fatalf("keepalive probed under default disabled config: refCalls=%d", refCalls.Load())
 		}
-		if len(host.savedCalls()) != 0 {
-			t.Fatalf("default mode keepalive must make 0 AuthSave calls, got %d", len(host.savedCalls()))
+		if len(host.savedCalls()) != 1 {
+			t.Fatalf("default mode keepalive must make 0 additional AuthSave calls, got %d total", len(host.savedCalls()))
 		}
 
 		// 4b. Even when KeepaliveEnabled=true, scheduled keepalive skips c1 in memory with 0 refresher calls.

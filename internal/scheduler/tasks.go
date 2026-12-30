@@ -484,6 +484,15 @@ func (s *Scheduler) enumerateAccounts(ctx context.Context) ([]loadedAccount, err
 				s.authIDToIndex[id] = authIndex
 			}
 		}
+		if s.authMetaByIndex == nil {
+			s.authMetaByIndex = make(map[string]cachedAccountMeta)
+		}
+		s.authMetaByIndex[authIndex] = cachedAccountMeta{
+			provider:     cred.ProviderID(),
+			uid:          strings.TrimSpace(cred.UID),
+			fileName:     fileName,
+			runtimeEntry: runtimeEntry,
+		}
 		s.keyDisabled[key] = disabled
 		if !disabled {
 			// Account is enabled again (e.g. re-enabled externally); drop any
@@ -828,6 +837,134 @@ func extractSafeAuthMeta(kind RefreshErrorKind, cause error) (upstreamCode strin
 	return upstreamCode, httpStatus
 }
 
+// RecordExternalAuthFailure records an auth 401 or confirmed session revocation
+// reported by the executor or oauth provider, resolving authID/cred to a
+// loadedAccount via cached metadata or a bounded enumerateAccounts fallback.
+func (s *Scheduler) RecordExternalAuthFailure(
+	ctx context.Context,
+	authID string,
+	cred authstore.Credential,
+	cls authstore.Auth401Classification,
+	httpStatus int,
+) {
+	if s == nil {
+		return
+	}
+	var kind RefreshErrorKind
+	switch cls.Kind {
+	case authstore.Auth401SessionRevoked:
+		kind = RefreshErrorSessionDead
+	case authstore.Auth401TokenRejected:
+		kind = RefreshErrorAuthRejected
+	default:
+		return
+	}
+
+	cfg := s.snapshotConfig()
+	acct, found := s.resolveExternalAccount(ctx, authID, cred)
+	if !found {
+		s.recordMemoryAuthFailure(
+			accountKey(cred, authID),
+			authGenerationFingerprint(cred),
+			cred.ConsecutiveAuthFailures,
+			kind,
+			s.now(),
+		)
+		return
+	}
+	_, _, _ = s.handleAuthFailureMeta(ctx, cfg, acct, cred, kind, cls.UpstreamCode, httpStatus)
+}
+
+func (s *Scheduler) resolveExternalAccount(ctx context.Context, authID string, cred authstore.Credential) (loadedAccount, bool) {
+	trimmedID := strings.TrimSpace(authID)
+	credProvider := cred.ProviderID()
+	credUID := strings.TrimSpace(cred.UID)
+	keyHint := accountKey(cred, trimmedID)
+
+	s.mu.Lock()
+	var authIndex string
+	if trimmedID != "" {
+		if idx, ok := s.authIDToIndex[trimmedID]; ok && idx != "" {
+			authIndex = idx
+		} else if _, ok := s.authMetaByIndex[trimmedID]; ok {
+			authIndex = trimmedID
+		}
+	}
+	if authIndex == "" && keyHint != "" {
+		authIndex = s.keyToAuthIndex[keyHint]
+	}
+	if authIndex == "" && credUID != "" {
+		authIndex = s.keyToAuthIndex[credProvider+":"+credUID]
+	}
+	if authIndex != "" {
+		if meta, ok := s.authMetaByIndex[authIndex]; ok {
+			providerMatch := meta.provider == "" || meta.provider == credProvider
+			uidMatch := credUID == "" || meta.uid == "" || meta.uid == credUID
+			if providerMatch && uidMatch {
+				key := accountKey(cred, meta.fileName)
+				disabled := s.keyDisabled[key]
+				s.mu.Unlock()
+				return loadedAccount{
+					Key:          key,
+					AuthIndex:    authIndex,
+					FileName:     meta.fileName,
+					Region:       cred.RegionEnum(),
+					Provider:     credProvider,
+					Cred:         cred,
+					RuntimeEntry: meta.runtimeEntry,
+					Disabled:     disabled,
+				}, true
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	if s.authHost == nil {
+		return loadedAccount{}, false
+	}
+	accounts, err := s.enumerateAccounts(ctx)
+	if err != nil {
+		s.log(ctx, "warn", "scheduler failed to enumerate accounts for external auth failure", map[string]any{
+			"auth_id": trimmedID,
+			"error":   err.Error(),
+		})
+		return loadedAccount{}, false
+	}
+
+	// Pass 1: exact identifier match within the same provider.
+	if trimmedID != "" {
+		trimmedBase := filepath.Base(trimmedID)
+		for _, a := range accounts {
+			if a.Provider != credProvider {
+				continue
+			}
+			if a.AuthIndex == trimmedID ||
+				strings.TrimSpace(a.RuntimeEntry.ID) == trimmedID ||
+				strings.TrimSpace(a.FileName) == trimmedID ||
+				(trimmedBase != "" && trimmedBase != "." && filepath.Base(a.FileName) == trimmedBase) {
+				return a, true
+			}
+		}
+	}
+	// Pass 2: credential identity fallback (UID, key, or RT fingerprint).
+	rtFP := authstore.TokenFingerprint(cred.RefreshToken)
+	for _, a := range accounts {
+		if a.Provider != credProvider {
+			continue
+		}
+		if credUID != "" && strings.TrimSpace(a.Cred.UID) == credUID {
+			return a, true
+		}
+		if a.Key == keyHint {
+			return a, true
+		}
+		if rtFP != "" && authstore.TokenFingerprint(a.Cred.RefreshToken) == rtFP {
+			return a, true
+		}
+	}
+	return loadedAccount{}, false
+}
+
 func (s *Scheduler) handleAuthFailureMeta(
 	ctx context.Context,
 	cfg config.Config,
@@ -838,11 +975,14 @@ func (s *Scheduler) handleAuthFailureMeta(
 	httpStatus int,
 ) (authstore.Credential, bool, error) {
 	now := s.now()
-	// Default Option A contract: when AutoDisableOnAuthRejected is false, the
-	// scheduler MUST NEVER write physical auth JSON via host.auth.save. Track
-	// consecutive auth failures and confirmed session revocations strictly in
-	// bounded per-(account, rtFP) in-memory state instead.
-	if !cfg.AutoDisableOnAuthRejected {
+	isConfirmedRevocation := kind == RefreshErrorSessionDead
+
+	// Default Option A contract for non-confirmed auth rejections: when
+	// AutoDisableOnAuthRejected is false and this is NOT a confirmed session
+	// revocation, the scheduler MUST NEVER write physical auth JSON via
+	// host.auth.save. Track consecutive auth failures strictly in bounded
+	// per-(account, rtFP) in-memory state instead.
+	if !isConfirmedRevocation && !cfg.AutoDisableOnAuthRejected {
 		latest := cred.Clone()
 		if reloaded, ok := s.reloadAccountCredential(ctx, acct); ok {
 			if strings.TrimSpace(reloaded.AccessToken) != strings.TrimSpace(cred.AccessToken) ||
@@ -855,9 +995,6 @@ func (s *Scheduler) handleAuthFailureMeta(
 		mem := s.recordMemoryAuthFailure(acct.Key, genFP, latest.ConsecutiveAuthFailures, kind, now)
 		if mem.consecutiveAuthFailures > latest.ConsecutiveAuthFailures {
 			latest.ConsecutiveAuthFailures = mem.consecutiveAuthFailures
-		}
-		if kind == RefreshErrorSessionDead {
-			latest.MarkSessionRevoked(now)
 		}
 		return latest, false, nil
 	}
@@ -872,7 +1009,13 @@ func (s *Scheduler) handleAuthFailureMeta(
 	s.disableMu.Lock()
 	defer s.disableMu.Unlock()
 
-	guardStatus, guardOK := s.poolEmptyGuard(ctx, acct)
+	autoDisableRevoked := isConfirmedRevocation && cfg.AutoDisableOnSessionRevoked
+	needThresholdDisable := !autoDisableRevoked && cfg.AutoDisableOnAuthRejected
+	var guardStatus poolGuardStatus
+	guardOK := false
+	if needThresholdDisable {
+		guardStatus, guardOK = s.poolEmptyGuard(ctx, acct)
+	}
 
 	autoDisabled := false
 	poolEmptyProtected := false
@@ -886,17 +1029,30 @@ func (s *Scheduler) handleAuthFailureMeta(
 		}
 		sameGeneration = true
 		latest.ConsecutiveAuthFailures++
-		if kind == RefreshErrorSessionDead {
-			// Record confirmed revocation bound to current RT even if the pool-empty
-			// guard keeps the account enabled, so scheduled keepalive stops probing dead RTs.
+		if isConfirmedRevocation {
+			// Always persist confirmed revocation metadata bound to the current RT.
 			latest.MarkSessionRevoked(now)
 		}
 		// Never overwrite a manual user disable with scheduler auto-disable provenance,
-		// otherwise a later keepalive recovery would unexpectedly re-enable it.
+		// otherwise a later keepalive recovery or re-login would unexpectedly re-enable it.
 		if latest.Disabled && !latest.IsAutoDisabled() {
 			return true
 		}
-		if latest.ConsecutiveAuthFailures < threshold {
+		if autoDisableRevoked {
+			// Confirmed session revocation with auto_disable_on_session_revoked=true:
+			// exempt from single-account poolEmptyGuard and failure threshold.
+			latest.Disabled = true
+			latest.DisabledBy = authstore.DisabledBySchedulerAuth
+			latest.DisabledReason = authstore.SafeAuthDisabledReason(
+				latest.ConsecutiveAuthFailures,
+				string(kind),
+				upstreamCode,
+				httpStatus,
+			)
+			autoDisabled = true
+			return true
+		}
+		if !needThresholdDisable || latest.ConsecutiveAuthFailures < threshold {
 			return true
 		}
 		if !guardOK {
@@ -1176,33 +1332,8 @@ func (s *Scheduler) runCheckinAccount(
 		return res
 	}
 
-	// Global accounts explicitly skip daily check-in and only perform 1 read-only balance fetch.
-	if acct.Region == region.RegionGlobal {
-		res.Status = "skipped_global"
-		res.Message = "daily check-in not supported on global region; fetched read-only balance"
-		if s.balances != nil {
-			if err := pacer.WaitNext(ctx); err != nil {
-				res.Status = "cancelled"
-				res.Error = err.Error()
-				return res
-			}
-			snap, err := s.balances.FetchBalance(ctx, acct.Cred)
-			if err != nil {
-				res.Error = err.Error()
-				return res
-			}
-			if snap.FetchedAt.IsZero() {
-				snap.FetchedAt = s.now()
-			}
-			s.storeBalance(acct.Key, snap)
-			s.observeBalanceForRecovery(ctx, acct.Key, acct.AuthIndex, acct.Disabled, snap)
-			snapCopy := snap
-			res.Balance = &snapCopy
-		}
-		return res
-	}
-
-	// CN account: requires upstream requests.
+	// Both CN and Global accounts perform daily check-in followed by read-only
+	// balance refresh. Global keeps zero CN growth/travel calls.
 	if err := pacer.WaitNext(ctx); err != nil {
 		res.Status = "cancelled"
 		res.Error = err.Error()
@@ -1223,110 +1354,123 @@ func (s *Scheduler) runCheckinAccount(
 	}
 
 	ep := cfg.EndpointsForProfile(acct.Region, cred.EffectiveCNProfile())
-	checkinURL := ep.BillingBase + region.DailyCheckinPaths(acct.Region)[0]
+	paths := region.DailyCheckinPaths(acct.Region)
 	headers := region.BillingHeaders(acct.Region, ep, cfg.HeaderOptions(), cred.AccountContext())
 	retryDelays := s.getCheckinRetryDelays()
 
 	var lastErr error
 	checkedIn := false
-	for attempt := 0; attempt <= len(retryDelays); attempt++ {
-		if attempt > 0 {
-			if err := s.sleep(ctx, retryDelays[attempt-1]); err != nil {
-				res.Status = "cancelled"
-				res.Error = err.Error()
-				return res
+pathLoop:
+	for pathIdx, path := range paths {
+		checkinURL := ep.BillingBase + path
+		lastErr = nil
+		for attempt := 0; attempt <= len(retryDelays); attempt++ {
+			if attempt > 0 {
+				if err := s.sleep(ctx, retryDelays[attempt-1]); err != nil {
+					res.Status = "cancelled"
+					res.Error = err.Error()
+					return res
+				}
 			}
-		}
 
-		resp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
-			Method:  http.MethodPost,
-			URL:     checkinURL,
-			Headers: headers,
-			Body:    []byte("{}"),
-		})
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				res.Status = "cancelled"
-				res.Error = err.Error()
-				return res
-			}
-			lastErr = err
-			if attempt < len(retryDelays) {
-				continue
-			}
-			break
-		}
-
-		code, msg := parseAPICodeMessage(resp.Body)
-
-		// Detect auth rejection / dead session first via shared 3-state classifier.
-		if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "checkin", checkinURL, resp); matched {
-			res.Status = authStatus
-			res.Error = authErrMsg
-			return res
-		}
-		// HTTP 2xx business code interpretation.
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			if code == 0 {
-				res.Status = "checked_in"
-				res.Message = "checked in"
-				checkedIn = true
-				break
-			}
-			if containsAlreadyCheckedInMarker(msg) || containsAlreadyCheckedInMarker(string(resp.Body)) {
-				res.Status = "already_checked_in"
-				res.Message = "already checked in today"
-				checkedIn = true
-				break
-			}
-			if code == 10001 {
-				lastErr = fmt.Errorf("checkin transient upstream error (code=10001)")
+			resp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
+				Method:  http.MethodPost,
+				URL:     checkinURL,
+				Headers: headers,
+				Body:    []byte("{}"),
+			})
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					res.Status = "cancelled"
+					res.Error = err.Error()
+					return res
+				}
+				lastErr = err
 				if attempt < len(retryDelays) {
 					continue
 				}
-				break
+				break pathLoop
 			}
+
+			// 404 fallback across ordered DailyCheckinPaths (e.g. Global /v2 -> legacy).
+			if resp.StatusCode == http.StatusNotFound && pathIdx < len(paths)-1 {
+				lastErr = fmt.Errorf("checkin endpoint not found (status=404)")
+				continue pathLoop
+			}
+
+			code, msg := parseAPICodeMessage(resp.Body)
+
+			// Detect auth rejection / dead session first via shared 3-state classifier.
+			if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "checkin", checkinURL, resp); matched {
+				res.Status = authStatus
+				res.Error = authErrMsg
+				return res
+			}
+			// HTTP 2xx business code interpretation.
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				if code == 0 {
+					res.Status = "checked_in"
+					res.Message = "checked in"
+					checkedIn = true
+					break pathLoop
+				}
+				if containsAlreadyCheckedInMarker(msg) || containsAlreadyCheckedInMarker(string(resp.Body)) {
+					res.Status = "already_checked_in"
+					res.Message = "already checked in today"
+					checkedIn = true
+					break pathLoop
+				}
+				if code == 10001 {
+					lastErr = fmt.Errorf("checkin transient upstream error (code=10001)")
+					if attempt < len(retryDelays) {
+						continue
+					}
+					break pathLoop
+				}
+				res.Status = "failed"
+				res.Error = fmt.Sprintf("checkin failed (status=%d code=%d)", resp.StatusCode, code)
+				break pathLoop
+			}
+
+			// Upstream daily-checkin can return HTTP 400 or 409 when already checked in
+			// (e.g. HTTP 400 "今天已签到，请明天再来"); treat as idempotent success.
+			if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict) &&
+				(containsAlreadyCheckedInMarker(msg) || containsAlreadyCheckedInMarker(string(resp.Body))) {
+				res.Status = "already_checked_in"
+				res.Message = "already checked in today"
+				checkedIn = true
+				break pathLoop
+			}
+
+			// Retryable HTTP 5xx only. HTTP 429 is treated as a non-retryable business
+			// failure (no 5s/15s/60s retry storm); the read-only balance refresh below
+			// still runs so balance cache / reset_cooldown recovery stay current.
+			if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
+				lastErr = fmt.Errorf("checkin retryable upstream error (status=%d code=%d)", resp.StatusCode, code)
+				if attempt < len(retryDelays) {
+					continue
+				}
+				break pathLoop
+			}
+
 			res.Status = "failed"
 			res.Error = fmt.Sprintf("checkin failed (status=%d code=%d)", resp.StatusCode, code)
-			break
+			break pathLoop
 		}
-
-		// Upstream daily-checkin can return HTTP 400 or 409 when already checked in
-		// (e.g. HTTP 400 "今天已签到，请明天再来"); treat as idempotent success.
-		if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict) &&
-			(containsAlreadyCheckedInMarker(msg) || containsAlreadyCheckedInMarker(string(resp.Body))) {
-			res.Status = "already_checked_in"
-			res.Message = "already checked in today"
-			checkedIn = true
-			break
-		}
-
-		// Retryable HTTP 5xx only. HTTP 429 is treated as a non-retryable business
-		// failure (no 5s/15s/60s retry storm); the read-only balance refresh below
-		// still runs so balance cache / reset_cooldown recovery stay current.
-		if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
-			lastErr = fmt.Errorf("checkin retryable upstream error (status=%d code=%d)", resp.StatusCode, code)
-			if attempt < len(retryDelays) {
-				continue
-			}
-			break
-		}
-
-		res.Status = "failed"
-		res.Error = fmt.Sprintf("checkin failed (status=%d code=%d)", resp.StatusCode, code)
-		break
 	}
 
 	if !checkedIn {
 		res.Status = "failed"
-		if lastErr != nil {
-			res.Error = lastErr.Error()
-		} else if res.Error == "" {
-			res.Error = "checkin failed after retries"
+		if res.Error == "" {
+			if lastErr != nil {
+				res.Error = lastErr.Error()
+			} else {
+				res.Error = "checkin failed after retries"
+			}
 		}
 	}
 
-	// Best-effort read-only balance fetch after CN check-in (also on business
+	// Best-effort read-only balance fetch after daily check-in (also on business
 	// failures so cached balances and reset_cooldown recovery stay up to date).
 	if s.balances != nil {
 		snap, err := s.balances.FetchBalance(ctx, cred)

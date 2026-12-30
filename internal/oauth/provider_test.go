@@ -451,6 +451,8 @@ func TestPollLoginGlobalRegistrationAndIdempotentTrial(t *testing.T) {
 				t.Errorf("trial method = %s", req.Method)
 			}
 			return jsonResp(200, envCode(14051, "already claimed", nil)), nil
+		case strings.Contains(req.URL, "/v2/billing/meter/daily-checkin"):
+			return jsonResp(200, envOK(map[string]any{"checkedIn": true})), nil
 		default:
 			t.Errorf("unexpected url: %s", req.URL)
 			return jsonResp(404, "not found"), nil
@@ -1784,6 +1786,8 @@ func TestPollLoginGlobalTrial14051LoggedCleanly(t *testing.T) {
 				case strings.Contains(req.URL, "/billing/ide/trial"):
 					trialPosted = true
 					return jsonResp(tc.status, tc.body), nil
+				case strings.Contains(req.URL, "/v2/billing/meter/daily-checkin"):
+					return jsonResp(200, envOK(map[string]any{"checkedIn": true})), nil
 				default:
 					t.Errorf("unexpected url: %s", req.URL)
 					return jsonResp(404, "not found"), nil

@@ -66,8 +66,10 @@ type Executor struct {
 	lifecycleEnd    context.CancelFunc
 	shutdownOnce    sync.Once
 
-	observerMu   sync.RWMutex
-	quotaErrFunc func(authIndex string)
+	observerMu      sync.RWMutex
+	quotaErrFunc    func(authIndex string)
+	authErrFunc     func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int)
+	revocationCheck func(cred authstore.Credential) bool
 }
 
 // SetQuotaErrorObserver registers a callback invoked whenever an upstream call
@@ -81,6 +83,42 @@ func (e *Executor) SetQuotaErrorObserver(fn func(authIndex string)) {
 	e.observerMu.Unlock()
 }
 
+// SetAuthErrorObserver registers a callback invoked whenever an upstream HTTP 401
+// classifies as Auth401SessionRevoked or Auth401TokenRejected. Bare gateway HTML
+// 401s (Auth401GatewayHTML) never trigger this observer.
+func (e *Executor) SetAuthErrorObserver(fn func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int)) {
+	if e == nil {
+		return
+	}
+	e.observerMu.Lock()
+	e.authErrFunc = fn
+	e.observerMu.Unlock()
+}
+
+// SetRevocationChecker registers a fast read-only check used before any upstream
+// HTTP call to short-circuit credentials whose session is already confirmed revoked.
+func (e *Executor) SetRevocationChecker(fn func(cred authstore.Credential) bool) {
+	if e == nil {
+		return
+	}
+	e.observerMu.Lock()
+	e.revocationCheck = fn
+	e.observerMu.Unlock()
+}
+
+func (e *Executor) isSessionRevoked(cred authstore.Credential) bool {
+	if cred.IsRevokedForCurrentRT() {
+		return true
+	}
+	if e == nil {
+		return false
+	}
+	e.observerMu.RLock()
+	fn := e.revocationCheck
+	e.observerMu.RUnlock()
+	return fn != nil && fn(cred)
+}
+
 func (e *Executor) observeQuotaError(authIndex string) {
 	if e == nil {
 		return
@@ -90,6 +128,22 @@ func (e *Executor) observeQuotaError(authIndex string) {
 	e.observerMu.RUnlock()
 	if fn != nil {
 		fn(authIndex)
+	}
+}
+
+func (e *Executor) observeAuth401(ctx context.Context, authID string, cred authstore.Credential, status int, headers http.Header, body []byte, eErr *pluginabi.Error) {
+	if e == nil || eErr == nil || eErr.HTTPStatus != http.StatusUnauthorized {
+		return
+	}
+	cls := authstore.ClassifyAuth401(status, headers, body, "")
+	if cls.Kind != authstore.Auth401SessionRevoked && cls.Kind != authstore.Auth401TokenRejected {
+		return
+	}
+	e.observerMu.RLock()
+	fn := e.authErrFunc
+	e.observerMu.RUnlock()
+	if fn != nil {
+		fn(ctx, authID, cred, cls, status)
 	}
 }
 
@@ -236,6 +290,14 @@ func (e *Executor) regionFence(req pluginapi.ExecutorRequest) (region.Region, au
 	if credRegion != provRegion {
 		return "", authstore.Credential{}, ModelResolution{}, modelNotFoundErr("credential region does not match auth provider")
 	}
+	if cred.IsRevokedForCurrentRT() || e.isSessionRevoked(cred) {
+		return "", authstore.Credential{}, ModelResolution{}, &pluginabi.Error{
+			Code:             ErrorCodeTerminalUnauthorized,
+			Message:          "workbuddy session revoked; re-login required",
+			HTTPStatus:       http.StatusUnauthorized,
+			CredentialScoped: true,
+		}
+	}
 	if e.resolver == nil {
 		return "", authstore.Credential{}, ModelResolution{}, modelNotFoundErr("model resolver unavailable")
 	}
@@ -363,6 +425,7 @@ func (e *Executor) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (
 			continue
 		}
 		e.logAuth401(ctx, status, headers, body, hreq.URL, reg, cred, eErr)
+		e.observeAuth401(ctx, req.AuthID, cred, status, headers, body, eErr)
 		e.observeQuotaClassified(req.AuthID, eErr)
 		return pluginapi.ExecutorResponse{}, eErr
 	}
@@ -370,6 +433,7 @@ func (e *Executor) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (
 	if status < 200 || status >= 300 {
 		eErr, _ := ClassifyHTTPError(status, headers, body)
 		e.logAuth401(ctx, status, headers, body, lastURL, reg, cred, eErr)
+		e.observeAuth401(ctx, req.AuthID, cred, status, headers, body, eErr)
 		e.observeQuotaClassified(req.AuthID, eErr)
 		return pluginapi.ExecutorResponse{}, eErr
 	}
@@ -456,6 +520,7 @@ func (e *Executor) ExecuteStreamWithID(ctx context.Context, req pluginapi.Execut
 			continue
 		}
 		e.logAuth401(ctx, stream.StatusCode, stream.Headers, errBody, hreq.URL, reg, cred, eErr)
+		e.observeAuth401(ctx, req.AuthID, cred, stream.StatusCode, stream.Headers, errBody, eErr)
 		e.observeQuotaClassified(req.AuthID, eErr)
 		return StreamStartResult{}, eErr
 	}

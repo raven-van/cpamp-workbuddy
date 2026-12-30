@@ -77,7 +77,7 @@ func TestClassify401StrictWhitelistAndZeroSecretLeakage(t *testing.T) {
 		{
 			name:           "401_session_revoked_12153_without_secret",
 			body:           `{"code":12153,"msg":"revoked ` + secretRT + `"}`,
-			wantCode:       "authentication_error",
+			wantCode:       ErrorCodeTerminalUnauthorized,
 			wantStatus:     http.StatusUnauthorized,
 			wantCredScoped: true,
 		},

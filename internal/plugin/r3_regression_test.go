@@ -98,7 +98,8 @@ func TestR3DefaultModeZeroAuthSaveFullAuthLifecycle(t *testing.T) {
 	}
 	assertZeroSaves("after checkin 401")
 
-	// Step 2: Checkin 12153 (session_revoked).
+	// Step 2: Checkin 12153 (confirmed session_revoked) -> ALWAYS persists revocation metadata
+	//         and auto-disables under default auto_disable_on_session_revoked=true.
 	if resp, err := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
 		Method: http.MethodPost,
 		Path:   "/v0/management/cpamp-workbuddy/account/task",
@@ -106,9 +107,19 @@ func TestR3DefaultModeZeroAuthSaveFullAuthLifecycle(t *testing.T) {
 	}); err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("step 2 checkin 12153 failed: resp=%+v err=%+v", resp, err)
 	}
-	assertZeroSaves("after checkin 12153")
+	host.mu.Lock()
+	savesAfter12153 := len(host.savedFiles)
+	savedPayload := host.savedFiles[cred.FileName()]
+	host.mu.Unlock()
+	if savesAfter12153 != 1 {
+		t.Fatalf("after checkin 12153: host.auth.save called %d times, want 1", savesAfter12153)
+	}
+	persisted, _, _ := authstore.Parse(savedPayload, region.ProviderCN)
+	if !persisted.IsRevokedForCurrentRT() || persisted.SessionRevokedAt == 0 || !persisted.Disabled || persisted.DisabledBy != authstore.DisabledBySchedulerAuth {
+		t.Fatalf("persisted revocation metadata incomplete: %+v", persisted)
+	}
 
-	// Step 3: CPA RefreshAuth confirms 12153 -> returns 401, 0 host.auth.save calls.
+	// Step 3: CPA RefreshAuth confirms 12153 -> returns 401.
 	rawCred1, _ := authstore.Marshal(cred)
 	if _, err := callRPC[pluginapi.AuthRefreshResponse](t, rt, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
 		AuthID:       cred.FileName(),
@@ -120,7 +131,6 @@ func TestR3DefaultModeZeroAuthSaveFullAuthLifecycle(t *testing.T) {
 	if refreshCalls.Load() != 1 {
 		t.Fatalf("step 3 refreshCalls = %d, want 1", refreshCalls.Load())
 	}
-	assertZeroSaves("after RefreshAuth 12153")
 
 	// Step 4: Repeat automatic RefreshAuth for same RT1 short-circuits with 0 upstream calls.
 	if _, err := callRPC[pluginapi.AuthRefreshResponse](t, rt, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
@@ -133,7 +143,6 @@ func TestR3DefaultModeZeroAuthSaveFullAuthLifecycle(t *testing.T) {
 	if refreshCalls.Load() != 1 {
 		t.Fatalf("step 4 repeat RefreshAuth must short-circuit with 0 upstream calls, total=%d", refreshCalls.Load())
 	}
-	assertZeroSaves("after repeat RefreshAuth")
 
 	// Step 5: /account/snapshot reflects session_revoked=true & consecutive_auth_failures>=2.
 	snapResp, abiErr := callRPC[pluginapi.ManagementResponse](t, rt, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
@@ -196,5 +205,10 @@ func TestR3DefaultModeZeroAuthSaveFullAuthLifecycle(t *testing.T) {
 	if refreshCalls.Load() != 2 {
 		t.Fatalf("step 6 refreshCalls = %d, want 2", refreshCalls.Load())
 	}
-	assertZeroSaves("end of full lifecycle")
+	host.mu.Lock()
+	finalSaves := len(host.savedFiles)
+	host.mu.Unlock()
+	if finalSaves != 1 {
+		t.Fatalf("end of full lifecycle: host.auth.save saved %d distinct files, want 1 (from confirmed 12153)", finalSaves)
+	}
 }

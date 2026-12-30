@@ -199,8 +199,8 @@ func TestR2SchedulerGenerationIsolationSaveFailureAndPoolGuard(t *testing.T) {
 			cfg,
 			target,
 			target.Cred,
-			RefreshErrorSessionDead,
-			errors.New("12153"),
+			RefreshErrorAuthRejected,
+			errors.New("401 rejected"),
 		)
 		if err != nil {
 			t.Fatalf("handleAuthFailure err: %v", err)

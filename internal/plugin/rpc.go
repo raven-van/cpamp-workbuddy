@@ -168,18 +168,42 @@ func New(hostClient *hostclient.Client) *Runtime {
 	cfgFn := rt.Config
 
 	rt.oauth = oauth.New(hostClient, hostClient, cfgFn)
+	rt.oauth.SetAuthHost(hostClient)
 	rt.models = models.New(hostClient, hostClient, cfgFn)
 	rt.executor = executor.New(hostClient, hostClient, modelResolverAdapter{catalog: rt.models}, hostClient, cfgFn)
 	rt.quota = quota.New(hostClient, hostClient, cfgFn)
 	rt.scheduler = scheduler.New(
 		hostClient,
 		hostClient,
-		rt.oauth,
+		schedulerRefresherAdapter{oauth: rt.oauth},
 		balanceFetcherAdapter{quota: rt.quota},
 		hostClient,
 		rt.cfg,
 	)
 	rt.scheduler.SetRefreshErrorClassifier(scheduler.RefreshErrorClassifierFunc(classifyOAuthRefreshError))
+	rt.oauth.SetRevocationObserver(func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int) {
+		if rt.scheduler == nil {
+			return
+		}
+		rt.scheduler.RecordExternalAuthFailureAsync(ctx, authID, cred, cls, httpStatus)
+	})
+	rt.executor.SetRevocationChecker(func(cred authstore.Credential) bool {
+		if rt.oauth != nil && rt.oauth.IsSessionRevoked(cred) {
+			return true
+		}
+		if rt.scheduler != nil && rt.scheduler.IsSessionRevoked(cred) {
+			return true
+		}
+		return false
+	})
+	rt.executor.SetAuthErrorObserver(func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int) {
+		if cls.Kind == authstore.Auth401SessionRevoked && rt.oauth != nil {
+			rt.oauth.MarkSessionRevoked(cred)
+		}
+		if rt.scheduler != nil {
+			rt.scheduler.RecordExternalAuthFailureAsync(ctx, authID, cred, cls, httpStatus)
+		}
+	})
 	rt.executor.SetQuotaErrorObserver(func(authIndex string) {
 		rt.scheduler.MarkQuotaExhausted(authIndex)
 	})
@@ -645,6 +669,22 @@ func (a modelResolverAdapter) ResolveForRegionAndProfile(reg region.Region, cnPr
 		OnlyReasoning:     resolved.OnlyReasoning,
 		SupportsReasoning: resolved.SupportsReasoning,
 	}, nil
+}
+
+type schedulerRefresherAdapter struct {
+	oauth *oauth.Provider
+}
+
+func (a schedulerRefresherAdapter) RefreshCredential(ctx context.Context, cred authstore.Credential) (authstore.Credential, error) {
+	return a.oauth.RefreshCredential(oauth.WithSuppressRevocationObserver(ctx), cred)
+}
+
+func (a schedulerRefresherAdapter) ForceRefreshCredential(ctx context.Context, cred authstore.Credential) (authstore.Credential, error) {
+	return a.oauth.ForceRefreshCredential(oauth.WithSuppressRevocationObserver(ctx), cred)
+}
+
+func (a schedulerRefresherAdapter) IsSessionRevoked(cred authstore.Credential) bool {
+	return a.oauth.IsSessionRevoked(cred)
 }
 
 type balanceFetcherAdapter struct {

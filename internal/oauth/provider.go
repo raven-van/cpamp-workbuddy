@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,6 +86,90 @@ type Provider struct {
 
 	genMu sync.Mutex
 	gen   map[string]*accountGenState
+
+	authHostMu sync.RWMutex
+	authHost   hostclient.AuthHost
+
+	observerMu         sync.RWMutex
+	revocationObserver func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int)
+}
+
+type suppressRevocationObserverKey struct{}
+
+// WithSuppressRevocationObserver marks ctx so RefreshCredential does not
+// invoke the asynchronous revocationObserver (used when the scheduler itself
+// invokes RefreshCredential and handles ErrSessionDead synchronously).
+func WithSuppressRevocationObserver(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, suppressRevocationObserverKey{}, true)
+}
+
+func shouldSuppressRevocationObserver(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(suppressRevocationObserverKey{}).(bool)
+	return v
+}
+
+// SetAuthHost attaches an optional CPA AuthHost used during PollLogin to detect
+// whether an existing credential was auto-disabled by scheduler_auth.
+func (p *Provider) SetAuthHost(h hostclient.AuthHost) {
+	if p == nil {
+		return
+	}
+	p.authHostMu.Lock()
+	p.authHost = h
+	p.authHostMu.Unlock()
+}
+
+func (p *Provider) getAuthHost() hostclient.AuthHost {
+	if p == nil {
+		return nil
+	}
+	p.authHostMu.RLock()
+	h := p.authHost
+	p.authHostMu.RUnlock()
+	return h
+}
+
+// SetRevocationObserver registers a callback invoked when refreshOnce confirms
+// Auth401SessionRevoked so revocation metadata can be persisted to disk.
+func (p *Provider) SetRevocationObserver(fn func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int)) {
+	if p == nil {
+		return
+	}
+	p.observerMu.Lock()
+	p.revocationObserver = fn
+	p.observerMu.Unlock()
+}
+
+func (p *Provider) notifyRevocation(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int) {
+	if p == nil || shouldSuppressRevocationObserver(ctx) {
+		return
+	}
+	p.observerMu.RLock()
+	fn := p.revocationObserver
+	p.observerMu.RUnlock()
+	if fn != nil {
+		fn(ctx, authID, cred, cls, httpStatus)
+	}
+}
+
+// MarkSessionRevoked immediately marks cred's current refresh token revoked in
+// in-process generation state so concurrent requests short-circuit right away.
+func (p *Provider) MarkSessionRevoked(cred authstore.Credential) {
+	if p == nil {
+		return
+	}
+	rtFP := authstore.TokenFingerprint(cred.RefreshToken)
+	if rtFP == "" {
+		return
+	}
+	key := refreshAccountKey(cred.RegionEnum(), cred)
+	p.markGenRevoked(key, rtFP, p.now())
 }
 
 type rtGenEntry struct {
@@ -651,6 +736,7 @@ func (p *Provider) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollReq
 	}
 
 	p.runPostLoginHooks(ctx, reg, cfg, ep, cred)
+	p.applyReloginClearAutoDisabled(ctx, reg, &cred)
 
 	p.deleteSession(req.State)
 
@@ -807,17 +893,65 @@ var cnCheckinAlreadyMarkers = []string{
 	"daily check-in already",
 }
 
-func isAlreadyCheckedIn(code int, msg string) bool {
-	if !cnCheckinDuplicateCodes[code] {
-		return false
-	}
-	lowered := strings.ToLower(msg)
+func hasAlreadyCheckedInMarker(text string) bool {
+	lowered := strings.ToLower(text)
 	for _, marker := range cnCheckinAlreadyMarkers {
 		if strings.Contains(lowered, marker) {
 			return true
 		}
 	}
 	return false
+}
+
+func isAlreadyCheckedIn(code int, msg string) bool {
+	if !cnCheckinDuplicateCodes[code] {
+		return false
+	}
+	return hasAlreadyCheckedInMarker(msg)
+}
+
+// applyReloginClearAutoDisabled inspects any existing persisted auth record for
+// cred via AuthHost. When the existing file was auto-disabled by scheduler_auth,
+// cred.ClearAutoDisabled is set to true so CPA's MergeExistingAuthMetadata
+// restores disabled=false and clears disabled_by/disabled_reason. User-manual
+// disables (disabled_by != "scheduler_auth") remain untouched.
+func (p *Provider) applyReloginClearAutoDisabled(ctx context.Context, reg region.Region, cred *authstore.Credential) {
+	ah := p.getAuthHost()
+	if ah == nil || cred == nil {
+		return
+	}
+	entries, err := ah.AuthList(ctx)
+	if err != nil {
+		return
+	}
+	targetFile := cred.FileName()
+	provider := reg.ProviderID()
+	for _, entry := range entries {
+		nameMatch := filepath.Base(strings.TrimSpace(entry.Name)) == targetFile ||
+			filepath.Base(strings.TrimSpace(entry.ID)) == targetFile
+		if !nameMatch {
+			continue
+		}
+		if pName := strings.ToLower(strings.TrimSpace(firstNonEmpty(entry.Provider, entry.Type))); pName != "" && pName != provider && pName != "workbuddy" {
+			continue
+		}
+		authIndex := firstNonEmpty(entry.AuthIndex, entry.ID, entry.Name)
+		if authIndex == "" {
+			continue
+		}
+		getResp, err := ah.AuthGet(ctx, authIndex)
+		if err != nil {
+			continue
+		}
+		existing, handled, parseErr := authstore.Parse(getResp.JSON, provider)
+		if parseErr != nil || !handled {
+			continue
+		}
+		if existing.IsAutoDisabled() {
+			cred.ClearAutoDisabled = true
+		}
+		return
+	}
 }
 
 func (p *Provider) runPostLoginHooks(ctx context.Context, reg region.Region, cfg config.Config, ep region.Endpoints, cred authstore.Credential) {
@@ -887,6 +1021,55 @@ func (p *Provider) runGlobalPostLoginHooks(ctx context.Context, cfg config.Confi
 
 	if cfg.PostLoginCheckin {
 		p.runGlobalTrial(ctx, ep, headers)
+		p.runGlobalPostLoginCheckin(ctx, ep, headers)
+	}
+}
+
+// runGlobalPostLoginCheckin performs a best-effort Global daily check-in with
+// 404 fallback across DailyCheckinPaths(RegionGlobal). Already-checked-in
+// responses log at info, failures log at warn, and login never fails.
+func (p *Provider) runGlobalPostLoginCheckin(ctx context.Context, ep region.Endpoints, headers http.Header) {
+	paths := region.DailyCheckinPaths(region.RegionGlobal)
+	for i, path := range paths {
+		checkinURL := ep.BillingBase + path
+		resp, err := p.do(ctx, http.MethodPost, checkinURL, headers, []byte("{}"))
+		if err != nil {
+			p.log(ctx, "warn", "workbuddy global post-login checkin failed", map[string]any{"error": err.Error()})
+			return
+		}
+		if resp.StatusCode == http.StatusNotFound && i < len(paths)-1 {
+			continue
+		}
+		env, decoded := decodeEnvelope(resp.Body)
+		if (decoded && isAlreadyCheckedIn(env.Code, env.Msg)) ||
+			(((resp.StatusCode >= 200 && resp.StatusCode < 300) || resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict) &&
+				(hasAlreadyCheckedInMarker(env.Msg) || hasAlreadyCheckedInMarker(string(resp.Body)))) {
+			fields := map[string]any{"status": resp.StatusCode}
+			if decoded {
+				fields["code"] = env.Code
+			}
+			p.log(ctx, "info", "workbuddy global post-login checkin already done", fields)
+			return
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			fields := map[string]any{
+				"status":   resp.StatusCode,
+				"body_len": len(resp.Body),
+			}
+			if decoded {
+				fields["code"] = env.Code
+			}
+			p.log(ctx, "warn", "workbuddy global post-login checkin failed", fields)
+			return
+		}
+		if !decoded {
+			p.log(ctx, "warn", "workbuddy global post-login checkin returned invalid body", map[string]any{"status": resp.StatusCode})
+			return
+		}
+		if env.Code != 0 {
+			p.log(ctx, "warn", "workbuddy global post-login checkin failed", map[string]any{"status": resp.StatusCode, "code": env.Code})
+		}
+		return
 	}
 }
 
@@ -1289,16 +1472,16 @@ func (p *Provider) markGenRevoked(key, rtFP string, now time.Time) {
 // Credentials carrying a persisted revoked_rt_fp matching the current RT
 // short-circuit immediately with ErrSessionDead and zero upstream HTTP calls.
 func (p *Provider) RefreshCredential(ctx context.Context, cred authstore.Credential) (authstore.Credential, error) {
-	return p.refreshCredential(ctx, cred, false)
+	return p.refreshCredential(ctx, "", cred, false)
 }
 
 // ForceRefreshCredential performs an explicit single-account probe refresh that
 // bypasses persisted and cached session-revoked guards (manual trigger only).
 func (p *Provider) ForceRefreshCredential(ctx context.Context, cred authstore.Credential) (authstore.Credential, error) {
-	return p.refreshCredential(ctx, cred, true)
+	return p.refreshCredential(ctx, "", cred, true)
 }
 
-func (p *Provider) refreshCredential(ctx context.Context, cred authstore.Credential, force bool) (authstore.Credential, error) {
+func (p *Provider) refreshCredential(ctx context.Context, authID string, cred authstore.Credential, force bool) (authstore.Credential, error) {
 	rt := strings.TrimSpace(cred.RefreshToken)
 	if rt == "" {
 		return authstore.Credential{}, fmt.Errorf("%w: missing refresh token", ErrSessionDead)
@@ -1329,11 +1512,11 @@ func (p *Provider) refreshCredential(ctx context.Context, cred authstore.Credent
 		}
 		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 30*time.Second)
 		defer cancel()
-		return p.refreshOnce(refreshCtx, key, reg, cred, rtFP)
+		return p.refreshOnce(refreshCtx, authID, key, reg, cred, rtFP)
 	})
 }
 
-func (p *Provider) refreshOnce(ctx context.Context, key string, reg region.Region, cred authstore.Credential, rtFP string) (authstore.Credential, error) {
+func (p *Provider) refreshOnce(ctx context.Context, authID, key string, reg region.Region, cred authstore.Credential, rtFP string) (authstore.Credential, error) {
 	// Pre-send guards: never mark RT uncertain when no request was sent.
 	if p.httpClient == nil {
 		return authstore.Credential{}, errors.New("oauth http client is not configured")
@@ -1446,6 +1629,7 @@ func (p *Provider) refreshOnce(ctx context.Context, key string, reg region.Regio
 		case authstore.Auth401SessionRevoked:
 			p.markGenRevoked(key, rtFP, p.now())
 			p.log(ctx, "warn", "workbuddy token refresh session revoked", diag)
+			p.notifyRevocation(ctx, authID, cred, cls, resp.StatusCode)
 			return authstore.Credential{}, ErrSessionDead
 		case authstore.Auth401GatewayHTML, authstore.Auth401TokenRejected:
 			p.log(ctx, "warn", "workbuddy token refresh edge rejected", diag)
@@ -1590,7 +1774,7 @@ func (p *Provider) RefreshAuth(ctx context.Context, req pluginapi.AuthRefreshReq
 		}
 	}
 
-	updated, err := p.RefreshCredential(ctx, cred)
+	updated, err := p.refreshCredential(ctx, req.AuthID, cred, false)
 	if err != nil {
 		return pluginapi.AuthRefreshResponse{}, mapRefreshError(err)
 	}

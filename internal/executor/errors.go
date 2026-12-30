@@ -42,6 +42,11 @@ var nowFn = time.Now
 // maxRetryAfterSeconds bounds upstream retry hints (24h).
 const maxRetryAfterSeconds = 24 * 60 * 60
 
+// ErrorCodeTerminalUnauthorized matches CPA v8.1.41 ErrorCodeTerminalUnauthorized
+// for confirmed session revocations where retrying or refreshing the dead session
+// is futile.
+const ErrorCodeTerminalUnauthorized = "terminal_unauthorized"
+
 // errorEnvelope is the optional `{code, msg, data}` upstream envelope shape.
 type errorEnvelope struct {
 	Code any    `json:"code"`
@@ -320,7 +325,7 @@ func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 		switch cls.Kind {
 		case authstore.Auth401SessionRevoked:
 			return &pluginabi.Error{
-				Code:             "authentication_error",
+				Code:             ErrorCodeTerminalUnauthorized,
 				Message:          "workbuddy session revoked; re-login required",
 				HTTPStatus:       http.StatusUnauthorized,
 				CredentialScoped: true,
@@ -432,7 +437,7 @@ func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 			switch cls.Kind {
 			case authstore.Auth401SessionRevoked:
 				return &pluginabi.Error{
-					Code:             "authentication_error",
+					Code:             ErrorCodeTerminalUnauthorized,
 					Message:          "workbuddy session revoked; re-login required",
 					HTTPStatus:       http.StatusUnauthorized,
 					CredentialScoped: true,

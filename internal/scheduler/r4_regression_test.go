@@ -287,7 +287,7 @@ func TestR4CheckinStrictJSONCodeRejectsFractionalAndPrefersNonZero(t *testing.T)
 			body:              `{"code":12153,"data":{"code":0}}`,
 			autoDisableOptIn:  false,
 			wantRevoked:       true,
-			wantStatus:        "auth_failed",
+			wantStatus:        "auto_disabled",
 			wantErrorContains: "session revoked (code=12153",
 		},
 		{
@@ -296,7 +296,7 @@ func TestR4CheckinStrictJSONCodeRejectsFractionalAndPrefersNonZero(t *testing.T)
 			body:              `{"code":12153,"data":{"code":0}}`,
 			autoDisableOptIn:  true,
 			wantRevoked:       true,
-			wantStatus:        "auth_failed",
+			wantStatus:        "auto_disabled",
 			wantErrorContains: "session revoked (code=12153",
 		},
 	} {
@@ -346,12 +346,16 @@ func TestR4CheckinStrictJSONCodeRejectsFractionalAndPrefersNonZero(t *testing.T)
 			}
 			diskResp, _ := host.AuthGet(context.Background(), "idx-strict")
 			diskCred, _, _ := authstore.Parse(diskResp.JSON, region.ProviderCN)
-			if tc.autoDisableOptIn {
-				if diskCred.IsRevokedForCurrentRT() != tc.wantRevoked {
-					t.Fatalf("disk IsRevokedForCurrentRT = %v, want %v", diskCred.IsRevokedForCurrentRT(), tc.wantRevoked)
+			if tc.wantRevoked {
+				if !diskCred.IsRevokedForCurrentRT() || diskCred.SessionRevokedAt == 0 || !diskCred.Disabled {
+					t.Fatalf("confirmed 12153 must persist revocation & auto-disable: %+v", diskCred)
+				}
+			} else if tc.autoDisableOptIn {
+				if diskCred.IsRevokedForCurrentRT() {
+					t.Fatalf("disk IsRevokedForCurrentRT = true, want false")
 				}
 			} else if len(host.savedCalls()) != 0 {
-				t.Fatalf("default mode wrote %d AuthSave calls, want 0", len(host.savedCalls()))
+				t.Fatalf("default mode non-revoked failure wrote %d AuthSave calls, want 0", len(host.savedCalls()))
 			}
 		})
 	}

@@ -57,8 +57,44 @@ func TestDefaultValues(t *testing.T) {
 	if def.CNProfile != region.CNProfileLegacy {
 		t.Errorf("CNProfile default = %q, want %q", def.CNProfile, region.CNProfileLegacy)
 	}
-	if def.ActivityReportCount != 5 || def.AuthFailureDisableThreshold != 3 || def.AutoDisableOnAuthRejected {
-		t.Error("activity/auth failure defaults mismatch (AutoDisableOnAuthRejected must default to false)")
+	if def.ActivityReportCount != 5 || def.AuthFailureDisableThreshold != 3 || def.AutoDisableOnAuthRejected || !def.AutoDisableOnSessionRevoked {
+		t.Error("activity/auth failure defaults mismatch (AutoDisableOnAuthRejected=false, AutoDisableOnSessionRevoked=true)")
+	}
+}
+
+func TestAutoDisableOnSessionRevokedOverrideAndSchema(t *testing.T) {
+	cfg, err := Parse([]byte("auto_disable_on_session_revoked: false\n"))
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	if cfg.AutoDisableOnSessionRevoked {
+		t.Fatal("AutoDisableOnSessionRevoked should be false when explicitly overridden")
+	}
+	if cfg.AutoDisableOnAuthRejected {
+		t.Fatal("AutoDisableOnAuthRejected should stay false by default")
+	}
+
+	fields := ConfigFields()
+	var foundRevoked, foundCheckin bool
+	for _, f := range fields {
+		switch f.Name {
+		case "auto_disable_on_session_revoked":
+			foundRevoked = true
+			if f.Default != true {
+				t.Fatalf("auto_disable_on_session_revoked schema default = %v, want true", f.Default)
+			}
+		case "checkin_enabled":
+			foundCheckin = true
+			if !strings.Contains(f.Description, "国际版") || !strings.Contains(f.Description, "每日签到") {
+				t.Fatalf("checkin_enabled description should reflect dual-region daily check-in: %q", f.Description)
+			}
+		}
+	}
+	if !foundRevoked {
+		t.Fatal("ConfigFields missing auto_disable_on_session_revoked")
+	}
+	if !foundCheckin {
+		t.Fatal("ConfigFields missing checkin_enabled")
 	}
 }
 

@@ -92,11 +92,30 @@ func TestInferFromDomain(t *testing.T) {
 }
 
 func TestSupportsFlags(t *testing.T) {
-	if !RegionCN.SupportsCheckin() || RegionGlobal.SupportsCheckin() {
+	if !RegionCN.SupportsCheckin() || !RegionGlobal.SupportsCheckin() || Region("us").SupportsCheckin() {
 		t.Fatal("SupportsCheckin mismatch")
 	}
 	if !RegionCN.SupportsTravel() || RegionGlobal.SupportsTravel() {
 		t.Fatal("SupportsTravel mismatch")
+	}
+}
+
+func TestGlobalCatalogAndCheckinPaths(t *testing.T) {
+	entGlobal := EnterpriseModelPaths(RegionGlobal)
+	if len(entGlobal) != 1 || entGlobal[0] != "/console/enterprises/personal/models" {
+		t.Fatalf("EnterpriseModelPaths(Global) = %v, want [/console/enterprises/personal/models]", entGlobal)
+	}
+	entCN := EnterpriseModelPaths(RegionCN)
+	if len(entCN) != 1 || entCN[0] != "/console/enterprises/personal/models" {
+		t.Fatalf("EnterpriseModelPaths(CN) = %v, want [/console/enterprises/personal/models]", entCN)
+	}
+	checkinGlobal := DailyCheckinPaths(RegionGlobal)
+	if len(checkinGlobal) != 2 || checkinGlobal[0] != "/v2/billing/meter/daily-checkin" || checkinGlobal[1] != "/billing/meter/daily-checkin" {
+		t.Fatalf("DailyCheckinPaths(Global) = %v, want [/v2/billing/meter/daily-checkin /billing/meter/daily-checkin]", checkinGlobal)
+	}
+	checkinCN := DailyCheckinPaths(RegionCN)
+	if len(checkinCN) != 1 || checkinCN[0] != "/v2/billing/meter/daily-checkin" {
+		t.Fatalf("DailyCheckinPaths(CN) = %v, want [/v2/billing/meter/daily-checkin]", checkinCN)
 	}
 }
 

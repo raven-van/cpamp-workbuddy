@@ -175,7 +175,7 @@ func (r Region) Opposite() Region {
 
 // SupportsCheckin reports whether the region supports daily check-in.
 func (r Region) SupportsCheckin() bool {
-	return r == RegionCN
+	return r.Valid()
 }
 
 // SupportsTravel reports whether the region supports CN buddy/travel tasks.
@@ -315,16 +315,13 @@ func UserResourcePaths(r Region) []string {
 // DailyCheckinPaths returns ordered daily check-in endpoints for r.
 func DailyCheckinPaths(r Region) []string {
 	if r == RegionGlobal {
-		return []string{"/billing/meter/daily-checkin", "/v2/billing/meter/daily-checkin"}
+		return []string{"/v2/billing/meter/daily-checkin", "/billing/meter/daily-checkin"}
 	}
 	return []string{"/v2/billing/meter/daily-checkin"}
 }
 
 // EnterpriseModelPaths returns ordered enterprise model catalog endpoints for r.
-func EnterpriseModelPaths(r Region) []string {
-	if r == RegionGlobal {
-		return []string{"/v2/enterprises/personal/models", "/console/enterprises/personal/models"}
-	}
+func EnterpriseModelPaths(_ Region) []string {
 	return []string{"/console/enterprises/personal/models"}
 }
 

@@ -602,7 +602,7 @@ func TestCheckinCNThrottleRetryAlreadyIdempotentAndGlobalReadOnlyBalance(t *test
 	authHost.addCredential("idx-cn-retry", "", cnCred("uid-cn-1", now.Add(5*time.Minute).Unix()), nil)
 	// CN account 2: returns already checked in (10001 + 今日已签到) -> 0 retries!
 	authHost.addCredential("idx-cn-already", "", cnCred("uid-cn-2", farExpiry), nil)
-	// Global account: must skip check-in with 0 checkin HTTP calls and exactly 1 FetchBalance call!
+	// Global account: performs daily check-in followed by 1 read-only FetchBalance call.
 	authHost.addCredential("idx-gl-1", "", globalCred("uid-gl-1", farExpiry), nil)
 	// Unrelated provider must be ignored completely.
 	authHost.addNonWorkBuddy("idx-openai", "openai")
@@ -616,7 +616,7 @@ func TestCheckinCNThrottleRetryAlreadyIdempotentAndGlobalReadOnlyBalance(t *test
 			uid := req.Headers.Get("X-User-Id")
 			if strings.Contains(req.URL, "workbuddy.ai") || uid == "uid-gl-1" {
 				globalCheckinHits.Add(1)
-				return pluginapi.HTTPResponse{StatusCode: 500}, nil
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"msg":"ok"}`)}, nil
 			}
 			switch uid {
 			case "uid-cn-1":
@@ -676,7 +676,7 @@ func TestCheckinCNThrottleRetryAlreadyIdempotentAndGlobalReadOnlyBalance(t *test
 	if err != nil {
 		t.Fatalf("TriggerNow(checkin) error: %v", err)
 	}
-	if rec.TotalAccounts != 3 || rec.Succeeded != 2 || rec.Skipped != 1 || rec.Failed != 0 {
+	if rec.TotalAccounts != 3 || rec.Succeeded != 3 || rec.Skipped != 0 || rec.Failed != 0 {
 		t.Fatalf("unexpected summary: total=%d ok=%d skip=%d fail=%d results=%+v",
 			rec.TotalAccounts, rec.Succeeded, rec.Skipped, rec.Failed, rec.Results)
 	}
@@ -690,8 +690,8 @@ func TestCheckinCNThrottleRetryAlreadyIdempotentAndGlobalReadOnlyBalance(t *test
 	if alreadyAttempts.Load() != 1 {
 		t.Fatalf("CN already-checked-in expected 1 attempt (0 retries), got %d", alreadyAttempts.Load())
 	}
-	if globalCheckinHits.Load() != 0 {
-		t.Fatalf("Global must make 0 check-in HTTP calls, got %d", globalCheckinHits.Load())
+	if globalCheckinHits.Load() != 1 {
+		t.Fatalf("Global expected 1 check-in HTTP call, got %d", globalCheckinHits.Load())
 	}
 	if balances.callCountFor("uid-gl-1") != 1 {
 		t.Fatalf("Global must make exactly 1 FetchBalance call, got %d", balances.callCountFor("uid-gl-1"))
@@ -710,8 +710,8 @@ func TestCheckinCNThrottleRetryAlreadyIdempotentAndGlobalReadOnlyBalance(t *test
 	if byUID["workbuddy-cn:uid-cn-2"].Status != "already_checked_in" {
 		t.Fatalf("cn-2 status=%q, want already_checked_in", byUID["workbuddy-cn:uid-cn-2"].Status)
 	}
-	if byUID["workbuddy-global:uid-gl-1"].Status != "skipped_global" {
-		t.Fatalf("gl-1 status=%q, want skipped_global", byUID["workbuddy-global:uid-gl-1"].Status)
+	if byUID["workbuddy-global:uid-gl-1"].Status != "checked_in" {
+		t.Fatalf("gl-1 status=%q, want checked_in", byUID["workbuddy-global:uid-gl-1"].Status)
 	}
 	if byUID["workbuddy-global:uid-gl-1"].Balance == nil || byUID["workbuddy-global:uid-gl-1"].Balance.Remaining != 333.0 {
 		t.Fatalf("gl-1 balance not populated: %+v", byUID["workbuddy-global:uid-gl-1"].Balance)
@@ -2193,15 +2193,15 @@ func TestActivityForcedAdoptionAuthFailureSurfacesInResult(t *testing.T) {
 		t.Fatalf("TriggerNow(activity) error: %v", err)
 	}
 	res := indexResultsByKey(rec.Results)["workbuddy-cn:uid-cn-act-adopt-auth"]
-	if res.Status != "auth_failed" {
-		t.Fatalf("status=%q, want auth_failed (forced adoption auth rejection must surface)", res.Status)
+	if res.Status != "auto_disabled" {
+		t.Fatalf("status=%q, want auto_disabled (confirmed 12153 session revocation must persist and auto-disable)", res.Status)
 	}
-	if len(authHost.savedCalls()) != 0 {
-		t.Fatalf("default mode must make 0 AuthSave calls, got %d", len(authHost.savedCalls()))
+	if len(authHost.savedCalls()) != 1 {
+		t.Fatalf("confirmed 12153 must persist revocation via AuthSave, got %d saves", len(authHost.savedCalls()))
 	}
 	snaps := sched.Accounts(context.Background())
-	if len(snaps) != 1 || snaps[0].ConsecutiveAuthFailures != 1 || !snaps[0].SessionRevoked {
-		t.Fatalf("expected in-memory ConsecutiveAuthFailures=1 and SessionRevoked=true, got %+v", snaps)
+	if len(snaps) != 1 || snaps[0].ConsecutiveAuthFailures != 1 || !snaps[0].SessionRevoked || !snaps[0].Disabled {
+		t.Fatalf("expected persisted ConsecutiveAuthFailures=1, SessionRevoked=true, Disabled=true, got %+v", snaps)
 	}
 }
 
@@ -2679,18 +2679,18 @@ func TestTravelAdoptionAuthFailureSurfacesStatus(t *testing.T) {
 		t.Fatalf("TriggerNow(travel) error: %v", err)
 	}
 	res := indexResultsByKey(rec.Results)["workbuddy-cn:uid-cn-travel-adopt-auth"]
-	if res.Status != "auth_failed" {
-		t.Fatalf("status=%q, want auth_failed (travel adoption auth rejection must surface)", res.Status)
+	if res.Status != "auto_disabled" {
+		t.Fatalf("status=%q, want auto_disabled (confirmed 12153 session revocation must persist and auto-disable)", res.Status)
 	}
 	if res.Error == "" {
 		t.Fatalf("error empty, want upstream auth rejection detail")
 	}
-	if len(authHost.savedCalls()) != 0 {
-		t.Fatalf("default mode must make 0 AuthSave calls, got %d", len(authHost.savedCalls()))
+	if len(authHost.savedCalls()) != 1 {
+		t.Fatalf("confirmed 12153 must persist revocation via AuthSave, got %d saves", len(authHost.savedCalls()))
 	}
 	snaps := sched.Accounts(context.Background())
-	if len(snaps) != 1 || snaps[0].ConsecutiveAuthFailures != 1 || !snaps[0].SessionRevoked {
-		t.Fatalf("expected in-memory ConsecutiveAuthFailures=1 and SessionRevoked=true, got %+v", snaps)
+	if len(snaps) != 1 || snaps[0].ConsecutiveAuthFailures != 1 || !snaps[0].SessionRevoked || !snaps[0].Disabled {
+		t.Fatalf("expected persisted ConsecutiveAuthFailures=1, SessionRevoked=true, Disabled=true, got %+v", snaps)
 	}
 }
 
@@ -3617,7 +3617,7 @@ func TestTriggerAccountTaskSingleAccountCheckinAndErrors(t *testing.T) {
 		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 			if req.Headers.Get("X-User-Id") == "uid-gl-one" {
 				glHits.Add(1)
-				return pluginapi.HTTPResponse{StatusCode: 500}, nil
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"msg":"ok"}`)}, nil
 			}
 			cnHits.Add(1)
 			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"msg":"ok"}`)}, nil
@@ -3647,19 +3647,19 @@ func TestTriggerAccountTaskSingleAccountCheckinAndErrors(t *testing.T) {
 		t.Fatalf("CN checkin hits = %d, want 1", cnHits.Load())
 	}
 
-	// Global single-account checkin: skipped_global, no checkin HTTP call.
+	// Global single-account checkin: performs daily check-in and omits CN growth.
 	recGl, err := sched.TriggerAccountTask(context.Background(), "idx-gl-one", TaskCheckin)
 	if err != nil {
 		t.Fatalf("TriggerAccountTask(global checkin): %v", err)
 	}
-	if len(recGl.Results) != 1 || recGl.Results[0].Status != "skipped_global" {
+	if len(recGl.Results) != 1 || recGl.Results[0].Status != "checked_in" {
 		t.Fatalf("unexpected global result: %+v", recGl.Results)
 	}
-	if recGl.Skipped != 1 || recGl.Succeeded != 0 {
+	if recGl.Skipped != 0 || recGl.Succeeded != 1 {
 		t.Fatalf("unexpected global counters: ok=%d skip=%d fail=%d", recGl.Succeeded, recGl.Skipped, recGl.Failed)
 	}
-	if glHits.Load() != 0 {
-		t.Fatalf("Global checkin HTTP hits = %d, want 0", glHits.Load())
+	if glHits.Load() != 1 {
+		t.Fatalf("Global checkin HTTP hits = %d, want 1", glHits.Load())
 	}
 
 	// Growth is populated for CN (checked_in_date) and omitted for Global.

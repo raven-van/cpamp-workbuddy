@@ -194,6 +194,7 @@ func TestKeepaliveSessionRevokedDeadAccountGuardAndReloginRecovery(t *testing.T)
 
 	cfg := config.Default()
 	cfg.KeepaliveEnabled = true
+	cfg.AutoDisableOnSessionRevoked = false
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 

@@ -399,8 +399,25 @@ func (c *Catalog) fetchV3Config(ctx context.Context, reg region.Region, ep regio
 		authErr := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
 		return nil, false, authErr
 	}
-	parsed := parseV3Config(resp.Body)
+	parsed, parseErr := parseV3Config(resp.Body)
+	if parseErr != nil {
+		c.logf(ctx, "warn", "workbuddy v3 config decode failed", map[string]any{
+			"region":   reg,
+			"url":      url,
+			"status":   resp.StatusCode,
+			"body_len": len(resp.Body),
+			"error":    parseErr.Error(),
+		})
+		return nil, false, false
+	}
 	if len(parsed) == 0 {
+		c.logf(ctx, "warn", "workbuddy v3 config parsed zero models", map[string]any{
+			"region":   reg,
+			"url":      url,
+			"status":   resp.StatusCode,
+			"body_len": len(resp.Body),
+			"error":    "empty model list",
+		})
 		return nil, false, false
 	}
 	return parsed, true, false
@@ -426,10 +443,28 @@ func (c *Catalog) fetchEnterpriseModels(ctx context.Context, reg region.Region, 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			continue
 		}
-		parsed := parseEnterpriseModels(reg, resp.Body)
-		if len(parsed) > 0 {
-			return parsed, false
+		parsed, parseErr := parseEnterpriseModels(reg, resp.Body)
+		if parseErr != nil {
+			c.logf(ctx, "warn", "workbuddy enterprise models decode failed", map[string]any{
+				"region":   reg,
+				"url":      url,
+				"status":   resp.StatusCode,
+				"body_len": len(resp.Body),
+				"error":    parseErr.Error(),
+			})
+			continue
 		}
+		if len(parsed) == 0 {
+			c.logf(ctx, "warn", "workbuddy enterprise models parsed zero models", map[string]any{
+				"region":   reg,
+				"url":      url,
+				"status":   resp.StatusCode,
+				"body_len": len(resp.Body),
+				"error":    "empty model list",
+			})
+			continue
+		}
+		return parsed, false
 	}
 	return nil, authErr
 }
@@ -444,52 +479,277 @@ func (c *Catalog) logf(ctx context.Context, level, message string, fields map[st
 // Upstream payload parsing
 // ---------------------------------------------------------------------------
 
+// flexReasoning decodes upstream `reasoning` fields that may be either a JSON
+// boolean or a JSON object describing reasoning capabilities and efforts.
+// Unknown object fields and unexpected JSON types are ignored gracefully so
+// /v3/config decoding never fails on upstream schema additions.
+type flexReasoning struct {
+	Supported          bool
+	DefaultEffort      string
+	SupportedEfforts   []string
+	CanDisableThinking *bool
+}
+
+func (r *flexReasoning) UnmarshalJSON(data []byte) error {
+	*r = flexReasoning{}
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	if trimmed == "true" || trimmed == "false" {
+		var b bool
+		if err := json.Unmarshal(data, &b); err == nil {
+			r.Supported = b
+		}
+		return nil
+	}
+	if trimmed[0] != '{' {
+		// Gracefully ignore non-bool, non-object shapes.
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil
+	}
+	var explicitSupported *bool
+	var explicitEnabled *bool
+	var defaultEffort, defaultEffortSnake, defaultPlain, effortPlain string
+	var efforts []string
+
+	decodeBool := func(b json.RawMessage) (bool, bool) {
+		var v bool
+		if err := json.Unmarshal(b, &v); err == nil {
+			return v, true
+		}
+		return false, false
+	}
+	decodeString := func(b json.RawMessage) string {
+		var s string
+		if err := json.Unmarshal(b, &s); err == nil {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+	decodeStringSlice := func(b json.RawMessage) []string {
+		var list []string
+		if err := json.Unmarshal(b, &list); err == nil {
+			return list
+		}
+		return nil
+	}
+
+	for k, v := range raw {
+		switch k {
+		case "supported":
+			if b, ok := decodeBool(v); ok {
+				explicitSupported = &b
+			}
+		case "enabled":
+			if b, ok := decodeBool(v); ok {
+				explicitEnabled = &b
+			}
+		case "defaultEffort":
+			defaultEffort = decodeString(v)
+		case "default_effort":
+			defaultEffortSnake = decodeString(v)
+		case "default":
+			defaultPlain = decodeString(v)
+		case "effort":
+			effortPlain = decodeString(v)
+		case "supportedEfforts", "supported_efforts", "efforts", "levels":
+			if list := decodeStringSlice(v); len(list) > 0 {
+				efforts = append(efforts, list...)
+			}
+		case "canDisableThinking", "can_disable_thinking":
+			if b, ok := decodeBool(v); ok {
+				r.CanDisableThinking = &b
+			}
+		}
+	}
+
+	r.DefaultEffort = firstNonEmpty(defaultEffort, defaultEffortSnake, defaultPlain, effortPlain)
+	r.SupportedEfforts = normalizeEfforts(efforts)
+
+	switch {
+	case explicitSupported != nil:
+		r.Supported = *explicitSupported
+	case explicitEnabled != nil:
+		r.Supported = *explicitEnabled
+	case len(r.SupportedEfforts) > 0 || r.DefaultEffort != "" || r.CanDisableThinking != nil:
+		r.Supported = true
+	}
+	return nil
+}
+
+// flexContextWindow decodes upstream `contextWindow` fields that may be either
+// a JSON number or an object `{defaultLength, supportedLengths}` where the
+// maximum positive value in supportedLengths wins over defaultLength.
+type flexContextWindow struct {
+	Value int64
+}
+
+func (w *flexContextWindow) UnmarshalJSON(data []byte) error {
+	*w = flexContextWindow{}
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	if trimmed[0] == '{' {
+		var obj struct {
+			DefaultLength         int64   `json:"defaultLength"`
+			DefaultLengthSnake    int64   `json:"default_length"`
+			SupportedLengths      []int64 `json:"supportedLengths"`
+			SupportedLengthsSnake []int64 `json:"supported_lengths"`
+		}
+		if err := json.Unmarshal(data, &obj); err != nil {
+			return nil
+		}
+		var maxLen int64
+		for _, n := range obj.SupportedLengths {
+			if n > maxLen {
+				maxLen = n
+			}
+		}
+		for _, n := range obj.SupportedLengthsSnake {
+			if n > maxLen {
+				maxLen = n
+			}
+		}
+		if maxLen > 0 {
+			w.Value = maxLen
+			return nil
+		}
+		w.Value = firstPositiveInt64(obj.DefaultLength, obj.DefaultLengthSnake)
+		return nil
+	}
+	var n int64
+	if err := json.Unmarshal(data, &n); err == nil && n > 0 {
+		w.Value = n
+		return nil
+	}
+	var f float64
+	if err := json.Unmarshal(data, &f); err == nil && f > 0 {
+		w.Value = int64(f)
+	}
+	return nil
+}
+
 type rawUpstreamModel struct {
-	ID                string   `json:"id"`
-	Name              string   `json:"name"`
-	Model             string   `json:"model"`
-	Disabled          bool     `json:"disabled"`
-	ContextLength     int64    `json:"context_length"`
-	MaxOutputTokens   int64    `json:"max_output_tokens"`
-	MaxTokens         int64    `json:"max_tokens"`
-	MaxCompletion     int64    `json:"max_completion_tokens"`
-	SupportedEfforts  []string `json:"supported_reasoning_efforts"`
-	Efforts           []string `json:"reasoning_efforts"`
-	EffortLevels      []string `json:"reasoning_effort_levels"`
-	DefaultEffort     string   `json:"default_reasoning_effort"`
-	SupportsReasoning bool     `json:"supports_reasoning"`
-	Reasoning         bool     `json:"reasoning"`
-	Tags              []string `json:"tags"`
-	Categories        []string `json:"categories"`
-	Modalities        []string `json:"input_modalities"`
-	InputModalities   []string `json:"supported_input_modalities"`
+	ID                     string            `json:"id"`
+	ModelID                string            `json:"modelId"`
+	Name                   string            `json:"name"`
+	Model                  string            `json:"model"`
+	Disabled               bool              `json:"disabled"`
+	ContextLength          int64             `json:"context_length"`
+	ContextWindow          flexContextWindow `json:"contextWindow"`
+	ContextWindowSnake     flexContextWindow `json:"context_window"`
+	MaxInputTokens         int64             `json:"maxInputTokens"`
+	MaxInputTokensSnake    int64             `json:"max_input_tokens"`
+	MaxOutputTokens        int64             `json:"max_output_tokens"`
+	MaxOutputTokensCamel   int64             `json:"maxOutputTokens"`
+	MaxTokens              int64             `json:"max_tokens"`
+	MaxCompletion          int64             `json:"max_completion_tokens"`
+	SupportedEfforts       []string          `json:"supported_reasoning_efforts"`
+	SupportedEffortsCamel  []string          `json:"supportedReasoningEfforts"`
+	Efforts                []string          `json:"reasoning_efforts"`
+	EffortLevels           []string          `json:"reasoning_effort_levels"`
+	DefaultEffort          string            `json:"default_reasoning_effort"`
+	DefaultEffortCamel     string            `json:"defaultReasoningEffort"`
+	SupportsReasoning      bool              `json:"supports_reasoning"`
+	SupportsReasoningCamel bool              `json:"supportsReasoning"`
+	Reasoning              flexReasoning     `json:"reasoning"`
+	SupportsImages         bool              `json:"supportsImages"`
+	SupportsImagesSnake    bool              `json:"supports_images"`
+	Tags                   []string          `json:"tags"`
+	Categories             []string          `json:"categories"`
+	Modalities             []string          `json:"input_modalities"`
+	InputModalities        []string          `json:"supported_input_modalities"`
+	InputModalitiesCamel   []string          `json:"inputModalities"`
 }
 
 type rawV3Config struct {
-	Models []rawUpstreamModel `json:"models"`
-	Data   struct {
-		Models []rawUpstreamModel `json:"models"`
+	Models                []rawUpstreamModel `json:"models"`
+	ProductFeaturesConfig json.RawMessage    `json:"productFeaturesConfig"`
+	Data                  struct {
+		Models                []rawUpstreamModel `json:"models"`
+		ProductFeaturesConfig json.RawMessage    `json:"productFeaturesConfig"`
 	} `json:"data"`
 }
 
-func parseV3Config(body []byte) []remoteModel {
+func extractProductFeaturesModelIDs(raw json.RawMessage) []string {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return nil
+	}
+	var ids []string
+	if bannerRaw, ok := root["ModelTrialBanner"]; ok && len(bannerRaw) > 0 {
+		var bannerCfg struct {
+			Banners []struct {
+				ModelID string `json:"modelId"`
+			} `json:"banners"`
+		}
+		if err := json.Unmarshal(bannerRaw, &bannerCfg); err == nil {
+			for _, b := range bannerCfg.Banners {
+				if id := strings.TrimSpace(b.ModelID); id != "" {
+					ids = append(ids, id)
+				}
+			}
+		}
+	}
+	if capRaw, ok := root["ModelRateLimitCap"]; ok && len(capRaw) > 0 {
+		var capCfg struct {
+			Lines []struct {
+				PaidID string `json:"paidId"`
+			} `json:"lines"`
+		}
+		if err := json.Unmarshal(capRaw, &capCfg); err == nil {
+			for _, line := range capCfg.Lines {
+				if id := strings.TrimSpace(line.PaidID); id != "" {
+					ids = append(ids, id)
+				}
+			}
+		}
+	}
+	return ids
+}
+
+func parseV3Config(body []byte) ([]remoteModel, error) {
 	var cfg rawV3Config
 	if err := json.Unmarshal(body, &cfg); err != nil {
-		return nil
+		return nil, err
 	}
 	raw := cfg.Models
 	if len(raw) == 0 {
 		raw = cfg.Data.Models
 	}
-	out := make([]remoteModel, 0, len(raw))
+	primary := make([]remoteModel, 0, len(raw))
 	for _, item := range raw {
 		m, ok := toRemoteModel(item)
 		if !ok {
 			continue
 		}
-		out = append(out, m)
+		primary = append(primary, m)
 	}
-	return out
+	pfcRaw := cfg.Data.ProductFeaturesConfig
+	if len(strings.TrimSpace(string(pfcRaw))) == 0 {
+		pfcRaw = cfg.ProductFeaturesConfig
+	}
+	extraIDs := extractProductFeaturesModelIDs(pfcRaw)
+	if len(extraIDs) == 0 {
+		return primary, nil
+	}
+	extras := make([]remoteModel, 0, len(extraIDs))
+	for _, id := range extraIDs {
+		m := remoteModel{
+			ID:         id,
+			InputImage: knownInputImage(id),
+		}
+		extras = append(extras, m)
+	}
+	return mergeRemoteModels(primary, extras), nil
 }
 
 type rawEnterpriseModels struct {
@@ -503,10 +763,10 @@ type rawEnterpriseModels struct {
 	Models []rawUpstreamModel `json:"models"`
 }
 
-func parseEnterpriseModels(reg region.Region, body []byte) []remoteModel {
+func parseEnterpriseModels(reg region.Region, body []byte) ([]remoteModel, error) {
 	var payload rawEnterpriseModels
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil
+		return nil, err
 	}
 	out := make([]remoteModel, 0)
 	if reg == region.RegionCN {
@@ -526,9 +786,9 @@ func parseEnterpriseModels(reg region.Region, body []byte) []remoteModel {
 			break
 		}
 		if len(out) > 0 {
-			return out
+			return out, nil
 		}
-		return nil
+		return nil, nil
 	}
 	// Global: take non-disabled data.models.
 	for _, item := range payload.Data.Models {
@@ -549,17 +809,18 @@ func parseEnterpriseModels(reg region.Region, body []byte) []remoteModel {
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 func isNonChatModel(item rawUpstreamModel) bool {
-	id := strings.ToLower(strings.TrimSpace(firstNonEmpty(item.ID, item.Model, item.Name)))
+	id := strings.ToLower(strings.TrimSpace(firstNonEmpty(item.ID, item.ModelID, item.Model, item.Name)))
 	for _, prefix := range []string{"nes-", "completion-", "codewise-"} {
 		if strings.HasPrefix(id, prefix) {
 			return true
 		}
 	}
-	if item.MaxOutputTokens > 0 && item.MaxOutputTokens <= 256 {
+	maxOut := firstPositiveInt64(item.MaxOutputTokens, item.MaxOutputTokensCamel)
+	if maxOut > 0 && maxOut <= 256 {
 		return true
 	}
 	for _, tag := range item.Tags {
@@ -571,22 +832,47 @@ func isNonChatModel(item rawUpstreamModel) bool {
 }
 
 func toRemoteModel(item rawUpstreamModel) (remoteModel, bool) {
-	id := strings.TrimSpace(firstNonEmpty(item.ID, item.Model, item.Name))
+	id := strings.TrimSpace(firstNonEmpty(item.ID, item.ModelID, item.Model, item.Name))
 	if id == "" || item.Disabled {
 		return remoteModel{}, false
 	}
+	efforts := make([]string, 0, len(item.SupportedEfforts)+len(item.SupportedEffortsCamel)+len(item.Efforts)+len(item.EffortLevels)+len(item.Reasoning.SupportedEfforts))
+	efforts = append(efforts, item.SupportedEfforts...)
+	efforts = append(efforts, item.SupportedEffortsCamel...)
+	efforts = append(efforts, item.Efforts...)
+	efforts = append(efforts, item.EffortLevels...)
+	efforts = append(efforts, item.Reasoning.SupportedEfforts...)
+
 	m := remoteModel{
-		ID:                id,
-		ContextLength:     firstPositiveInt64(item.ContextLength),
-		MaxOutputTokens:   firstPositiveInt64(item.MaxOutputTokens, item.MaxTokens, item.MaxCompletion),
-		SupportsReasoning: item.SupportsReasoning || item.Reasoning,
-		SupportedEfforts:  normalizeEfforts(append(append(append([]string{}, item.SupportedEfforts...), item.Efforts...), item.EffortLevels...)),
-		DefaultEffort:     strings.TrimSpace(item.DefaultEffort),
+		ID: id,
+		ContextLength: firstPositiveInt64(
+			item.ContextLength,
+			item.ContextWindow.Value,
+			item.ContextWindowSnake.Value,
+			item.MaxInputTokens,
+			item.MaxInputTokensSnake,
+		),
+		MaxOutputTokens: firstPositiveInt64(
+			item.MaxOutputTokens,
+			item.MaxOutputTokensCamel,
+			item.MaxTokens,
+			item.MaxCompletion,
+		),
+		SupportsReasoning: item.SupportsReasoning || item.SupportsReasoningCamel || item.Reasoning.Supported,
+		SupportedEfforts:  normalizeEfforts(efforts),
+		DefaultEffort:     strings.TrimSpace(firstNonEmpty(item.DefaultEffort, item.DefaultEffortCamel, item.Reasoning.DefaultEffort)),
+		InputImage:        item.SupportsImages || item.SupportsImagesSnake,
 	}
-	for _, mod := range append(append([]string{}, item.Modalities...), item.InputModalities...) {
-		if strings.EqualFold(strings.TrimSpace(mod), "image") {
-			m.InputImage = true
-			break
+	if !m.InputImage {
+		modalities := make([]string, 0, len(item.Modalities)+len(item.InputModalities)+len(item.InputModalitiesCamel))
+		modalities = append(modalities, item.Modalities...)
+		modalities = append(modalities, item.InputModalities...)
+		modalities = append(modalities, item.InputModalitiesCamel...)
+		for _, mod := range modalities {
+			if strings.EqualFold(strings.TrimSpace(mod), "image") {
+				m.InputImage = true
+				break
+			}
 		}
 	}
 	if len(m.SupportedEfforts) > 0 {
@@ -778,7 +1064,7 @@ func staticRemoteModels(reg region.Region) []remoteModel {
 	var ids []string
 	if reg == region.RegionGlobal {
 		ids = []string{
-			"deepseek-v4.1-flash",
+			"deepseek-v4.1-flash", "deepseek-v4.1-flash-sg",
 			"gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
 			"gpt-5.5", "gpt-5.4", "gpt-5.3-codex", "gemini-3.5-flash",
 			"glm-5.3", "glm-5.2",
@@ -801,9 +1087,7 @@ func staticRemoteModels(reg region.Region) []remoteModel {
 			ID:              id,
 			ContextLength:   knownContextLength(id),
 			MaxOutputTokens: knownOutputTokens(id),
-		}
-		if strings.HasPrefix(id, "gpt-") || id == "gemini-3.5-flash" {
-			m.InputImage = true
+			InputImage:      knownInputImage(id),
 		}
 		if lvl, ok := staticEffortSpecs[reg]; ok {
 			if spec, ok := lvl[id]; ok {
@@ -818,8 +1102,14 @@ func staticRemoteModels(reg region.Region) []remoteModel {
 }
 
 // knownLimits maps model ID to context/output token limits from upstream research.
+func knownInputImage(id string) bool {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	return strings.HasPrefix(lower, "gpt-") || lower == "gemini-3.5-flash" || lower == "deepseek-v4.1-flash-sg"
+}
+
 var knownLimits = map[string]modelLimits{
-	"deepseek-v4.1-flash": {1048576, 393216},
+	"deepseek-v4.1-flash":    {1048576, 393216},
+	"deepseek-v4.1-flash-sg": {1000000, 128000},
 	"deepseek-v4-flash":   {1048576, 393216},
 	"deepseek-v4-pro":     {1048576, 393216},
 	"glm-5.3":             {1048576, 131072},
@@ -888,7 +1178,8 @@ var staticEffortSpecs = map[region.Region]map[string]effortSpec{
 		"minimax-m3":          {[]string{"medium"}, "medium"},
 	},
 	region.RegionGlobal: {
-		"deepseek-v4.1-flash": {[]string{"high", "max"}, "high"},
+		"deepseek-v4.1-flash":    {[]string{"high", "max"}, "high"},
+		"deepseek-v4.1-flash-sg": {[]string{"high", "max"}, "high"},
 		"gpt-6-astra":         {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
 		"gpt-5.6-sol":         {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
 		"gpt-5.6-terra":       {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
@@ -935,7 +1226,8 @@ func applyEffortTable(reg region.Region, m *remoteModel) {
 // is appended preserving order and deduping.
 func extendGlobalEfforts(modelID string, efforts []string) []string {
 	normalized := normalizeEfforts(efforts)
-	if strings.EqualFold(strings.TrimSpace(modelID), "deepseek-v4.1-flash") {
+	id := strings.TrimSpace(modelID)
+	if strings.EqualFold(id, "deepseek-v4.1-flash") || strings.EqualFold(id, "deepseek-v4.1-flash-sg") {
 		if !containsFold(normalized, "max") {
 			normalized = append(normalized, "max")
 		}

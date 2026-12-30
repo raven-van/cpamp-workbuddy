@@ -64,8 +64,8 @@ func TestExecutorAuth401MappingAndPriorityRegression(t *testing.T) {
 		},
 		[]byte(`<html><title>401</title><center>openresty</center></html>`),
 	)
-	if eRevoked.HTTPStatus != http.StatusUnauthorized || eRevoked.Code != "authentication_error" || !eRevoked.CredentialScoped || !strings.Contains(strings.ToLower(eRevoked.Message), "revoked") {
-		t.Fatalf("HTML+revoked challenge got %+v, want SessionRevoked authentication_error", eRevoked)
+	if eRevoked.HTTPStatus != http.StatusUnauthorized || eRevoked.Code != ErrorCodeTerminalUnauthorized || !eRevoked.CredentialScoped || !strings.Contains(strings.ToLower(eRevoked.Message), "revoked") {
+		t.Fatalf("HTML+revoked challenge got %+v, want SessionRevoked terminal_unauthorized", eRevoked)
 	}
 
 	// 4. Bare APISIX/OpenResty GatewayHTML401 -> request_scoped + CredentialScoped: false.
@@ -107,7 +107,7 @@ func TestExecutorZeroSecretLeakageInErrorsAndLogs(t *testing.T) {
 				"WWW-Authenticate": []string{`Bearer error="invalid_token", error_description="Session has been revoked ` + secretRT + `"`},
 			},
 			body:     `<html>openresty ` + secretAT + `</html>`,
-			wantCode: "authentication_error",
+			wantCode: ErrorCodeTerminalUnauthorized,
 			wantCred: true,
 		},
 		{

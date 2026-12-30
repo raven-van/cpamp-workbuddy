@@ -67,6 +67,13 @@ type revocationChecker interface {
 	IsSessionRevoked(cred authstore.Credential) bool
 }
 
+type cachedAccountMeta struct {
+	provider     string
+	uid          string
+	fileName     string
+	runtimeEntry pluginapi.HostAuthFileEntry
+}
+
 // Scheduler orchestrates periodic and manual background tasks for WorkBuddy CN and Global accounts.
 type Scheduler struct {
 	authHost   hostclient.AuthHost
@@ -154,6 +161,10 @@ type Scheduler struct {
 	// host.routing.reset_cooldown. ExecutorRequest.AuthID is auth.ID, not
 	// auth.Index, so 14018 markers must be translated through this map.
 	authIDToIndex map[string]string
+	// authMetaByIndex caches lightweight file/runtime metadata learned during
+	// enumerateAccounts so external auth failure persistence can resolve a
+	// loadedAccount without repeating AuthList on the hot path.
+	authMetaByIndex map[string]cachedAccountMeta
 	// memAuthState tracks bounded per-(accountKey, generationFP) auth failure
 	// counts and confirmed session revocations in memory so default mode
 	// (AutoDisableOnAuthRejected=false) never writes physical auth JSON.
@@ -215,6 +226,7 @@ func New(
 		keyToAuthIndex:      make(map[string]string),
 		keyDisabled:         make(map[string]bool),
 		authIDToIndex:       make(map[string]string),
+		authMetaByIndex:     make(map[string]cachedAccountMeta),
 		memAuthState:        make(map[string]*accountMemAuthBucket),
 	}
 }
@@ -452,6 +464,63 @@ func (s *Scheduler) isSessionRevoked(acctKey string, cred authstore.Credential) 
 		return true
 	}
 	return false
+}
+
+// IsSessionRevoked reports whether cred is confirmed session-revoked on disk,
+// in scheduler memory, or in the attached token refresher.
+func (s *Scheduler) IsSessionRevoked(cred authstore.Credential) bool {
+	if cred.IsRevokedForCurrentRT() {
+		return true
+	}
+	if s == nil {
+		return false
+	}
+	return s.isSessionRevoked(accountKey(cred, ""), cred)
+}
+
+// RecordExternalAuthFailureAsync persists an external executor/oauth auth
+// failure asynchronously under scheduler lifecycle tracking with a 3-second
+// detached timeout so request error responses are never blocked.
+func (s *Scheduler) RecordExternalAuthFailureAsync(
+	ctx context.Context,
+	authID string,
+	cred authstore.Credential,
+	cls authstore.Auth401Classification,
+	httpStatus int,
+) {
+	if s == nil {
+		return
+	}
+	if cls.Kind != authstore.Auth401SessionRevoked && cls.Kind != authstore.Auth401TokenRejected {
+		return
+	}
+	s.mu.Lock()
+	if s.shutDown {
+		s.mu.Unlock()
+		return
+	}
+	baseCtx := s.taskBaseCtx
+	s.beginActiveTaskLocked()
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			s.endActiveTaskLocked()
+			s.mu.Unlock()
+		}()
+		parent := ctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		runCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
+		defer cancel()
+		if baseCtx != nil {
+			stop := context.AfterFunc(baseCtx, cancel)
+			defer stop()
+		}
+		s.RecordExternalAuthFailure(runCtx, authID, cred, cls, httpStatus)
+	}()
 }
 
 // quotaResetMaxAttemptsPerDay bounds how many host.routing.reset_cooldown

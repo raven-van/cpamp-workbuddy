@@ -1052,7 +1052,7 @@ func TestClassifyHTTPErrorMatrix(t *testing.T) {
 			name:           "12153 offline session",
 			status:         400,
 			body:           `{"code":12153,"msg":"Offline user session not found"}`,
-			wantCode:       "authentication_error",
+			wantCode:       ErrorCodeTerminalUnauthorized,
 			wantStatus:     401,
 			wantCredScoped: true,
 		},

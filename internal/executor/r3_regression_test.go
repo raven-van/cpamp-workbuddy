@@ -97,7 +97,7 @@ func TestR3HTTP401StrictJSONCodeParsing(t *testing.T) {
 			name:           "401_exact_int_12153_is_revoked",
 			status:         http.StatusUnauthorized,
 			body:           `{"code":12153,"msg":"` + secret + `"}`,
-			wantCode:       "authentication_error",
+			wantCode:       ErrorCodeTerminalUnauthorized,
 			wantHTTPStatus: http.StatusUnauthorized,
 			wantMsgSubstr:  "session revoked",
 		},

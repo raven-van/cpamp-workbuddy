@@ -56,6 +56,7 @@ type Config struct {
 	RandomDelaySeed                  string `yaml:"random_delay_seed" json:"random_delay_seed"`
 	AccountDelayMinSeconds           int    `yaml:"account_delay_min_seconds" json:"account_delay_min_seconds"`
 	AccountDelayMaxSeconds           int    `yaml:"account_delay_max_seconds" json:"account_delay_max_seconds"`
+	AutoDisableOnSessionRevoked      bool   `yaml:"auto_disable_on_session_revoked" json:"auto_disable_on_session_revoked"`
 	AutoDisableOnAuthRejected        bool   `yaml:"auto_disable_on_auth_rejected" json:"auto_disable_on_auth_rejected"`
 	AuthFailureDisableThreshold      int    `yaml:"auth_failure_disable_threshold" json:"auth_failure_disable_threshold"`
 	ExperimentalActivityTasksEnabled bool   `yaml:"experimental_activity_tasks_enabled" json:"experimental_activity_tasks_enabled"`
@@ -88,6 +89,7 @@ func Default() Config {
 		RandomDelayMinutes:               15,
 		AccountDelayMinSeconds:           3,
 		AccountDelayMaxSeconds:           10,
+		AutoDisableOnSessionRevoked:      true,
 		AutoDisableOnAuthRejected:        false,
 		AuthFailureDisableThreshold:      3,
 		ExperimentalActivityTasksEnabled: false,
@@ -340,7 +342,7 @@ func ConfigFields() []pluginapi.ConfigField {
 			Name:        "post_login_checkin",
 			Type:        pluginapi.ConfigFieldTypeBoolean,
 			Default:     def.PostLoginCheckin,
-			Description: "OAuth 登录成功后立即尝试国内版每日签到或国际版试用额度领取（失败不影响登录）。",
+			Description: "OAuth 登录成功后立即尝试每日签到及国际版试用额度领取（失败不影响登录）。",
 		},
 		{
 			Name:        "scheduler_enabled",
@@ -352,13 +354,13 @@ func ConfigFields() []pluginapi.ConfigField {
 			Name:        "checkin_enabled",
 			Type:        pluginapi.ConfigFieldTypeBoolean,
 			Default:     def.CheckinEnabled,
-			Description: "启用国内版每日签到与国际版只读余额同步任务。",
+			Description: "启用双区（国内版与国际版）每日签到及余额同步任务。",
 		},
 		{
 			Name:        "checkin_hours",
 			Type:        pluginapi.ConfigFieldTypeArray,
 			Default:     def.CheckinHours,
-			Description: "执行每日签到与国际版余额同步的本地小时列表（0-23）。",
+			Description: "执行每日签到与余额同步的本地小时列表（0-23）。",
 		},
 		{
 			Name:        "keepalive_enabled",
@@ -433,10 +435,16 @@ func ConfigFields() []pluginapi.ConfigField {
 			Description: "定时任务在相邻账号请求之间的最大随机间隔秒数（0-600，且不小于最小值）。",
 		},
 		{
+			Name:        "auto_disable_on_session_revoked",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Default:     def.AutoDisableOnSessionRevoked,
+			Description: "默认开启。当上游明确确认会话已吊销（如 12153 / Session has been revoked / invalid_grant）时，持久化吊销元数据并通过 host.auth.save 自动写入 disabled=true（标记为 scheduler_auth，重登录后自动恢复启用）。",
+		},
+		{
 			Name:        "auto_disable_on_auth_rejected",
 			Type:        pluginapi.ConfigFieldTypeBoolean,
 			Default:     def.AutoDisableOnAuthRejected,
-			Description: "默认关闭（遵循选项 A，默认模式下由 CPA 宿主独占物理 auth JSON 写权）。显式开启后，账号连续触发 401/12153 鉴权拒绝达到阈值时才会通过 host.auth.save 持久化写入 disabled=true 停用根目录凭据。",
+			Description: "默认关闭（遵循选项 A，非确认吊销的普通 401 不写物理 auth JSON）。显式开启后，账号连续触发普通 401 鉴权拒绝达到阈值时才会通过 host.auth.save 持久化写入 disabled=true 停用根目录凭据。",
 		},
 		{
 			Name:        "auth_failure_disable_threshold",

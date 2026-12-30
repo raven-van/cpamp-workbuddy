@@ -300,6 +300,9 @@ func TestModelsForAuthDynamicGlobalExtendsEfforts(t *testing.T) {
 				]}`
 				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(body)}, nil
 			case strings.HasSuffix(req.URL, "/v2/enterprises/personal/models"):
+				t.Errorf("Global discovery must not request /v2/enterprises/personal/models")
+				return pluginapi.HTTPResponse{StatusCode: 404}, nil
+			case strings.HasSuffix(req.URL, "/console/enterprises/personal/models"):
 				body := `{"data":{"models":[
 					{"id":"gpt-5.6-sol","max_output_tokens":131072},
 					{"id":"disabled-global","disabled":true}
