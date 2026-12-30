@@ -921,7 +921,7 @@ func (s *Scheduler) recordExternalAuthFailureInternal(
 	cls authstore.Auth401Classification,
 	httpStatus int,
 	observedAt time.Time,
-) (abortedByRelogin bool) {
+) (persisted bool) {
 	if s == nil {
 		return false
 	}
@@ -952,8 +952,8 @@ func (s *Scheduler) recordExternalAuthFailureInternal(
 		)
 		return false
 	}
-	_, _, aborted, _ := s.handleAuthFailureMetaInternal(ctx, cfg, acct, cred, kind, cls.UpstreamCode, httpStatus, false, observedAt)
-	return aborted
+	_, _, matchedAndSaved, _ := s.handleAuthFailureMetaInternal(ctx, cfg, acct, cred, kind, cls.UpstreamCode, httpStatus, false, observedAt)
+	return matchedAndSaved
 }
 
 func (s *Scheduler) resolveExternalAccount(ctx context.Context, authID string, cred authstore.Credential) (loadedAccount, bool) {
@@ -1184,7 +1184,7 @@ func (s *Scheduler) handleAuthFailureMetaInternal(
 		return true
 	})
 	if errors.Is(saveErr, errAbortedByNewerRelogin) {
-		return updated, false, true, nil
+		return updated, false, false, nil
 	}
 	if errors.Is(saveErr, ErrSubdirectoryAuthReadOnly) {
 		if strings.TrimSpace(updated.AccessToken) == strings.TrimSpace(cred.AccessToken) &&
@@ -1229,7 +1229,7 @@ func (s *Scheduler) handleAuthFailureMetaInternal(
 		}
 		s.mu.Unlock()
 	}
-	return updated, autoDisabled, false, nil
+	return updated, autoDisabled, sameGeneration, nil
 }
 
 func (s *Scheduler) classifyTaskAuthResponse(

@@ -79,17 +79,18 @@ func (h *r2RaceAuthHost) AuthGetRuntime(_ context.Context, authIndex string) (pl
 }
 
 func (h *r2RaceAuthHost) AuthSave(_ context.Context, name string, raw json.RawMessage) (pluginapi.HostAuthSaveResponse, error) {
-	if h.onSave != nil {
-		h.onSave(name, raw)
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	cp := append(json.RawMessage(nil), raw...)
+	h.mu.Lock()
 	h.saves = append(h.saves, cp)
 	for _, e := range h.entries {
 		if e.Name == name || e.AuthIndex == name {
 			h.files[e.AuthIndex] = cp
 		}
+	}
+	onSave := h.onSave
+	h.mu.Unlock()
+	if onSave != nil {
+		onSave(name, cp)
 	}
 	return pluginapi.HostAuthSaveResponse{Name: name}, nil
 }
@@ -1075,6 +1076,154 @@ func TestSingle12153DeferredPersistenceAcrossCommitWindow(t *testing.T) {
 		if diskCred.Disabled || diskCred.IsRevokedForCurrentRT() ||
 			diskCred.AccessToken != credG1.AccessToken || diskCred.RefreshToken != credG1.RefreshToken {
 			t.Fatalf("committed G1 on disk must remain intact and enabled, got %+v", diskCred)
+		}
+	})
+
+	t.Run("cold_cache_transient_g1_then_cpa_rollback_to_g0_persists_single_12153", func(t *testing.T) {
+		// Reproduces stock CPA object-store/DB rollback within the 15s window:
+		// 1. PollLogin records G1 superseding G0.
+		// 2. CPA writes transient local mirror G1 before remote upload.
+		// 3. With cold scheduler metadata cache, single in-flight G0 12153
+		//    enumerates disk and observes transient G1 (attempt 1 no-ops on
+		//    AT/RT mismatch instead of errAbortedByNewerRelogin).
+		// 4. Remote upload fails and CPA atomically rolls disk back to G0.
+		// 5. After window expiry, the single deferred retry reloads rolled-back
+		//    G0 and persists revoked_rt_fp + disabled=true without any second 12153.
+		var execPhase atomic.Bool
+		var rolledBack atomic.Bool
+		attempt1SawTransientG1 := make(chan struct{}, 1)
+		releaseAttempt1 := make(chan struct{})
+		savedCh := make(chan json.RawMessage, 2)
+
+		credG0, rawG0, host, _, prov, sched, exec, execUpstreamCalls, observerCalls := newWiredStack(
+			t,
+			"uid-single-12153-rollback",
+			"idx-single-rollback",
+			120*time.Millisecond,
+			func(_ string, raw json.RawMessage) {
+				savedCh <- append(json.RawMessage(nil), raw...)
+			},
+			func(_ string) {
+				if !execPhase.Load() || rolledBack.Load() {
+					return
+				}
+				select {
+				case attempt1SawTransientG1 <- struct{}{}:
+				default:
+				}
+				<-releaseAttempt1
+			},
+			nil,
+		)
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = sched.Shutdown(shutCtx)
+			_ = exec.Shutdown(shutCtx)
+		}()
+
+		// 1. PollLogin completes G1 (marks G0 superseded for 120ms).
+		startResp, err := prov.StartLogin(context.Background(), pluginapi.AuthLoginStartRequest{Provider: region.ProviderCN})
+		if err != nil {
+			t.Fatalf("StartLogin error: %v", err)
+		}
+		pollResp, err := prov.PollLogin(context.Background(), pluginapi.AuthLoginPollRequest{
+			Provider: region.ProviderCN,
+			State:    startResp.State,
+		})
+		if err != nil || pollResp.Status != pluginapi.AuthLoginStatusSuccess {
+			t.Fatalf("PollLogin failed: status=%q err=%v", pollResp.Status, err)
+		}
+
+		// 2. CPA writes transient local mirror G1 before remote backend upload.
+		host.mu.Lock()
+		host.files["idx-single-rollback"] = append(json.RawMessage(nil), pollResp.Auth.StorageJSON...)
+		host.mu.Unlock()
+
+		// 3. Single in-flight G0 12153 arrives while scheduler cache is cold.
+		execPhase.Store(true)
+		reqG0 := pluginapi.ExecutorRequest{
+			AuthID:       credG0.FileName(),
+			AuthProvider: region.ProviderCN,
+			Model:        "deepseek-v4.1-flash",
+			StorageJSON:  rawG0,
+			Payload:      []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`),
+		}
+		_, err = exec.Execute(context.Background(), reqG0)
+		var abiErr *pluginabi.Error
+		if !errors.As(err, &abiErr) || abiErr.Code != executor.ErrorCodeTerminalUnauthorized {
+			t.Fatalf("first G0 Execute err = %+v, want terminal_unauthorized", err)
+		}
+		if got := execUpstreamCalls.Load(); got != 1 {
+			t.Fatalf("upstream calls = %d, want 1", got)
+		}
+		if got := observerCalls.Load(); got != 1 {
+			t.Fatalf("observer calls = %d, want 1", got)
+		}
+
+		// Wait until attempt 1 has actually observed transient G1 on disk, then
+		// let attempt 1 finish its no-op AT/RT mismatch before rolling back.
+		select {
+		case <-attempt1SawTransientG1:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for cold-cache attempt 1 to observe transient G1")
+		}
+		close(releaseAttempt1)
+		time.Sleep(15 * time.Millisecond)
+
+		// 4. Simulate CPA remote upload failure restoring G0 atomically on disk
+		//    still within the 120ms window.
+		host.mu.Lock()
+		host.files["idx-single-rollback"] = append(json.RawMessage(nil), rawG0...)
+		savesBeforeExpiry := len(host.saves)
+		host.mu.Unlock()
+		rolledBack.Store(true)
+		if savesBeforeExpiry != 0 {
+			t.Fatalf("expected 0 saves before window expiry, got %d", savesBeforeExpiry)
+		}
+
+		// Confirm a second G0 Execute short-circuits in memory (0 upstream, 0 extra observer).
+		_, err2 := exec.Execute(context.Background(), reqG0)
+		var abiErr2 *pluginabi.Error
+		if !errors.As(err2, &abiErr2) || abiErr2.Code != executor.ErrorCodeTerminalUnauthorized {
+			t.Fatalf("second G0 Execute err = %+v, want terminal_unauthorized short-circuit", err2)
+		}
+		if got := execUpstreamCalls.Load(); got != 1 || observerCalls.Load() != 1 {
+			t.Fatalf("second G0 Execute must short-circuit, upstream=%d observer=%d", execUpstreamCalls.Load(), observerCalls.Load())
+		}
+
+		// 5. After window expiry, deferred retry reloads rolled-back G0 and
+		//    persists revoked_rt_fp + disabled=true from the single 12153.
+		select {
+		case rawSaved := <-savedCh:
+			persisted, handled, parseErr := authstore.Parse(rawSaved, region.ProviderCN)
+			if parseErr != nil || !handled {
+				t.Fatalf("Parse persisted rolled-back G0 failed: handled=%v err=%v", handled, parseErr)
+			}
+			wantFP := credG0.SessionRevocationFingerprint()
+			if persisted.RevokedRTFingerprint != wantFP || !persisted.IsRevokedForCurrentRT() {
+				t.Fatalf("persisted G0 revoked_rt_fp = %q, want %q", persisted.RevokedRTFingerprint, wantFP)
+			}
+			if !persisted.Disabled || persisted.DisabledBy != authstore.DisabledBySchedulerAuth {
+				t.Fatalf("persisted G0 disabled=%v disabled_by=%q, want true / %q", persisted.Disabled, persisted.DisabledBy, authstore.DisabledBySchedulerAuth)
+			}
+			if persisted.AccessToken != credG0.AccessToken || persisted.RefreshToken != credG0.RefreshToken {
+				t.Fatalf("persisted credential must be rolled-back G0, got AT=%q RT=%q", persisted.AccessToken, persisted.RefreshToken)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for deferred retry to persist rolled-back G0 after transient G1")
+		}
+
+		host.mu.Lock()
+		totalSaves := len(host.saves)
+		rawOnDisk := append(json.RawMessage(nil), host.files["idx-single-rollback"]...)
+		host.mu.Unlock()
+		if totalSaves != 1 {
+			t.Fatalf("expected exactly 1 AuthSave after rollback, got %d", totalSaves)
+		}
+		diskCred, _, _ := authstore.Parse(rawOnDisk, region.ProviderCN)
+		if !diskCred.Disabled || !diskCred.IsRevokedForCurrentRT() {
+			t.Fatalf("disk G0 must remain persisted as revoked & disabled, got %+v", diskCred)
 		}
 	})
 

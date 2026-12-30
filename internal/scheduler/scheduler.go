@@ -699,16 +699,18 @@ func (s *Scheduler) RecordExternalAuthFailureAsync(
 			return s.recordExternalAuthFailureInternal(runCtx, authID, cred, cls, httpStatus, obsAt)
 		}
 
-		abortedByRelogin := runOnce(observedAt)
-		if !abortedByRelogin || cls.Kind != authstore.Auth401SessionRevoked {
+		persisted := runOnce(observedAt)
+		if persisted || cls.Kind != authstore.Auth401SessionRevoked {
 			return
 		}
 
-		// Confirmed revocation was deferred by a pending PollLogin commit window.
-		// Hold dedupKey across a single bounded wait until window expiry, then
-		// re-verify disk state once: if CPA committed the newer generation, the
-		// disk AT/RT guard skips writing; if CPA aborted leaving the stale
-		// generation on disk, persist revocation from this single 12153 event.
+		// Confirmed revocation did not persist for cred on attempt 1 (either
+		// deferred by errAbortedByNewerRelogin or skipped because a cold-cache
+		// read observed a transient newer generation that CPA may still roll
+		// back, e.g. object-store/DB upload failure). Whenever cred itself is
+		// still inside an active PollLogin superseded commit window, hold
+		// dedupKey across a single bounded wait until window expiry, then
+		// re-verify disk state once with a fresh AT/RT guard.
 		rem, pending := s.supersededWindowRemaining(cred.RegionEnum(), cred.UID, cred.GenerationKey(), observedAt)
 		if !pending {
 			return
