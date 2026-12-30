@@ -37,11 +37,18 @@ func (s conversationMessageSeed) HasText() bool {
 // WorkBuddy upstream and returns the prepared bytes plus any conversation ID
 // extracted from request metadata/headers.
 func PrepareRequest(rawPayload []byte, reg region.Region, resolved ModelResolution, cfg config.Config) ([]byte, string, error) {
-	out, convID, _, err := prepareRequestWithSeed(rawPayload, reg, resolved, cfg)
+	out, convID, _, err := prepareRequestWithSeed(rawPayload, reg, "", resolved, cfg)
 	return out, convID, err
 }
 
-func prepareRequestWithSeed(rawPayload []byte, reg region.Region, resolved ModelResolution, cfg config.Config) ([]byte, string, conversationMessageSeed, error) {
+// PrepareRequestForProfile normalizes an OpenAI chat-completions request body
+// for the specified region and CN outbound profile.
+func PrepareRequestForProfile(rawPayload []byte, reg region.Region, cnProfile string, resolved ModelResolution, cfg config.Config) ([]byte, string, error) {
+	out, convID, _, err := prepareRequestWithSeed(rawPayload, reg, cnProfile, resolved, cfg)
+	return out, convID, err
+}
+
+func prepareRequestWithSeed(rawPayload []byte, reg region.Region, cnProfile string, resolved ModelResolution, cfg config.Config) ([]byte, string, conversationMessageSeed, error) {
 	trimmed := strings.TrimSpace(string(rawPayload))
 	if trimmed == "" {
 		return nil, "", conversationMessageSeed{}, &pluginabi.Error{
@@ -103,6 +110,11 @@ func prepareRequestWithSeed(rawPayload []byte, reg region.Region, resolved Model
 
 	// DeepSeek & reasoning effort handling.
 	applyReasoning(body, upstreamModel, resolved)
+
+	// CN desktop 5.13.x non-destructive body extensions (Global and CN legacy untouched).
+	if reg == region.RegionCN && region.NormalizeCNProfile(cnProfile) == region.CNProfileDesktop && cfg.CNDesktopBodyExtensions {
+		applyCNDesktopBodyExtensions(body, cfg)
+	}
 
 	out, err := json.Marshal(body)
 	if err != nil {
@@ -662,6 +674,39 @@ func backfillReasoningContent(body map[string]any) {
 		}
 		if _, ok := m["reasoning_content"]; !ok {
 			m["reasoning_content"] = ""
+		}
+	}
+}
+
+// applyCNDesktopBodyExtensions non-destructively injects official 5.13.x CN
+// desktop body fields without overwriting any keys supplied by the client.
+func applyCNDesktopBodyExtensions(body map[string]any, cfg config.Config) {
+	if body == nil {
+		return
+	}
+	if _, exists := body["cache_retention"]; !exists {
+		body["cache_retention"] = "short"
+	}
+	if _, exists := body["reasoning_summary"]; !exists {
+		body["reasoning_summary"] = "auto"
+	}
+	opts := cfg.HeaderOptions()
+	harnessMeta := map[string]any{
+		"client":        "WorkBuddy",
+		"clientVersion": region.ResolvedDesktopClientVersion(opts),
+		"cliVersion":    region.ResolvedDesktopCLIVersion(opts),
+		"platform":      region.DesktopClientPlatform,
+	}
+	rawExtra, exists := body["extra_vars"]
+	if !exists || rawExtra == nil {
+		body["extra_vars"] = map[string]any{
+			"harnessMetadata": harnessMeta,
+		}
+		return
+	}
+	if extraMap, ok := rawExtra.(map[string]any); ok {
+		if _, hasHarness := extraMap["harnessMetadata"]; !hasHarness {
+			extraMap["harnessMetadata"] = harnessMeta
 		}
 	}
 }

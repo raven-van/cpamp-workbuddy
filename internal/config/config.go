@@ -48,6 +48,15 @@ type Config struct {
 	CNRevocationBreakerWindowSeconds int  `yaml:"cn_revocation_breaker_window_seconds" json:"cn_revocation_breaker_window_seconds"`
 	CNRevocationBreakerPauseMinutes  int  `yaml:"cn_revocation_breaker_pause_minutes" json:"cn_revocation_breaker_pause_minutes"`
 
+	// CN desktop 5.13.x wire profile, session lifecycle, payload extensions, and conditional gzip
+	CNWireProfileEnabled      bool   `yaml:"cn_wire_profile_enabled" json:"cn_wire_profile_enabled"`
+	CNSessionLifecycleEnabled bool   `yaml:"cn_session_lifecycle_enabled" json:"cn_session_lifecycle_enabled"`
+	CNDeviceName              string `yaml:"cn_device_name" json:"cn_device_name"`
+	CNDesktopClientVersion    string `yaml:"cn_desktop_client_version" json:"cn_desktop_client_version"`
+	CNDesktopCLIVersion       string `yaml:"cn_desktop_cli_version" json:"cn_desktop_cli_version"`
+	CNDesktopBodyExtensions   bool   `yaml:"cn_desktop_body_extensions" json:"cn_desktop_body_extensions"`
+	RequestGzipThresholdBytes int    `yaml:"request_gzip_threshold_bytes" json:"request_gzip_threshold_bytes"`
+
 	// Built-in background scheduler settings
 	SchedulerEnabled                 bool   `yaml:"scheduler_enabled" json:"scheduler_enabled"`
 	CheckinEnabled                   bool   `yaml:"checkin_enabled" json:"checkin_enabled"`
@@ -89,6 +98,13 @@ func Default() Config {
 		CNRevocationBreakerThreshold:     2,
 		CNRevocationBreakerWindowSeconds: 60,
 		CNRevocationBreakerPauseMinutes:  30,
+		CNWireProfileEnabled:             false,
+		CNSessionLifecycleEnabled:        true,
+		CNDeviceName:                     region.DefaultCNDeviceName,
+		CNDesktopClientVersion:           region.DesktopClientVersion,
+		CNDesktopCLIVersion:              region.DesktopCLIVersion,
+		CNDesktopBodyExtensions:          true,
+		RequestGzipThresholdBytes:        65536,
 		SchedulerEnabled:                 true,
 		CheckinEnabled:                   true,
 		CheckinHours:                     []int{9, 21},
@@ -155,6 +171,18 @@ func (c *Config) normalize() {
 	c.CLIVersion = strings.TrimSpace(c.CLIVersion)
 	if c.CLIVersion == "" {
 		c.CLIVersion = region.DefaultCLIVersion
+	}
+	c.CNDeviceName = strings.TrimSpace(c.CNDeviceName)
+	if c.CNDeviceName == "" {
+		c.CNDeviceName = region.DefaultCNDeviceName
+	}
+	c.CNDesktopClientVersion = strings.TrimSpace(c.CNDesktopClientVersion)
+	if c.CNDesktopClientVersion == "" {
+		c.CNDesktopClientVersion = region.DesktopClientVersion
+	}
+	c.CNDesktopCLIVersion = strings.TrimSpace(c.CNDesktopCLIVersion)
+	if c.CNDesktopCLIVersion == "" {
+		c.CNDesktopCLIVersion = region.DesktopCLIVersion
 	}
 	c.UserAgent = strings.TrimSpace(c.UserAgent)
 	c.DeviceToken = strings.TrimSpace(c.DeviceToken)
@@ -232,6 +260,9 @@ func (c Config) Validate() error {
 	if c.CNRevocationBreakerPauseMinutes < 1 || c.CNRevocationBreakerPauseMinutes > 1440 {
 		return fmt.Errorf("cn_revocation_breaker_pause_minutes=%d out of range [1, 1440]", c.CNRevocationBreakerPauseMinutes)
 	}
+	if c.RequestGzipThresholdBytes < 0 || c.RequestGzipThresholdBytes > 10485760 {
+		return fmt.Errorf("request_gzip_threshold_bytes=%d out of range [0, 10485760]", c.RequestGzipThresholdBytes)
+	}
 	for name, hours := range map[string][]int{
 		"checkin_hours":      c.CheckinHours,
 		"keepalive_hours":    c.KeepaliveHours,
@@ -255,6 +286,8 @@ func (c Config) HeaderOptions() region.HeaderOptions {
 		UserAgentOverride:    c.UserAgent,
 		ClientVersion:        c.ClientVersion,
 		CLIVersion:           c.CLIVersion,
+		DesktopClientVersion: c.CNDesktopClientVersion,
+		DesktopCLIVersion:    c.CNDesktopCLIVersion,
 		DisableDeviceHeaders: c.DisableDeviceHeaders,
 		DeviceToken:          c.DeviceToken,
 	}
@@ -280,7 +313,49 @@ func ConfigFields() []pluginapi.ConfigField {
 			Type:        pluginapi.ConfigFieldTypeEnum,
 			Default:     def.CNProfile,
 			EnumValues:  []string{region.CNProfileLegacy, region.CNProfileDesktop, region.CNProfileCLILinux},
-			Description: "国内版（workbuddy-cn）新登录签发的出站身份套件：legacy（默认兼容存量）、desktop（WorkBuddy 5.13.2 桌面端灰度，走 www.workbuddy.cn）或 cli-linux（CodeBuddy CLI 2.191.3 Linux）。不影响国际版（workbuddy-global）。 / Outbound identity profile for newly logged-in CN accounts (legacy | desktop | cli-linux); Global is unaffected.",
+			Description: "国内版（workbuddy-cn）新登录签发的出站身份套件：legacy（默认兼容存量）、desktop（WorkBuddy 5.13.x 桌面端，走 www.workbuddy.cn）或 cli-linux（CodeBuddy CLI 2.191.3 Linux）。不影响国际版（workbuddy-global）。 / Outbound identity profile for newly logged-in CN accounts (legacy | desktop | cli-linux); Global is unaffected.",
+		},
+		{
+			Name:        "cn_wire_profile_enabled",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Default:     def.CNWireProfileEnabled,
+			Description: "默认关闭。开启后仅为国内版 desktop 套件附加 HTTP/1.1 线序与原始大小写 WireProfile（会禁用连接复用）。不影响国际版与 legacy。",
+		},
+		{
+			Name:        "cn_session_lifecycle_enabled",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Default:     def.CNSessionLifecycleEnabled,
+			Description: "默认开启。为国内版 desktop 套件启用 5.13.x 在线会话上报（sessions/report）与周期心跳（sessions/heartbeat）。不影响国际版与 legacy。",
+		},
+		{
+			Name:        "cn_device_name",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Default:     def.CNDeviceName,
+			Description: "国内版 desktop 套件登录与会话上报使用的设备名称（默认 MacBook-Pro）。",
+		},
+		{
+			Name:        "cn_desktop_client_version",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Default:     def.CNDesktopClientVersion,
+			Description: "国内版 desktop 套件客户端版本号覆盖（默认 5.13.4）。",
+		},
+		{
+			Name:        "cn_desktop_cli_version",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Default:     def.CNDesktopCLIVersion,
+			Description: "国内版 desktop 套件 CLI 版本号覆盖（默认 2.185.0）。",
+		},
+		{
+			Name:        "cn_desktop_body_extensions",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Default:     def.CNDesktopBodyExtensions,
+			Description: "默认开启。仅为国内版 desktop 套件非破坏性补齐 cache_retention、reasoning_summary 与 extra_vars.harnessMetadata。不影响国际版与 legacy。",
+		},
+		{
+			Name:        "request_gzip_threshold_bytes",
+			Type:        pluginapi.ConfigFieldTypeInteger,
+			Default:     def.RequestGzipThresholdBytes,
+			Description: "国内版 desktop 套件对话请求体 Gzip 压缩阈值字节数（0-10485760，默认 65536；0 表示关闭）。不影响国际版。",
 		},
 		{
 			Name:        "cn_model_prefix",

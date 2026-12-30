@@ -31,6 +31,9 @@ type Credential struct {
 	EnterpriseID            string `json:"enterprise_id,omitempty"`
 	Nickname                string `json:"nickname,omitempty"`
 	DeviceToken             string `json:"device_token,omitempty"`
+	DeviceID                string `json:"device_id,omitempty"`
+	ChannelDeviceID         string `json:"channel_device_id,omitempty"`
+	DeviceName              string `json:"device_name,omitempty"`
 	Region                  string `json:"region,omitempty"`
 	CNProfile               string `json:"cn_profile,omitempty"`
 	SkipTasks               bool   `json:"skip_tasks,omitempty"`
@@ -102,15 +105,18 @@ func Parse(rawJSON []byte, hintProvider string) (Credential, bool, error) {
 	}
 
 	var (
-		accessToken   string
-		refreshToken  string
-		uid           string
-		domain        string
-		rawRealm      string
-		enterpriseID  string
-		nickname      string
-		deviceToken   string
-		countryRegion string
+		accessToken     string
+		refreshToken    string
+		uid             string
+		domain          string
+		rawRealm        string
+		enterpriseID    string
+		nickname        string
+		deviceToken     string
+		deviceID        string
+		channelDeviceID string
+		deviceName      string
+		countryRegion   string
 	)
 	if isCanonicalTopLevel {
 		accessToken = stringField(obj, "access_token")
@@ -124,6 +130,9 @@ func Parse(rawJSON []byte, hintProvider string) (Credential, bool, error) {
 		enterpriseID = stringField(obj, "enterprise_id")
 		nickname = stringField(obj, "nickname")
 		deviceToken = stringField(obj, "device_token")
+		deviceID = stringField(obj, "device_id")
+		channelDeviceID = stringField(obj, "channel_device_id")
+		deviceName = stringField(obj, "device_name")
 		countryRegion = strings.ToUpper(strings.TrimSpace(stringField(obj, "region")))
 	} else {
 		accessToken = firstNonEmpty(
@@ -164,6 +173,18 @@ func Parse(rawJSON []byte, hintProvider string) (Credential, bool, error) {
 		deviceToken = firstNonEmpty(
 			stringField(obj, "device_token"),
 			stringField(obj, "deviceToken"),
+		)
+		deviceID = firstNonEmpty(
+			stringField(obj, "device_id"),
+			stringField(obj, "deviceId"),
+		)
+		channelDeviceID = firstNonEmpty(
+			stringField(obj, "channel_device_id"),
+			stringField(obj, "channelDeviceId"),
+		)
+		deviceName = firstNonEmpty(
+			stringField(obj, "device_name"),
+			stringField(obj, "deviceName"),
 		)
 		countryRegion = strings.ToUpper(strings.TrimSpace(firstNonEmpty(
 			stringField(obj, "region"),
@@ -273,6 +294,9 @@ func Parse(rawJSON []byte, hintProvider string) (Credential, bool, error) {
 		EnterpriseID:            enterpriseID,
 		Nickname:                nickname,
 		DeviceToken:             deviceToken,
+		DeviceID:                deviceID,
+		ChannelDeviceID:         channelDeviceID,
+		DeviceName:              deviceName,
 		Region:                  countryRegion,
 		CNProfile:               cnProfile,
 		SkipTasks:               boolField(obj, "skip_tasks"),
@@ -302,6 +326,9 @@ func (c Credential) canonicalize() Credential {
 	out.EnterpriseID = strings.TrimSpace(out.EnterpriseID)
 	out.Nickname = strings.TrimSpace(out.Nickname)
 	out.DeviceToken = strings.TrimSpace(out.DeviceToken)
+	out.DeviceID = strings.TrimSpace(out.DeviceID)
+	out.ChannelDeviceID = strings.TrimSpace(out.ChannelDeviceID)
+	out.DeviceName = strings.TrimSpace(out.DeviceName)
 	out.Region = strings.ToUpper(strings.TrimSpace(out.Region))
 	out.DisabledReason = strings.TrimSpace(out.DisabledReason)
 	out.DisabledBy = strings.TrimSpace(out.DisabledBy)
@@ -359,6 +386,9 @@ func Marshal(cred Credential) ([]byte, error) {
 	setOrDeleteString(out, "enterprise_id", c.EnterpriseID)
 	setOrDeleteString(out, "nickname", c.Nickname)
 	setOrDeleteString(out, "device_token", c.DeviceToken)
+	setOrDeleteString(out, "device_id", c.DeviceID)
+	setOrDeleteString(out, "channel_device_id", c.ChannelDeviceID)
+	setOrDeleteString(out, "device_name", c.DeviceName)
 	setOrDeleteString(out, "region", c.Region)
 	setOrDeleteString(out, "cn_profile", c.CNProfile)
 	if c.SkipTasks {
@@ -414,13 +444,71 @@ func (c Credential) EffectiveCNProfile() string {
 // AccountContext builds the header AccountContext for c.
 func (c Credential) AccountContext() region.AccountContext {
 	return region.AccountContext{
-		UID:          c.UID,
-		EnterpriseID: c.EnterpriseID,
-		Domain:       c.Domain,
-		AccessToken:  c.AccessToken,
-		DeviceToken:  c.DeviceToken,
-		CNProfile:    c.EffectiveCNProfile(),
+		UID:             c.UID,
+		EnterpriseID:    c.EnterpriseID,
+		Domain:          c.Domain,
+		AccessToken:     c.AccessToken,
+		DeviceToken:     c.DeviceToken,
+		CNProfile:       c.EffectiveCNProfile(),
+		Nickname:        c.Nickname,
+		DeviceID:        c.DeviceID,
+		ChannelDeviceID: c.ChannelDeviceID,
+		DeviceName:      c.DeviceName,
 	}
+}
+
+const (
+	deviceIDNamespace        = "wb2a:device:v1"
+	channelDeviceIDNamespace = "wb2a:channel_device:v1"
+)
+
+// DeterministicDeviceID deterministically derives a stable UUIDv5 device_id from uid
+// for existing CN desktop credentials that were persisted before 5.13.x device tracking.
+func DeterministicDeviceID(uid string) string {
+	uid = strings.TrimSpace(uid)
+	if uid == "" {
+		return ""
+	}
+	return region.DeterministicUUIDv5(deviceIDNamespace, uid)
+}
+
+// DeterministicChannelDeviceID deterministically derives a stable channel_device_id
+// bound to deviceID.
+func DeterministicChannelDeviceID(deviceID string) string {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return ""
+	}
+	return region.DeterministicUUIDv5(channelDeviceIDNamespace, deviceID)
+}
+
+// EnsureDeviceID populates missing device_id, channel_device_id, and device_name
+// on a CN desktop credential using deterministic fallback derivation from UID.
+// Returns true if any field on c was populated.
+func (c *Credential) EnsureDeviceID(defaultDeviceName string) bool {
+	if c == nil || c.RegionEnum() != region.RegionCN || c.EffectiveCNProfile() != region.CNProfileDesktop {
+		return false
+	}
+	changed := false
+	if strings.TrimSpace(c.DeviceID) == "" {
+		if derived := DeterministicDeviceID(c.UID); derived != "" {
+			c.DeviceID = derived
+			changed = true
+		}
+	}
+	if strings.TrimSpace(c.ChannelDeviceID) == "" && strings.TrimSpace(c.DeviceID) != "" {
+		c.ChannelDeviceID = DeterministicChannelDeviceID(c.DeviceID)
+		changed = true
+	}
+	if strings.TrimSpace(c.DeviceName) == "" {
+		name := strings.TrimSpace(defaultDeviceName)
+		if name == "" {
+			name = region.DefaultCNDeviceName
+		}
+		c.DeviceName = name
+		changed = true
+	}
+	return changed
 }
 
 // Clone returns a copy of c whose Extra map is independent from c.
@@ -615,6 +703,9 @@ func (c Credential) ToAuthData(existingFileName string, now time.Time) (pluginap
 		"domain":                    canon.Domain,
 		"enterprise_id":             canon.EnterpriseID,
 		"cn_profile":                canon.CNProfile,
+		"device_id":                 canon.DeviceID,
+		"channel_device_id":         canon.ChannelDeviceID,
+		"device_name":               canon.DeviceName,
 		"revoked_rt_fp":             canon.RevokedRTFingerprint,
 	}
 	// Three-state disabled emission:
@@ -831,8 +922,9 @@ func isManagedField(key string) bool {
 		"access_token", "accessToken", "refresh_token", "refreshToken",
 		"expires_at", "expiresAt", "expire", "expiry", "expires", "refresh_expires_at", "refreshExpiresAt",
 		"domain", "uid", "user_id", "enterprise_id", "enterpriseId",
-		"nickname", "device_token", "deviceToken", "region",
-		"cn_profile", "cnProfile", "skip_tasks",
+		"nickname", "device_token", "deviceToken",
+		"device_id", "deviceId", "channel_device_id", "channelDeviceId", "device_name", "deviceName",
+		"region", "cn_profile", "cnProfile", "skip_tasks",
 		"disabled", "disabled_reason", "disabled_by", "consecutive_auth_failures",
 		"last_refresh_at", "lastRefreshAt", "last_refresh", "lastRefresh",
 		"last_refreshed_at", "lastRefreshedAt",

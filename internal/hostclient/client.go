@@ -232,7 +232,7 @@ func (c *Client) HTTPDo(ctx context.Context, req pluginapi.HTTPRequest) (plugina
 		URL:            req.URL,
 		Headers:        cloneHeaders(req.Headers),
 		Body:           req.Body,
-		WireProfile:    req.WireProfile,
+		WireProfile:    CloneWireProfile(req.WireProfile),
 	})
 	if err != nil {
 		return pluginapi.HTTPResponse{}, err
@@ -286,7 +286,7 @@ func (c *Client) HTTPDoStream(ctx context.Context, req pluginapi.HTTPRequest) (*
 		URL:            req.URL,
 		Headers:        cloneHeaders(req.Headers),
 		Body:           req.Body,
-		WireProfile:    req.WireProfile,
+		WireProfile:    CloneWireProfile(req.WireProfile),
 	})
 	if err != nil {
 		return nil, err
@@ -688,6 +688,32 @@ func (c *Client) AuthModels(ctx context.Context, authIndex string) (pluginapi.Ho
 		return pluginapi.HostAuthModelsResponse{}, fmt.Errorf("decode host.auth.models response: %w", err)
 	}
 	return resp, nil
+}
+
+// CloneWireProfile returns a deep copy of src, or nil when src is nil or empty
+// (all flags false and no non-empty header names) so omitempty drops wire_profile
+// and keeps CPA's default Keep-Alive transport untouched.
+func CloneWireProfile(src *pluginapi.HTTPWireProfile) *pluginapi.HTTPWireProfile {
+	if src == nil {
+		return nil
+	}
+	var headers []string
+	if len(src.HeaderProfile) > 0 {
+		headers = make([]string, 0, len(src.HeaderProfile))
+		for _, h := range src.HeaderProfile {
+			if trimmed := strings.TrimSpace(h); trimmed != "" {
+				headers = append(headers, trimmed)
+			}
+		}
+	}
+	if !src.HTTP1Only && !src.DisableAutoCompression && len(headers) == 0 {
+		return nil
+	}
+	return &pluginapi.HTTPWireProfile{
+		HTTP1Only:              src.HTTP1Only,
+		DisableAutoCompression: src.DisableAutoCompression,
+		HeaderProfile:          headers,
+	}
 }
 
 func cloneHeaders(src map[string][]string) map[string][]string {

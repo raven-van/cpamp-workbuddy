@@ -140,8 +140,8 @@ func TestCNProfileHeaderAllowDenyMatrix(t *testing.T) {
 		chatDesk.Get("X-Product") != "SaaS" ||
 		chatDesk.Get("X-IDE-Name") != "WorkBuddy" ||
 		chatDesk.Get("X-IDE-Type") != "WorkBuddy" ||
-		chatDesk.Get("X-IDE-Version") != "5.13.2" ||
-		chatDesk.Get("X-Client-Version") != "5.13.2" ||
+		chatDesk.Get("X-IDE-Version") != DesktopClientVersion ||
+		chatDesk.Get("X-Client-Version") != DesktopClientVersion ||
 		chatDesk.Get("X-Client-Product") != "WorkBuddy" ||
 		chatDesk.Get("X-Agent-Purpose") != "conversation" ||
 		chatDesk.Get("X-Agent-Core") != "agent-cli" ||
@@ -179,7 +179,7 @@ func TestCNProfileHeaderAllowDenyMatrix(t *testing.T) {
 	if deskRefresh.Get("User-Agent") != DesktopUA ||
 		deskRefresh.Get("X-Refresh-Token") != "desk-rt-1" ||
 		deskRefresh.Get("X-Auth-Refresh-Source") != "plugin" ||
-		deskRefresh.Get("X-Client-Version") != "5.13.2" ||
+		deskRefresh.Get("X-Client-Version") != DesktopClientVersion ||
 		deskRefresh.Get("X-Client-Product") != "WorkBuddy" ||
 		deskRefresh.Get("X-Enterprise-Id") != "ent-99" {
 		t.Fatalf("desktop RefreshHeaders mismatch: %v", deskRefresh)

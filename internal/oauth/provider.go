@@ -185,11 +185,24 @@ type accountGenState struct {
 	touchedAt time.Time
 }
 type loginSession struct {
-	provider      region.Region
-	cnProfile     string
-	upstreamState string
-	expiresAt     time.Time
-	countryRegion string
+	provider        region.Region
+	cnProfile       string
+	upstreamState   string
+	expiresAt       time.Time
+	countryRegion   string
+	deviceID        string
+	channelDeviceID string
+	deviceName      string
+}
+
+// SessionStatusResult summarizes the outcome of a 5.13.x CN desktop session
+// lifecycle call (sessions/report, sessions/heartbeat, or sessions/status).
+type SessionStatusResult struct {
+	Active         bool
+	Revoked        bool
+	HTTPStatus     int
+	UpstreamCode   string
+	Classification authstore.Auth401Classification
 }
 
 // New constructs a dual-region WorkBuddy AuthProvider.
@@ -401,7 +414,30 @@ func (p *Provider) StartLogin(ctx context.Context, req pluginapi.AuthLoginStartR
 	}
 	ep := cfg.EndpointsForProfile(reg, cnProfile)
 	statePath := region.AuthStatePathForProfile(reg, cnProfile)
-	headers := region.LoginHeadersForProfile(reg, cnProfile, ep)
+
+	var (
+		deviceID        string
+		channelDeviceID string
+		deviceName      string
+		headers         http.Header
+	)
+	if reg == region.RegionCN && cnProfile == region.CNProfileDesktop {
+		deviceID = metadataString(req.Metadata, "device_id")
+		if deviceID == "" {
+			deviceID = region.NewUUIDv4()
+		}
+		channelDeviceID = metadataString(req.Metadata, "channel_device_id")
+		if channelDeviceID == "" {
+			channelDeviceID = authstore.DeterministicChannelDeviceID(deviceID)
+		}
+		deviceName = metadataString(req.Metadata, "device_name")
+		if deviceName == "" {
+			deviceName = firstNonEmpty(cfg.CNDeviceName, region.DefaultCNDeviceName)
+		}
+		headers = region.DesktopLoginStateHeaders(ep, cfg.HeaderOptions(), deviceID, channelDeviceID, deviceName)
+	} else {
+		headers = region.LoginHeadersForProfile(reg, cnProfile, ep)
+	}
 
 	resp, err := p.do(ctx, http.MethodPost, ep.ChatBase+statePath, headers, []byte("{}"))
 	if err != nil {
@@ -448,11 +484,14 @@ func (p *Provider) StartLogin(ctx context.Context, req pluginapi.AuthLoginStartR
 	}
 
 	p.storeSession(cpaState, &loginSession{
-		provider:      reg,
-		cnProfile:     cnProfile,
-		upstreamState: upstreamState,
-		expiresAt:     expiresAt,
-		countryRegion: countryRegion,
+		provider:        reg,
+		cnProfile:       cnProfile,
+		upstreamState:   upstreamState,
+		expiresAt:       expiresAt,
+		countryRegion:   countryRegion,
+		deviceID:        deviceID,
+		channelDeviceID: channelDeviceID,
+		deviceName:      deviceName,
 	})
 
 	meta := map[string]any{
@@ -463,6 +502,15 @@ func (p *Provider) StartLogin(ctx context.Context, req pluginapi.AuthLoginStartR
 	}
 	if cnProfile != "" {
 		meta["cn_profile"] = cnProfile
+	}
+	if deviceID != "" {
+		meta["device_id"] = deviceID
+	}
+	if channelDeviceID != "" {
+		meta["channel_device_id"] = channelDeviceID
+	}
+	if deviceName != "" {
+		meta["device_name"] = deviceName
 	}
 	if countryRegion != "" {
 		meta["country_region"] = countryRegion
@@ -665,8 +713,30 @@ func (p *Provider) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollReq
 		}
 	}
 
+	var (
+		sessionDeviceID        string
+		sessionChannelDeviceID string
+		sessionDeviceName      string
+	)
+	if reg == region.RegionCN && cnProfile == region.CNProfileDesktop {
+		if sess != nil {
+			sessionDeviceID = sess.deviceID
+			sessionChannelDeviceID = sess.channelDeviceID
+			sessionDeviceName = sess.deviceName
+		}
+		if sessionDeviceID == "" {
+			sessionDeviceID = metadataString(req.Metadata, "device_id")
+		}
+		if sessionChannelDeviceID == "" {
+			sessionChannelDeviceID = metadataString(req.Metadata, "channel_device_id")
+		}
+		if sessionDeviceName == "" {
+			sessionDeviceName = metadataString(req.Metadata, "device_name")
+		}
+	}
+
 	// Fetch account profile (non-fatal on failure) using the frozen login profile.
-	acct, acctOK := p.fetchAccount(ctx, reg, cnProfile, ep, upstreamState, tok.AccessToken, tok.Domain)
+	acct, acctOK := p.fetchAccountWithDevice(ctx, reg, cnProfile, cfg, ep, upstreamState, tok.AccessToken, tok.Domain, sessionDeviceID)
 
 	// Re-check domain from the account payload as well.
 	// Enterprise accounts may receive a generic domain on /token while /account
@@ -722,6 +792,9 @@ func (p *Provider) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollReq
 		UID:              uid,
 		EnterpriseID:     firstNonEmpty(acct.EnterpriseID),
 		Nickname:         firstNonEmpty(acct.Nickname),
+		DeviceID:         sessionDeviceID,
+		ChannelDeviceID:  sessionChannelDeviceID,
+		DeviceName:       sessionDeviceName,
 		CNProfile:        cnProfile,
 		LastRefreshAt:    now.Unix(),
 	}
@@ -735,8 +808,8 @@ func (p *Provider) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollReq
 		}
 	}
 
+	p.applyReloginExistingState(ctx, reg, cfg, &cred)
 	p.runPostLoginHooks(ctx, reg, cfg, ep, cred)
-	p.applyReloginClearAutoDisabled(ctx, reg, &cred)
 
 	p.deleteSession(req.State)
 
@@ -812,6 +885,27 @@ func isTerminalLoginMessage(msg string) bool {
 }
 
 func (p *Provider) fetchAccount(ctx context.Context, reg region.Region, cnProfile string, ep region.Endpoints, upstreamState, accessToken, tokenDomain string) (accountData, bool) {
+	return p.fetchAccountWithDevice(ctx, reg, cnProfile, p.config(), ep, upstreamState, accessToken, tokenDomain, "")
+}
+
+func (p *Provider) fetchAccountWithDevice(ctx context.Context, reg region.Region, cnProfile string, cfg config.Config, ep region.Endpoints, upstreamState, accessToken, tokenDomain, deviceID string) (accountData, bool) {
+	if reg == region.RegionCN && region.NormalizeCNProfile(cnProfile) == region.CNProfileDesktop {
+		dom := strings.TrimSpace(tokenDomain)
+		if dom == "" {
+			dom = "www.workbuddy.cn"
+		}
+		desktopHeaders := region.DesktopSessionHeaders(cfg.HeaderOptions(), region.AccountContext{
+			AccessToken: accessToken,
+			Domain:      dom,
+			DeviceID:    deviceID,
+			CNProfile:   region.CNProfileDesktop,
+		})
+		desktopHeaders.Set("X-Domain", dom)
+		if data, ok := p.fetchAccountURL(ctx, ep.ChatBase+region.AuthAccountDesktopPath, desktopHeaders, true); ok {
+			return data, true
+		}
+	}
+
 	headers := region.LoginHeadersForProfile(reg, cnProfile, ep)
 	headers.Set("Authorization", "Bearer "+accessToken)
 	if reg == region.RegionCN && region.NormalizeCNProfile(cnProfile) == region.CNProfileDesktop {
@@ -820,25 +914,40 @@ func (p *Provider) fetchAccount(ctx context.Context, reg region.Region, cnProfil
 			dom = "www.workbuddy.cn"
 		}
 		headers.Set("X-Domain", dom)
+		if devID := strings.TrimSpace(deviceID); devID != "" {
+			headers.Set("X-Device-Id", devID)
+		}
 	}
 	accountURL := ep.ChatBase + region.AuthAccountPath + "?state=" + url.QueryEscape(upstreamState)
+	return p.fetchAccountURL(ctx, accountURL, headers, false)
+}
+
+func (p *Provider) fetchAccountURL(ctx context.Context, accountURL string, headers http.Header, allowFallback bool) (accountData, bool) {
 	resp, err := p.do(ctx, http.MethodGet, accountURL, headers, nil)
 	if err != nil {
-		p.log(ctx, "warn", "workbuddy account fetch failed", map[string]any{"error": err.Error()})
+		if !allowFallback {
+			p.log(ctx, "warn", "workbuddy account fetch failed", map[string]any{"error": err.Error()})
+		}
 		return accountData{}, false
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		p.log(ctx, "warn", "workbuddy account fetch non-2xx", map[string]any{"status": resp.StatusCode})
+		if !allowFallback {
+			p.log(ctx, "warn", "workbuddy account fetch non-2xx", map[string]any{"status": resp.StatusCode})
+		}
 		return accountData{}, false
 	}
 	env, ok := decodeEnvelope(resp.Body)
 	if !ok || env.Code != 0 {
-		p.log(ctx, "warn", "workbuddy account fetch rejected", map[string]any{"status": resp.StatusCode, "code": env.Code, "decoded": ok})
+		if !allowFallback {
+			p.log(ctx, "warn", "workbuddy account fetch rejected", map[string]any{"status": resp.StatusCode, "code": env.Code, "decoded": ok})
+		}
 		return accountData{}, false
 	}
 	var data accountData
 	if err := json.Unmarshal(env.Data, &data); err != nil {
-		p.log(ctx, "warn", "workbuddy account decode failed", map[string]any{"error": err.Error()})
+		if !allowFallback {
+			p.log(ctx, "warn", "workbuddy account decode failed", map[string]any{"error": err.Error()})
+		}
 		return accountData{}, false
 	}
 	return data, true
@@ -910,53 +1019,85 @@ func isAlreadyCheckedIn(code int, msg string) bool {
 	return hasAlreadyCheckedInMarker(msg)
 }
 
-// applyReloginClearAutoDisabled inspects any existing persisted auth record for
-// cred via AuthHost. When the existing file was auto-disabled by scheduler_auth,
-// cred.ClearAutoDisabled is set to true so CPA's MergeExistingAuthMetadata
-// restores disabled=false and clears disabled_by/disabled_reason. User-manual
-// disables (disabled_by != "scheduler_auth") remain untouched.
-func (p *Provider) applyReloginClearAutoDisabled(ctx context.Context, reg region.Region, cred *authstore.Credential) {
-	ah := p.getAuthHost()
-	if ah == nil || cred == nil {
+// applyReloginExistingState inspects any existing persisted auth record for
+// cred via AuthHost:
+//  1. When the existing file was auto-disabled by scheduler_auth, sets
+//     cred.ClearAutoDisabled = true so CPA's MergeExistingAuthMetadata restores
+//     disabled=false while preserving manual user disables.
+//  2. For CN desktop credentials, preserves any existing device_id (and
+//     channel_device_id / device_name) across re-login so the account retains a
+//     stable device identity, falling back to deterministic derivation when unset.
+func (p *Provider) applyReloginExistingState(ctx context.Context, reg region.Region, cfg config.Config, cred *authstore.Credential) {
+	if cred == nil {
 		return
 	}
-	entries, err := ah.AuthList(ctx)
-	if err != nil {
-		return
+	isCNDesktop := reg == region.RegionCN && cred.EffectiveCNProfile() == region.CNProfileDesktop
+	if ah := p.getAuthHost(); ah != nil {
+		if entries, err := ah.AuthList(ctx); err == nil {
+			targetFile := cred.FileName()
+			provider := reg.ProviderID()
+			for _, entry := range entries {
+				nameMatch := filepath.Base(strings.TrimSpace(entry.Name)) == targetFile ||
+					filepath.Base(strings.TrimSpace(entry.ID)) == targetFile
+				if !nameMatch {
+					continue
+				}
+				if pName := strings.ToLower(strings.TrimSpace(firstNonEmpty(entry.Provider, entry.Type))); pName != "" && pName != provider && pName != "workbuddy" {
+					continue
+				}
+				authIndex := firstNonEmpty(entry.AuthIndex, entry.ID, entry.Name)
+				if authIndex == "" {
+					continue
+				}
+				getResp, err := ah.AuthGet(ctx, authIndex)
+				if err != nil {
+					continue
+				}
+				existing, handled, parseErr := authstore.Parse(getResp.JSON, provider)
+				if parseErr != nil || !handled {
+					continue
+				}
+				if existing.IsAutoDisabled() {
+					cred.ClearAutoDisabled = true
+				}
+				if isCNDesktop {
+					if strings.TrimSpace(existing.DeviceID) != "" {
+						cred.DeviceID = strings.TrimSpace(existing.DeviceID)
+						if strings.TrimSpace(existing.ChannelDeviceID) != "" {
+							cred.ChannelDeviceID = strings.TrimSpace(existing.ChannelDeviceID)
+						} else {
+							cred.ChannelDeviceID = authstore.DeterministicChannelDeviceID(cred.DeviceID)
+						}
+					}
+					if strings.TrimSpace(existing.DeviceName) != "" {
+						cred.DeviceName = strings.TrimSpace(existing.DeviceName)
+					}
+				}
+				break
+			}
+		}
 	}
-	targetFile := cred.FileName()
-	provider := reg.ProviderID()
-	for _, entry := range entries {
-		nameMatch := filepath.Base(strings.TrimSpace(entry.Name)) == targetFile ||
-			filepath.Base(strings.TrimSpace(entry.ID)) == targetFile
-		if !nameMatch {
-			continue
+	if isCNDesktop {
+		cred.EnsureDeviceID(cfg.CNDeviceName)
+		if strings.TrimSpace(cred.DeviceID) == "" {
+			cred.DeviceID = region.NewUUIDv4()
+			cred.ChannelDeviceID = authstore.DeterministicChannelDeviceID(cred.DeviceID)
 		}
-		if pName := strings.ToLower(strings.TrimSpace(firstNonEmpty(entry.Provider, entry.Type))); pName != "" && pName != provider && pName != "workbuddy" {
-			continue
-		}
-		authIndex := firstNonEmpty(entry.AuthIndex, entry.ID, entry.Name)
-		if authIndex == "" {
-			continue
-		}
-		getResp, err := ah.AuthGet(ctx, authIndex)
-		if err != nil {
-			continue
-		}
-		existing, handled, parseErr := authstore.Parse(getResp.JSON, provider)
-		if parseErr != nil || !handled {
-			continue
-		}
-		if existing.IsAutoDisabled() {
-			cred.ClearAutoDisabled = true
-		}
-		return
 	}
 }
 
 func (p *Provider) runPostLoginHooks(ctx context.Context, reg region.Region, cfg config.Config, ep region.Endpoints, cred authstore.Credential) {
 	acct := cred.AccountContext()
 	opts := cfg.HeaderOptions()
+
+	if reg == region.RegionCN && cred.EffectiveCNProfile() == region.CNProfileDesktop && cfg.CNSessionLifecycleEnabled {
+		if _, err := p.ReportSession(ctx, cred); err != nil {
+			p.log(ctx, "warn", "workbuddy post-login session report failed", map[string]any{
+				"uid_masked": cred.MaskedUID(),
+				"error":      err.Error(),
+			})
+		}
+	}
 
 	if reg == region.RegionCN && cfg.PostLoginCheckin {
 		p.runCNPostLoginCheckin(ctx, ep, opts, acct)
@@ -965,6 +1106,131 @@ func (p *Provider) runPostLoginHooks(ctx context.Context, reg region.Region, cfg
 	if reg == region.RegionGlobal {
 		p.runGlobalPostLoginHooks(ctx, cfg, ep, cred, opts)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// 5.13.x CN Desktop Online Session Lifecycle
+// ---------------------------------------------------------------------------
+
+const sessionProbeTimeout = 5 * time.Second
+
+func sessionPayloadForCred(cfg config.Config, cred authstore.Credential) []byte {
+	opts := cfg.HeaderOptions()
+	devID := strings.TrimSpace(cred.DeviceID)
+	chDevID := strings.TrimSpace(cred.ChannelDeviceID)
+	if chDevID == "" && devID != "" {
+		chDevID = authstore.DeterministicChannelDeviceID(devID)
+	}
+	devName := firstNonEmpty(cred.DeviceName, cfg.CNDeviceName, region.DefaultCNDeviceName)
+	raw, _ := json.Marshal(map[string]any{
+		"deviceId":        devID,
+		"channelDeviceId": chDevID,
+		"deviceName":      devName,
+		"platform":        region.DesktopClientPlatform,
+		"clientVersion":   region.ResolvedDesktopClientVersion(opts),
+		"cliVersion":      region.ResolvedDesktopCLIVersion(opts),
+		"product":         "WorkBuddy",
+	})
+	return raw
+}
+
+func isCNDesktopCred(cred authstore.Credential) bool {
+	return cred.RegionEnum() == region.RegionCN && cred.EffectiveCNProfile() == region.CNProfileDesktop
+}
+
+func classifySessionResponse(resp pluginapi.HTTPResponse) (SessionStatusResult, error) {
+	body := bytes.TrimSpace(resp.Body)
+	env, decoded := decodeEnvelope(body)
+	upstreamCode := ""
+	if decoded && env.Code != 0 {
+		upstreamCode = strconv.Itoa(env.Code)
+	}
+	res := SessionStatusResult{
+		HTTPStatus:   resp.StatusCode,
+		UpstreamCode: upstreamCode,
+	}
+	if resp.StatusCode >= http.StatusInternalServerError {
+		return res, fmt.Errorf("upstream status %d", resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return res, newRateLimitError(resp.Headers)
+	}
+	allowRevocation := resp.StatusCode == http.StatusUnauthorized ||
+		resp.StatusCode == http.StatusForbidden ||
+		(decoded && env.Code != 0)
+	if allowRevocation {
+		cls := authstore.ClassifyAuth401(resp.StatusCode, resp.Headers, body, upstreamCode)
+		res.Classification = cls
+		if cls.Kind == authstore.Auth401SessionRevoked {
+			res.Revoked = true
+			return res, ErrSessionDead
+		}
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if !decoded || env.Code == 0 {
+			res.Active = true
+			return res, nil
+		}
+		return res, fmt.Errorf("upstream code %d", env.Code)
+	}
+	return res, fmt.Errorf("upstream status %d", resp.StatusCode)
+}
+
+// ReportSession invokes POST /v2/plugin/auth/sessions/report for CN desktop accounts.
+// Global and non-desktop CN credentials are a strict no-op.
+func (p *Provider) ReportSession(ctx context.Context, cred authstore.Credential) (SessionStatusResult, error) {
+	if !isCNDesktopCred(cred) {
+		return SessionStatusResult{}, nil
+	}
+	cfg := p.config()
+	ep := cfg.EndpointsForProfile(region.RegionCN, region.CNProfileDesktop)
+	headers := region.DesktopSessionHeaders(cfg.HeaderOptions(), cred.AccountContext())
+	payload := sessionPayloadForCred(cfg, cred)
+	resp, err := p.do(ctx, http.MethodPost, ep.ChatBase+region.AuthSessionReportPath, headers, payload)
+	if err != nil {
+		return SessionStatusResult{}, err
+	}
+	return classifySessionResponse(resp)
+}
+
+// HeartbeatSession invokes POST /v2/plugin/auth/sessions/heartbeat for CN desktop accounts.
+// Global and non-desktop CN credentials are a strict no-op.
+func (p *Provider) HeartbeatSession(ctx context.Context, cred authstore.Credential) (SessionStatusResult, error) {
+	if !isCNDesktopCred(cred) {
+		return SessionStatusResult{}, nil
+	}
+	cfg := p.config()
+	ep := cfg.EndpointsForProfile(region.RegionCN, region.CNProfileDesktop)
+	headers := region.DesktopSessionHeaders(cfg.HeaderOptions(), cred.AccountContext())
+	payload := sessionPayloadForCred(cfg, cred)
+	resp, err := p.do(ctx, http.MethodPost, ep.ChatBase+region.AuthSessionHeartbeatPath, headers, payload)
+	if err != nil {
+		return SessionStatusResult{}, err
+	}
+	return classifySessionResponse(resp)
+}
+
+// ProbeSessionStatus performs a strictly read-only GET /v2/plugin/auth/sessions/status
+// probe bounded to 5 seconds for CN desktop accounts. It never refreshes tokens,
+// mutates in-process generation state, or writes to disk.
+func (p *Provider) ProbeSessionStatus(ctx context.Context, cred authstore.Credential) (SessionStatusResult, error) {
+	if !isCNDesktopCred(cred) {
+		return SessionStatusResult{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, sessionProbeTimeout)
+	defer cancel()
+
+	cfg := p.config()
+	ep := cfg.EndpointsForProfile(region.RegionCN, region.CNProfileDesktop)
+	headers := region.DesktopSessionHeaders(cfg.HeaderOptions(), cred.AccountContext())
+	resp, err := p.do(probeCtx, http.MethodGet, ep.ChatBase+region.AuthSessionStatusPath, headers, nil)
+	if err != nil {
+		return SessionStatusResult{}, err
+	}
+	return classifySessionResponse(resp)
 }
 
 // runCNPostLoginCheckin performs the best-effort CN daily check-in, logging

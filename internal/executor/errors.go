@@ -2,12 +2,15 @@ package executor
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -789,5 +792,34 @@ func StreamTruncatedError(msg string) *pluginabi.Error {
 		Code:       pluginabi.ErrorCodeStreamTruncated,
 		Message:    msg,
 		HTTPStatus: http.StatusBadGateway,
+	}
+}
+
+// isConnectionResetError reports whether err indicates an upstream TCP RST,
+// broken pipe, or unexpected EOF commonly triggered by edge gateway body limits.
+func isConnectionResetError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "connection reset by peer") ||
+		strings.Contains(low, "econnreset") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "unexpected eof")
+}
+
+// LargePayloadResetError builds a 413 request-scoped error returned when a large
+// request payload triggers an upstream edge connection reset on a healthy session.
+func LargePayloadResetError() *pluginabi.Error {
+	return &pluginabi.Error{
+		Code:             pluginabi.ErrorCodeRequestScoped,
+		HTTPStatus:       http.StatusRequestEntityTooLarge,
+		Message:          "request payload exceeded upstream gateway limit (connection reset)",
+		CredentialScoped: false,
 	}
 }

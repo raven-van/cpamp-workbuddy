@@ -3,12 +3,16 @@ package region
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 // Region represents a WorkBuddy deployment region.
@@ -38,14 +42,15 @@ const (
 	CNProfileCLILinux = "cli-linux"
 	DefaultCNProfile  = CNProfileLegacy
 
-	// Dedicated CN desktop (WorkBuddy 5.13.2) and Linux CLI (2.191.3) suite constants.
+	// Dedicated CN desktop (WorkBuddy 5.13.x) and Linux CLI (2.191.3) suite constants.
 	// Global constants above remain frozen at v0.1.4 values.
 	DesktopChatBaseCN     = "https://www.workbuddy.cn"
 	DesktopBillingBaseCN  = "https://www.workbuddy.cn"
 	DesktopOriginCN       = "https://www.workbuddy.cn"
-	DesktopClientVersion  = "5.13.2"
+	DesktopClientVersion  = "5.13.4"
 	DesktopCLIVersion     = "2.185.0"
 	DesktopClientPlatform = "macos"
+	DefaultCNDeviceName   = "MacBook-Pro"
 	DesktopUA             = "WorkBuddy/" + DesktopClientVersion + " WorkBuddy/" + DesktopClientVersion + " CLI/" + DesktopCLIVersion
 
 	CLILinuxVersion = "2.191.3"
@@ -54,13 +59,17 @@ const (
 	UAStyleDesktop = "desktop"
 	UAStyleCLI     = "cli"
 
-	V3ConfigPath         = "/v3/config"
-	AuthStatePath        = "/v2/plugin/auth/state?platform=CLI"
-	AuthStatePathDesktop = "/v2/plugin/auth/state?platform=workbuddy"
-	AuthTokenPath        = "/v2/plugin/auth/token"
-	AuthAccountPath      = "/v2/plugin/login/account"
-	AuthRefreshPath      = "/v2/plugin/auth/token/refresh"
-	ReportPath           = "/v2/report"
+	V3ConfigPath             = "/v3/config"
+	AuthStatePath            = "/v2/plugin/auth/state?platform=CLI"
+	AuthStatePathDesktop     = "/v2/plugin/auth/state?platform=workbuddy"
+	AuthTokenPath            = "/v2/plugin/auth/token"
+	AuthAccountPath          = "/v2/plugin/login/account"
+	AuthAccountDesktopPath   = "/v2/plugin/account"
+	AuthRefreshPath          = "/v2/plugin/auth/token/refresh"
+	AuthSessionReportPath    = "/v2/plugin/auth/sessions/report"
+	AuthSessionHeartbeatPath = "/v2/plugin/auth/sessions/heartbeat"
+	AuthSessionStatusPath    = "/v2/plugin/auth/sessions/status"
+	ReportPath               = "/v2/report"
 	EnterpriseUsagePath  = "/v2/billing/meter/get-enterprise-user-usage"
 	GlobalTrialPath      = "/billing/ide/trial"
 	GlobalRegisterPath   = "/auth/realms/copilot/overseas/user/register"
@@ -83,6 +92,8 @@ type HeaderOptions struct {
 	UserAgentOverride    string
 	ClientVersion        string
 	CLIVersion           string
+	DesktopClientVersion string
+	DesktopCLIVersion    string
 	ClientName           string
 	DisableDeviceHeaders bool
 	DeviceToken          string
@@ -90,12 +101,101 @@ type HeaderOptions struct {
 
 // AccountContext supplies credential-scoped header values.
 type AccountContext struct {
-	UID          string
-	EnterpriseID string
-	Domain       string
-	AccessToken  string
-	DeviceToken  string
-	CNProfile    string
+	UID             string
+	EnterpriseID    string
+	Domain          string
+	AccessToken     string
+	DeviceToken     string
+	CNProfile       string
+	Nickname        string
+	DeviceID        string
+	ChannelDeviceID string
+	DeviceName      string
+}
+
+// DesktopHeaderOrder defines the canonical HTTP/1.1 header order and exact wire
+// casing used when cn_wire_profile_enabled is true for CN desktop requests.
+var DesktopHeaderOrder = []string{
+	"Accept",
+	"Content-Type",
+	"Content-Encoding",
+	"User-Agent",
+	"Authorization",
+	"X-Auth-Method",
+	"X-User-Id",
+	"X-Userinfo",
+	"X-Domain",
+	"X-Enterprise-Id",
+	"X-Device-Id",
+	"X-Device-Token",
+	"X-Product",
+	"X-IDE-Name",
+	"X-IDE-Type",
+	"X-IDE-Version",
+	"X-Client-Version",
+	"X-Client-Platform",
+	"X-Client-Product",
+	"X-Feature-Module",
+	"X-Agent-Purpose",
+	"X-Agent-Core",
+	"X-Agent-Intent",
+	"X-Agent-Runtime",
+	"X-Agent-Type",
+	"X-Conversation-ID",
+	"X-Conversation-Request-ID",
+	"X-Conversation-Message-ID",
+	"X-Request-ID",
+	"X-Root-Request-ID",
+	"X-Trace-ID",
+	"X-B3-TraceId",
+	"X-B3-SpanId",
+	"X-B3-Sampled",
+	"baggage",
+	"x-stainless-lang",
+	"x-stainless-package-version",
+	"x-stainless-os",
+	"x-stainless-arch",
+	"x-stainless-runtime",
+	"x-stainless-runtime-version",
+	"x-stainless-retry-count",
+	"x-stainless-timeout",
+}
+
+// DesktopWireProfile builds a fresh HTTPWireProfile for CN desktop requests
+// with HTTP1Only enabled and canonical header ordering/casing.
+func DesktopWireProfile() *pluginapi.HTTPWireProfile {
+	order := make([]string, len(DesktopHeaderOrder))
+	copy(order, DesktopHeaderOrder)
+	return &pluginapi.HTTPWireProfile{
+		HTTP1Only:     true,
+		HeaderProfile: order,
+	}
+}
+
+// ResolvedDesktopClientVersion returns the configured CN desktop client version
+// or falls back to DesktopClientVersion (5.13.4).
+func ResolvedDesktopClientVersion(opts HeaderOptions) string {
+	if v := strings.TrimSpace(opts.DesktopClientVersion); v != "" {
+		return v
+	}
+	return DesktopClientVersion
+}
+
+// ResolvedDesktopCLIVersion returns the configured CN desktop CLI version
+// or falls back to DesktopCLIVersion (2.185.0).
+func ResolvedDesktopCLIVersion(opts HeaderOptions) string {
+	if v := strings.TrimSpace(opts.DesktopCLIVersion); v != "" {
+		return v
+	}
+	return DesktopCLIVersion
+}
+
+// DesktopUAForOptions constructs the WorkBuddy CN desktop User-Agent using any
+// configured desktop client/CLI version overrides.
+func DesktopUAForOptions(opts HeaderOptions) string {
+	ver := ResolvedDesktopClientVersion(opts)
+	cliVer := ResolvedDesktopCLIVersion(opts)
+	return "WorkBuddy/" + ver + " WorkBuddy/" + ver + " CLI/" + cliVer
 }
 
 // ParseCNProfile validates and normalizes a raw cn_profile value.
@@ -434,7 +534,7 @@ func V3ConfigHeaders(r Region, ep Endpoints, opts HeaderOptions, acct AccountCon
 	if r == RegionCN {
 		switch NormalizeCNProfile(acct.CNProfile) {
 		case CNProfileDesktop:
-			return desktopCatalogHeaders(acct)
+			return desktopCatalogHeaders(opts, acct)
 		case CNProfileCLILinux:
 			return cliLinuxCatalogHeaders(acct)
 		}
@@ -455,7 +555,7 @@ func CatalogHeaders(r Region, ep Endpoints, opts HeaderOptions, acct AccountCont
 	if r == RegionCN {
 		switch NormalizeCNProfile(acct.CNProfile) {
 		case CNProfileDesktop:
-			return desktopCatalogHeaders(acct)
+			return desktopCatalogHeaders(opts, acct)
 		case CNProfileCLILinux:
 			return cliLinuxCatalogHeaders(acct)
 		}
@@ -490,7 +590,7 @@ func ChatHeaders(r Region, ep Endpoints, opts HeaderOptions, acct AccountContext
 	if r == RegionCN {
 		switch NormalizeCNProfile(acct.CNProfile) {
 		case CNProfileDesktop:
-			return desktopChatHeaders(acct, conversationID)
+			return desktopChatHeaders(opts, acct, conversationID)
 		case CNProfileCLILinux:
 			return cliLinuxChatHeaders(acct, conversationID)
 		}
@@ -561,7 +661,7 @@ func BillingHeaders(r Region, ep Endpoints, opts HeaderOptions, acct AccountCont
 	if r == RegionCN {
 		switch NormalizeCNProfile(acct.CNProfile) {
 		case CNProfileDesktop:
-			return desktopBillingHeaders(acct)
+			return desktopBillingHeaders(opts, acct)
 		case CNProfileCLILinux:
 			return cliLinuxBillingHeaders(acct)
 		}
@@ -600,7 +700,7 @@ func RefreshHeaders(r Region, ep Endpoints, opts HeaderOptions, acct AccountCont
 	if r == RegionCN {
 		switch NormalizeCNProfile(acct.CNProfile) {
 		case CNProfileDesktop:
-			return desktopRefreshHeaders(acct, refreshToken)
+			return desktopRefreshHeaders(opts, acct, refreshToken)
 		case CNProfileCLILinux:
 			return cliLinuxRefreshHeaders(acct, refreshToken)
 		}
@@ -697,30 +797,41 @@ func DeterministicUUIDv5(namespace string, parts ...string) string {
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-func desktopChatHeaders(acct AccountContext, conversationID string) http.Header {
+// DesktopLoginStateHeaders builds the 5.13.x CN desktop headers for
+// POST /v2/plugin/auth/state?platform=workbuddy including device metadata.
+func DesktopLoginStateHeaders(ep Endpoints, opts HeaderOptions, deviceID, channelDeviceID, deviceName string) http.Header {
+	h := LoginHeadersForProfile(RegionCN, CNProfileDesktop, ep)
+	clientVer := ResolvedDesktopClientVersion(opts)
+	h.Set("User-Agent", DesktopUAForOptions(opts))
+	if id := strings.TrimSpace(deviceID); id != "" {
+		h.Set("X-Device-Id", id)
+	}
+	if cid := strings.TrimSpace(channelDeviceID); cid != "" {
+		h.Set("X-Channel-Device-Id", cid)
+	}
+	if name := strings.TrimSpace(deviceName); name != "" {
+		h.Set("X-Device-Name", name)
+	}
+	h.Set("X-Client-Platform", DesktopClientPlatform)
+	h.Set("X-Client-Version", clientVer)
+	h.Set("X-Client-Product", "WorkBuddy")
+	return h
+}
+
+// DesktopSessionHeaders builds the 5.13.x CN desktop headers for online session
+// lifecycle endpoints (/v2/plugin/auth/sessions/*) and GET /v2/plugin/account.
+func DesktopSessionHeaders(opts HeaderOptions, acct AccountContext) http.Header {
+	clientVer := ResolvedDesktopClientVersion(opts)
 	h := make(http.Header)
+	h.Set("Accept", "application/json")
 	h.Set("Content-Type", "application/json")
-	h.Set("Accept", "application/json, text/event-stream")
-	h.Set("User-Agent", DesktopUA)
+	h.Set("User-Agent", DesktopUAForOptions(opts))
 	if tok := strings.TrimSpace(acct.AccessToken); tok != "" {
 		h.Set("Authorization", "Bearer "+tok)
 	}
 	if uid := strings.TrimSpace(acct.UID); uid != "" {
 		h.Set("X-User-Id", uid)
 	}
-	h.Set("X-Product", "SaaS")
-	h.Set("X-IDE-Name", "WorkBuddy")
-	h.Set("X-IDE-Type", "WorkBuddy")
-	h.Set("X-IDE-Version", DesktopClientVersion)
-	h.Set("X-Agent-Purpose", "conversation")
-	h.Set("X-Agent-Core", "agent-cli")
-	h.Set("X-Agent-Intent", "craft")
-	h.Set("X-Agent-Runtime", "local-agent")
-	h.Set("X-Agent-Type", "main")
-	h.Set("X-Client-Version", DesktopClientVersion)
-	h.Set("X-Client-Platform", DesktopClientPlatform)
-	h.Set("X-Client-Product", "WorkBuddy")
-
 	if ent := strings.TrimSpace(acct.EnterpriseID); ent != "" {
 		h.Set("X-Enterprise-Id", ent)
 		if dom := strings.TrimSpace(acct.Domain); dom != "" {
@@ -731,7 +842,90 @@ func desktopChatHeaders(acct AccountContext, conversationID string) http.Header 
 	} else {
 		h.Set("X-Domain", "www.workbuddy.cn")
 	}
+	if devID := strings.TrimSpace(acct.DeviceID); devID != "" {
+		h.Set("X-Device-Id", devID)
+	}
+	if chDevID := strings.TrimSpace(acct.ChannelDeviceID); chDevID != "" {
+		h.Set("X-Channel-Device-Id", chDevID)
+	}
+	if devName := strings.TrimSpace(acct.DeviceName); devName != "" {
+		h.Set("X-Device-Name", devName)
+	}
+	h.Set("X-Product", "SaaS")
+	h.Set("X-Client-Platform", DesktopClientPlatform)
+	h.Set("X-Client-Version", clientVer)
+	h.Set("X-Client-Product", "WorkBuddy")
+	return h
+}
 
+func encodeDesktopUserInfo(acct AccountContext, clientVer, domain string) string {
+	meta := map[string]string{
+		"product":       "WorkBuddy",
+		"platform":      DesktopClientPlatform,
+		"clientVersion": clientVer,
+		"domain":        domain,
+	}
+	if uid := strings.TrimSpace(acct.UID); uid != "" {
+		meta["uid"] = uid
+	}
+	if ent := strings.TrimSpace(acct.EnterpriseID); ent != "" {
+		meta["enterpriseId"] = ent
+	}
+	if nick := strings.TrimSpace(acct.Nickname); nick != "" {
+		meta["nickname"] = nick
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
+func desktopChatHeaders(opts HeaderOptions, acct AccountContext, conversationID string) http.Header {
+	clientVer := ResolvedDesktopClientVersion(opts)
+	ua := DesktopUAForOptions(opts)
+
+	h := make(http.Header)
+	h.Set("Content-Type", "application/json")
+	h.Set("Accept", "application/json, text/event-stream")
+	h.Set("User-Agent", ua)
+	if tok := strings.TrimSpace(acct.AccessToken); tok != "" {
+		h.Set("Authorization", "Bearer "+tok)
+	}
+	h.Set("X-Auth-Method", "bearer")
+	if uid := strings.TrimSpace(acct.UID); uid != "" {
+		h.Set("X-User-Id", uid)
+	}
+	h.Set("X-Product", "SaaS")
+	h.Set("X-IDE-Name", "WorkBuddy")
+	h.Set("X-IDE-Type", "WorkBuddy")
+	h.Set("X-IDE-Version", clientVer)
+	h.Set("X-Feature-Module", "local-task")
+	h.Set("X-Agent-Purpose", "conversation")
+	h.Set("X-Agent-Core", "agent-cli")
+	h.Set("X-Agent-Intent", "craft")
+	h.Set("X-Agent-Runtime", "local-agent")
+	h.Set("X-Agent-Type", "main")
+	h.Set("X-Client-Version", clientVer)
+	h.Set("X-Client-Platform", DesktopClientPlatform)
+	h.Set("X-Client-Product", "WorkBuddy")
+
+	domain := "www.workbuddy.cn"
+	if ent := strings.TrimSpace(acct.EnterpriseID); ent != "" {
+		h.Set("X-Enterprise-Id", ent)
+		if dom := strings.TrimSpace(acct.Domain); dom != "" {
+			domain = dom
+		}
+	}
+	h.Set("X-Domain", domain)
+
+	if userinfo := encodeDesktopUserInfo(acct, clientVer, domain); userinfo != "" {
+		h.Set("X-Userinfo", userinfo)
+	}
+
+	if devID := strings.TrimSpace(acct.DeviceID); devID != "" {
+		h.Set("X-Device-Id", devID)
+	}
 	if devTok := strings.TrimSpace(acct.DeviceToken); devTok != "" {
 		h.Set("X-Device-Token", devTok)
 	}
@@ -752,19 +946,30 @@ func desktopChatHeaders(acct AccountContext, conversationID string) http.Header 
 	h.Set("X-B3-TraceId", traceID)
 	h.Set("X-B3-SpanId", msgID[:16])
 	h.Set("X-B3-Sampled", "1")
+	h.Set("baggage", fmt.Sprintf("client-product=WorkBuddy,client-version=%s,platform=%s,trace-id=%s", clientVer, DesktopClientPlatform, traceID))
+
+	h.Set("x-stainless-lang", "js")
+	h.Set("x-stainless-package-version", "4.104.0")
+	h.Set("x-stainless-os", "MacOS")
+	h.Set("x-stainless-arch", "arm64")
+	h.Set("x-stainless-runtime", "node")
+	h.Set("x-stainless-runtime-version", "v22.14.0")
+	h.Set("x-stainless-retry-count", "0")
+	h.Set("x-stainless-timeout", "600")
 	return h
 }
 
-func desktopRefreshHeaders(acct AccountContext, refreshToken string) http.Header {
+func desktopRefreshHeaders(opts HeaderOptions, acct AccountContext, refreshToken string) http.Header {
+	clientVer := ResolvedDesktopClientVersion(opts)
 	h := make(http.Header)
 	h.Set("Content-Type", "application/json")
 	h.Set("Accept", "application/json")
-	h.Set("User-Agent", DesktopUA)
+	h.Set("User-Agent", DesktopUAForOptions(opts))
 	if rt := strings.TrimSpace(refreshToken); rt != "" {
 		h.Set("X-Refresh-Token", rt)
 	}
 	h.Set("X-Auth-Refresh-Source", "plugin")
-	h.Set("X-Client-Version", DesktopClientVersion)
+	h.Set("X-Client-Version", clientVer)
 	h.Set("X-Client-Product", "WorkBuddy")
 	if ent := strings.TrimSpace(acct.EnterpriseID); ent != "" {
 		h.Set("X-Enterprise-Id", ent)
@@ -772,11 +977,12 @@ func desktopRefreshHeaders(acct AccountContext, refreshToken string) http.Header
 	return h
 }
 
-func desktopBillingHeaders(acct AccountContext) http.Header {
+func desktopBillingHeaders(opts HeaderOptions, acct AccountContext) http.Header {
+	clientVer := ResolvedDesktopClientVersion(opts)
 	h := make(http.Header)
 	h.Set("Accept", "application/json")
 	h.Set("Content-Type", "application/json")
-	h.Set("User-Agent", DesktopUA)
+	h.Set("User-Agent", DesktopUAForOptions(opts))
 	if tok := strings.TrimSpace(acct.AccessToken); tok != "" {
 		h.Set("Authorization", "Bearer "+tok)
 	}
@@ -784,7 +990,7 @@ func desktopBillingHeaders(acct AccountContext) http.Header {
 		h.Set("X-User-Id", uid)
 	}
 	h.Set("X-Product", "SaaS")
-	h.Set("X-Client-Version", DesktopClientVersion)
+	h.Set("X-Client-Version", clientVer)
 	h.Set("X-Client-Platform", DesktopClientPlatform)
 	h.Set("X-Client-Product", "WorkBuddy")
 	if ent := strings.TrimSpace(acct.EnterpriseID); ent != "" {
@@ -804,11 +1010,12 @@ func desktopBillingHeaders(acct AccountContext) http.Header {
 	return h
 }
 
-func desktopCatalogHeaders(acct AccountContext) http.Header {
+func desktopCatalogHeaders(opts HeaderOptions, acct AccountContext) http.Header {
+	clientVer := ResolvedDesktopClientVersion(opts)
 	h := make(http.Header)
 	h.Set("Accept", "application/json")
 	h.Set("Content-Type", "application/json")
-	h.Set("User-Agent", DesktopUA)
+	h.Set("User-Agent", DesktopUAForOptions(opts))
 	if tok := strings.TrimSpace(acct.AccessToken); tok != "" {
 		h.Set("Authorization", "Bearer "+tok)
 	}
@@ -816,7 +1023,7 @@ func desktopCatalogHeaders(acct AccountContext) http.Header {
 		h.Set("X-User-Id", uid)
 	}
 	h.Set("X-Product", "SaaS")
-	h.Set("X-Client-Version", DesktopClientVersion)
+	h.Set("X-Client-Version", clientVer)
 	h.Set("X-Client-Platform", DesktopClientPlatform)
 	h.Set("X-Client-Product", "WorkBuddy")
 	if ent := strings.TrimSpace(acct.EnterpriseID); ent != "" {

@@ -184,6 +184,19 @@ type Scheduler struct {
 	hostAuthDir            string
 	unsupportedResetLogged bool
 	cnBreaker              CNRevocationBreaker
+
+	// Independent CN desktop 5.13.x online session lifecycle loop state.
+	sessionClient            SessionLifecycleClient
+	sessionLoopRunning       bool
+	sessionLoopStopping      bool
+	sessionLoopCancel        context.CancelFunc
+	sessionLoopDone          chan struct{}
+	sessionReconfigCh        chan struct{}
+	sessionHeartbeatInterval time.Duration
+	sessionStartupDelay      time.Duration
+	sessionStartupStagger    time.Duration
+	sessionPollInterval      time.Duration
+	sessionStates            map[string]*sessionAccountState
 }
 
 // New constructs a Scheduler with the given narrow host/domain dependencies and config.
@@ -234,8 +247,14 @@ func New(
 		keyToAuthIndex:      make(map[string]string),
 		keyDisabled:         make(map[string]bool),
 		authIDToIndex:       make(map[string]string),
-		authMetaByIndex:     make(map[string]cachedAccountMeta),
-		memAuthState:        make(map[string]*accountMemAuthBucket),
+		authMetaByIndex:          make(map[string]cachedAccountMeta),
+		memAuthState:             make(map[string]*accountMemAuthBucket),
+		sessionReconfigCh:        make(chan struct{}, 1),
+		sessionHeartbeatInterval: defaultSessionHeartbeatInterval,
+		sessionStartupDelay:      defaultSessionStartupDelay,
+		sessionStartupStagger:    defaultSessionStartupStagger,
+		sessionPollInterval:      defaultSessionPollInterval,
+		sessionStates:            make(map[string]*sessionAccountState),
 	}
 }
 
@@ -959,7 +978,8 @@ func (s *Scheduler) SetRefreshErrorClassifier(c RefreshErrorClassifier) {
 
 // --- Lifecycle ---
 
-// Start activates the background scheduler loop if SchedulerEnabled is true.
+// Start activates the background scheduler loop (if SchedulerEnabled is true)
+// and the independent CN desktop session lifecycle loop (if configured).
 // Calling Start multiple times is idempotent.
 func (s *Scheduler) Start() {
 	for {
@@ -969,22 +989,21 @@ func (s *Scheduler) Start() {
 			return
 		}
 		s.started = true
-		if !s.cfg.SchedulerEnabled {
-			s.mu.Unlock()
-			return
-		}
-		if s.loopRunning && s.loopStopping {
-			done := s.loopDone
-			s.mu.Unlock()
-			<-done
-			continue
-		}
-		if !s.loopRunning {
-			s.startLoopLocked()
+		if s.cfg.SchedulerEnabled {
+			if s.loopRunning && s.loopStopping {
+				done := s.loopDone
+				s.mu.Unlock()
+				<-done
+				continue
+			}
+			if !s.loopRunning {
+				s.startLoopLocked()
+			}
 		}
 		s.mu.Unlock()
-		return
+		break
 	}
+	s.syncSessionLoop()
 }
 
 // Reconfigure atomically applies a new configuration.
@@ -1010,13 +1029,14 @@ func (s *Scheduler) Reconfigure(cfg config.Config) {
 		if done != nil {
 			<-done
 		}
+		s.syncSessionLoop()
 		return
 	}
 
 	for {
 		if s.shutDown || s.quiesced || !s.cfg.SchedulerEnabled {
 			s.mu.Unlock()
-			return
+			break
 		}
 		if s.loopRunning && s.loopStopping {
 			done := s.loopDone
@@ -1028,14 +1048,15 @@ func (s *Scheduler) Reconfigure(cfg config.Config) {
 		if s.started && !s.loopRunning {
 			s.startLoopLocked()
 			s.mu.Unlock()
-			return
+			break
 		}
 		if s.loopRunning {
 			s.signalReconfigLocked()
 		}
 		s.mu.Unlock()
-		return
+		break
 	}
+	s.syncSessionLoop()
 }
 
 // Quiesce stops scheduling new task runs and waits for the loop and all currently
@@ -1043,15 +1064,23 @@ func (s *Scheduler) Reconfigure(cfg config.Config) {
 func (s *Scheduler) Quiesce(ctx context.Context) error {
 	s.mu.Lock()
 	s.quiesced = true
-	var loopDone chan struct{}
+	var loopDone, sessDone chan struct{}
 	if s.loopRunning {
 		s.loopStopping = true
 		s.loopCancel()
 		loopDone = s.loopDone
 	}
+	if s.sessionLoopRunning {
+		s.sessionLoopStopping = true
+		s.sessionLoopCancel()
+		sessDone = s.sessionLoopDone
+	}
 	s.mu.Unlock()
 
 	if err := waitChannel(ctx, loopDone); err != nil {
+		return err
+	}
+	if err := waitChannel(ctx, sessDone); err != nil {
 		return err
 	}
 	return s.waitTasksIdle(ctx)
@@ -1063,11 +1092,16 @@ func (s *Scheduler) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.shutDown = true
 	s.quiesced = true
-	var loopDone chan struct{}
+	var loopDone, sessDone chan struct{}
 	if s.loopRunning {
 		s.loopStopping = true
 		s.loopCancel()
 		loopDone = s.loopDone
+	}
+	if s.sessionLoopRunning {
+		s.sessionLoopStopping = true
+		s.sessionLoopCancel()
+		sessDone = s.sessionLoopDone
 	}
 	cancelTasks := s.taskBaseCancel
 	s.mu.Unlock()
@@ -1077,6 +1111,9 @@ func (s *Scheduler) Shutdown(ctx context.Context) error {
 	}
 
 	if err := waitChannel(ctx, loopDone); err != nil {
+		return err
+	}
+	if err := waitChannel(ctx, sessDone); err != nil {
 		return err
 	}
 	return s.waitTasksIdle(ctx)

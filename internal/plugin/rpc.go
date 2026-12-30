@@ -182,6 +182,8 @@ func New(hostClient *hostclient.Client) *Runtime {
 	)
 	rt.scheduler.SetRefreshErrorClassifier(scheduler.RefreshErrorClassifierFunc(classifyOAuthRefreshError))
 	rt.scheduler.SetCNRevocationBreaker(rt.executor.Breaker())
+	rt.scheduler.SetSessionLifecycleClient(sessionLifecycleAdapter{oauth: rt.oauth})
+	rt.executor.SetSessionStatusProbe(sessionStatusProbeAdapter{oauth: rt.oauth})
 	rt.oauth.SetRevocationObserver(func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int) {
 		if cls.Kind == authstore.Auth401SessionRevoked && rt.executor != nil {
 			if b := rt.executor.Breaker(); b != nil {
@@ -697,6 +699,47 @@ func (a schedulerRefresherAdapter) ForceRefreshCredential(ctx context.Context, c
 
 func (a schedulerRefresherAdapter) IsSessionRevoked(cred authstore.Credential) bool {
 	return a.oauth.IsSessionRevoked(cred)
+}
+
+type sessionLifecycleAdapter struct {
+	oauth *oauth.Provider
+}
+
+func (a sessionLifecycleAdapter) ReportSession(ctx context.Context, cred authstore.Credential) (scheduler.SessionLifecycleOutcome, error) {
+	res, err := a.oauth.ReportSession(ctx, cred)
+	return scheduler.SessionLifecycleOutcome{
+		Active:         res.Active,
+		Revoked:        res.Revoked,
+		HTTPStatus:     res.HTTPStatus,
+		UpstreamCode:   res.UpstreamCode,
+		Classification: res.Classification,
+	}, err
+}
+
+func (a sessionLifecycleAdapter) HeartbeatSession(ctx context.Context, cred authstore.Credential) (scheduler.SessionLifecycleOutcome, error) {
+	res, err := a.oauth.HeartbeatSession(ctx, cred)
+	return scheduler.SessionLifecycleOutcome{
+		Active:         res.Active,
+		Revoked:        res.Revoked,
+		HTTPStatus:     res.HTTPStatus,
+		UpstreamCode:   res.UpstreamCode,
+		Classification: res.Classification,
+	}, err
+}
+
+type sessionStatusProbeAdapter struct {
+	oauth *oauth.Provider
+}
+
+func (a sessionStatusProbeAdapter) ProbeSessionStatus(ctx context.Context, cred authstore.Credential) (executor.SessionProbeResult, error) {
+	res, err := a.oauth.ProbeSessionStatus(ctx, cred)
+	return executor.SessionProbeResult{
+		Active:         res.Active,
+		Revoked:        res.Revoked,
+		HTTPStatus:     res.HTTPStatus,
+		UpstreamCode:   res.UpstreamCode,
+		Classification: res.Classification,
+	}, err
 }
 
 type balanceFetcherAdapter struct {
