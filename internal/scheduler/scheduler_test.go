@@ -602,7 +602,7 @@ func TestCheckinCNThrottleRetryAlreadyIdempotentAndGlobalReadOnlyBalance(t *test
 	authHost.addCredential("idx-cn-retry", "", cnCred("uid-cn-1", now.Add(5*time.Minute).Unix()), nil)
 	// CN account 2: returns already checked in (10001 + 今日已签到) -> 0 retries!
 	authHost.addCredential("idx-cn-already", "", cnCred("uid-cn-2", farExpiry), nil)
-	// Global account: must skip check-in with 0 checkin HTTP calls and exactly 1 FetchBalance call!
+	// Global account: performs daily check-in followed by 1 read-only FetchBalance call.
 	authHost.addCredential("idx-gl-1", "", globalCred("uid-gl-1", farExpiry), nil)
 	// Unrelated provider must be ignored completely.
 	authHost.addNonWorkBuddy("idx-openai", "openai")
@@ -616,7 +616,7 @@ func TestCheckinCNThrottleRetryAlreadyIdempotentAndGlobalReadOnlyBalance(t *test
 			uid := req.Headers.Get("X-User-Id")
 			if strings.Contains(req.URL, "workbuddy.ai") || uid == "uid-gl-1" {
 				globalCheckinHits.Add(1)
-				return pluginapi.HTTPResponse{StatusCode: 500}, nil
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"msg":"ok"}`)}, nil
 			}
 			switch uid {
 			case "uid-cn-1":
@@ -660,8 +660,9 @@ func TestCheckinCNThrottleRetryAlreadyIdempotentAndGlobalReadOnlyBalance(t *test
 			return BalanceSnapshot{Remaining: rem, Total: 500, ActivePackages: 1, FetchedAt: now}, nil
 		},
 	}
-
-	sched := New(authHost, httpClient, refresher, balances, &fakeLogger{}, config.Default())
+	cfgCheckin := config.Default()
+	cfgCheckin.ProactiveRefreshEnabled = true
+	sched := New(authHost, httpClient, refresher, balances, &fakeLogger{}, cfgCheckin)
 	sched.SetClock(func() time.Time { return now })
 	sched.SetCheckinRetryDelays([]time.Duration{1 * time.Millisecond, 2 * time.Millisecond, 3 * time.Millisecond})
 
@@ -675,7 +676,7 @@ func TestCheckinCNThrottleRetryAlreadyIdempotentAndGlobalReadOnlyBalance(t *test
 	if err != nil {
 		t.Fatalf("TriggerNow(checkin) error: %v", err)
 	}
-	if rec.TotalAccounts != 3 || rec.Succeeded != 2 || rec.Skipped != 1 || rec.Failed != 0 {
+	if rec.TotalAccounts != 3 || rec.Succeeded != 3 || rec.Skipped != 0 || rec.Failed != 0 {
 		t.Fatalf("unexpected summary: total=%d ok=%d skip=%d fail=%d results=%+v",
 			rec.TotalAccounts, rec.Succeeded, rec.Skipped, rec.Failed, rec.Results)
 	}
@@ -689,8 +690,8 @@ func TestCheckinCNThrottleRetryAlreadyIdempotentAndGlobalReadOnlyBalance(t *test
 	if alreadyAttempts.Load() != 1 {
 		t.Fatalf("CN already-checked-in expected 1 attempt (0 retries), got %d", alreadyAttempts.Load())
 	}
-	if globalCheckinHits.Load() != 0 {
-		t.Fatalf("Global must make 0 check-in HTTP calls, got %d", globalCheckinHits.Load())
+	if globalCheckinHits.Load() != 1 {
+		t.Fatalf("Global expected 1 check-in HTTP call, got %d", globalCheckinHits.Load())
 	}
 	if balances.callCountFor("uid-gl-1") != 1 {
 		t.Fatalf("Global must make exactly 1 FetchBalance call, got %d", balances.callCountFor("uid-gl-1"))
@@ -709,8 +710,8 @@ func TestCheckinCNThrottleRetryAlreadyIdempotentAndGlobalReadOnlyBalance(t *test
 	if byUID["workbuddy-cn:uid-cn-2"].Status != "already_checked_in" {
 		t.Fatalf("cn-2 status=%q, want already_checked_in", byUID["workbuddy-cn:uid-cn-2"].Status)
 	}
-	if byUID["workbuddy-global:uid-gl-1"].Status != "skipped_global" {
-		t.Fatalf("gl-1 status=%q, want skipped_global", byUID["workbuddy-global:uid-gl-1"].Status)
+	if byUID["workbuddy-global:uid-gl-1"].Status != "checked_in" {
+		t.Fatalf("gl-1 status=%q, want checked_in", byUID["workbuddy-global:uid-gl-1"].Status)
 	}
 	if byUID["workbuddy-global:uid-gl-1"].Balance == nil || byUID["workbuddy-global:uid-gl-1"].Balance.Remaining != 333.0 {
 		t.Fatalf("gl-1 balance not populated: %+v", byUID["workbuddy-global:uid-gl-1"].Balance)
@@ -811,9 +812,9 @@ func TestKeepaliveRateLimitAutoDisableAndOptOut(t *testing.T) {
 				return authstore.Credential{}, customRateLimitErr{retryAfter: 60 * time.Second}
 			case "uid-fail":
 				return authstore.Credential{}, &pluginabi.Error{
-					Code:       "session_dead",
+					Code:       "authentication_error",
 					HTTPStatus: 401,
-					Message:    "code 12153 Offline user session not found",
+					Message:    "HTTP 401 access rejected",
 				}
 			case "uid-ok":
 				cred.AccessToken = "new-ok-token"
@@ -827,6 +828,7 @@ func TestKeepaliveRateLimitAutoDisableAndOptOut(t *testing.T) {
 	}
 
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 
@@ -901,6 +903,7 @@ func TestKeepaliveRateLimitAutoDisableAndOptOut(t *testing.T) {
 	authHost2.addCredential("idx-nodisable", "", cNoDisable, nil)
 
 	cfgNoDisable := config.Default()
+	cfgNoDisable.KeepaliveEnabled = true
 	cfgNoDisable.AutoDisableOnAuthRejected = false
 	cfgNoDisable.AuthFailureDisableThreshold = 3
 
@@ -919,10 +922,17 @@ func TestKeepaliveRateLimitAutoDisableAndOptOut(t *testing.T) {
 	if recND.Results[0].Status != "auth_failed" {
 		t.Fatalf("expected auth_failed when auto-disable is off, got %q", recND.Results[0].Status)
 	}
+	if len(authHost2.savedCalls()) != 0 {
+		t.Fatalf("expected 0 AuthSave calls when auto_disable_on_auth_rejected=false, got %d", len(authHost2.savedCalls()))
+	}
 	ndResp, _ := authHost2.AuthGet(context.Background(), "idx-nodisable")
 	ndParsed, _, _ := authstore.Parse(ndResp.JSON, region.ProviderCN)
-	if ndParsed.Disabled || ndParsed.ConsecutiveAuthFailures != 6 {
-		t.Fatalf("expected disabled=false and failures=6, got disabled=%v failures=%d", ndParsed.Disabled, ndParsed.ConsecutiveAuthFailures)
+	if ndParsed.Disabled || ndParsed.ConsecutiveAuthFailures != 5 {
+		t.Fatalf("expected disk untouched (disabled=false, failures=5), got disabled=%v failures=%d", ndParsed.Disabled, ndParsed.ConsecutiveAuthFailures)
+	}
+	snapsND := sched2.Accounts(context.Background())
+	if len(snapsND) != 1 || snapsND[0].Disabled || snapsND[0].ConsecutiveAuthFailures != 6 {
+		t.Fatalf("expected in-memory snapshot disabled=false failures=6, got %+v", snapsND)
 	}
 }
 
@@ -937,13 +947,14 @@ func TestAutoDisablePoolEmptyGuardSingleAccount(t *testing.T) {
 	ref := &fakeRefresher{
 		fn: func(_ context.Context, _ authstore.Credential) (authstore.Credential, error) {
 			return authstore.Credential{}, &pluginabi.Error{
-				Code:       "session_dead",
+				Code:       "authentication_error",
 				HTTPStatus: 401,
-				Message:    "code 12153 Offline user session not found",
+				Message:    "HTTP 401 access rejected",
 			}
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 
@@ -980,13 +991,14 @@ func TestAutoDisablePoolEmptyGuardTwoAccountsAndIsolation(t *testing.T) {
 	ref := &fakeRefresher{
 		fn: func(_ context.Context, _ authstore.Credential) (authstore.Credential, error) {
 			return authstore.Credential{}, &pluginabi.Error{
-				Code:       "session_dead",
+				Code:       "authentication_error",
 				HTTPStatus: 401,
-				Message:    "code 12153 Offline user session not found",
+				Message:    "HTTP 401 access rejected",
 			}
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 
@@ -1037,13 +1049,14 @@ func TestAutoDisablePoolEmptyGuardConcurrentRace(t *testing.T) {
 	ref := &fakeRefresher{
 		fn: func(_ context.Context, _ authstore.Credential) (authstore.Credential, error) {
 			return authstore.Credential{}, &pluginabi.Error{
-				Code:       "session_dead",
+				Code:       "authentication_error",
 				HTTPStatus: 401,
-				Message:    "code 12153 Offline user session not found",
+				Message:    "HTTP 401 access rejected",
 			}
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 
@@ -1106,6 +1119,7 @@ func TestKeepaliveManualDisabledRunsWithoutReEnabling(t *testing.T) {
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 
@@ -1156,6 +1170,7 @@ func TestKeepaliveManualDisabledAuthFailureNeverHijacksProvenance(t *testing.T) 
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 	sched := New(authHost, &fakeHTTPClient{}, ref, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
@@ -1196,6 +1211,7 @@ func TestKeepaliveAutoDisabledManualTriggerBypassesCooldown(t *testing.T) {
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	sched := New(authHost, &fakeHTTPClient{}, ref, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
 	sched.SetClock(func() time.Time { return now })
 
@@ -1233,6 +1249,7 @@ func TestKeepaliveAutoDisabledProbeRecoversAndCooldowns(t *testing.T) {
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 
@@ -1273,13 +1290,14 @@ func TestKeepaliveAutoDisabledProbeFailureCooldown(t *testing.T) {
 	ref := &fakeRefresher{
 		fn: func(_ context.Context, _ authstore.Credential) (authstore.Credential, error) {
 			return authstore.Credential{}, &pluginabi.Error{
-				Code:       "session_dead",
+				Code:       "authentication_error",
 				HTTPStatus: 401,
-				Message:    "code 12153 Offline user session not found",
+				Message:    "HTTP 401 access rejected",
 			}
 		},
 	}
 	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
 	cfg.AutoDisableOnAuthRejected = true
 	cfg.AuthFailureDisableThreshold = 3
 
@@ -1829,7 +1847,7 @@ func TestScheduledRunShufflesAccountsAndAppliesDefaultStagger(t *testing.T) {
 	}
 
 	var sleeps []time.Duration
-	cfg := config.Default() // uses default AccountDelayMinSeconds=3, AccountDelayMaxSeconds=10
+	cfg := config.Default() // uses default AccountDelayMinSeconds=5, AccountDelayMaxSeconds=15
 	sched := New(authHost, httpClient, &fakeRefresher{}, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
 	sched.SetClock(func() time.Time { return now })
 	sched.SetSleepFunc(func(_ context.Context, d time.Duration) error {
@@ -1850,13 +1868,13 @@ func TestScheduledRunShufflesAccountsAndAppliesDefaultStagger(t *testing.T) {
 	if got := strings.Join(gotScheduled, ","); got != "idx-b,idx-c,idx-d,idx-a" {
 		t.Fatalf("scheduled order = %q, want shuffled \"idx-b,idx-c,idx-d,idx-a\"", got)
 	}
-	// Default [3s, 10s] stagger with randIntn=0 -> 3 sleeps of 3s for 4 active accounts.
+	// Default [5s, 15s] stagger with randIntn=0 -> 3 sleeps of 5s for 4 active accounts.
 	if len(sleeps) != 3 {
 		t.Fatalf("default scheduled stagger sleeps = %v, want 3 delays", sleeps)
 	}
 	for i, d := range sleeps {
-		if d != 3*time.Second {
-			t.Fatalf("sleep[%d] = %v, want 3s", i, d)
+		if d != 5*time.Second {
+			t.Fatalf("sleep[%d] = %v, want 5s", i, d)
 		}
 	}
 
@@ -1892,21 +1910,19 @@ func TestHandleAuthFailureReloadsLatestCredentialAndPreservesConcurrentEdits(t *
 	}
 	acct := accounts[0]
 
-	// Simulate a concurrent writer rotating tokens and editing user Extra fields
-	// after this scheduler captured its stale account snapshot.
-	rotated := acct.Cred
-	rotated.AccessToken = "rotated-access"
-	rotated.RefreshToken = "rotated-refresh"
-	rotated.Extra = map[string]any{
+	// 1. Concurrent user Extra edit on the SAME token generation: handleAuthFailure
+	// must increment failure count while preserving the concurrent Extra edit.
+	extraEdited := acct.Cred.Clone()
+	extraEdited.Extra = map[string]any{
 		"proxy_url": "http://127.0.0.1:8080",
 		"prefix":    "team-",
 	}
-	raw, err := authstore.Marshal(rotated)
+	rawExtra, err := authstore.Marshal(extraEdited)
 	if err != nil {
-		t.Fatalf("marshal rotated credential: %v", err)
+		t.Fatalf("marshal extraEdited credential: %v", err)
 	}
-	if _, err := authHost.AuthSave(context.Background(), acct.FileName, json.RawMessage(raw)); err != nil {
-		t.Fatalf("AuthSave rotated credential: %v", err)
+	if _, err := authHost.AuthSave(context.Background(), acct.FileName, json.RawMessage(rawExtra)); err != nil {
+		t.Fatalf("AuthSave extraEdited credential: %v", err)
 	}
 
 	updated, autoDisabled, err := sched.handleAuthFailure(
@@ -1926,29 +1942,50 @@ func TestHandleAuthFailureReloadsLatestCredentialAndPreservesConcurrentEdits(t *
 	if updated.ConsecutiveAuthFailures != 1 {
 		t.Fatalf("updated failures=%d, want 1", updated.ConsecutiveAuthFailures)
 	}
-	if updated.AccessToken != "rotated-access" || updated.RefreshToken != "rotated-refresh" {
-		t.Fatalf("stale snapshot clobbered rotated tokens: access=%q refresh=%q", updated.AccessToken, updated.RefreshToken)
-	}
 	if updated.Extra["proxy_url"] != "http://127.0.0.1:8080" || updated.Extra["prefix"] != "team-" {
 		t.Fatalf("stale snapshot clobbered Extra: %#v", updated.Extra)
 	}
 
-	resp, err := authHost.AuthGet(context.Background(), "idx-cn-stale")
+	// 2. Concurrent token rotation (newer generation committed by host/re-login):
+	// handleAuthFailure on the stale snapshot MUST skip mutation (0 AuthSave, 0 penalty).
+	rotated := extraEdited.Clone()
+	rotated.AccessToken = "rotated-access"
+	rotated.RefreshToken = "rotated-refresh"
+	rotated.ConsecutiveAuthFailures = 0
+	rawRot, err := authstore.Marshal(rotated)
 	if err != nil {
-		t.Fatalf("AuthGet persisted: %v", err)
+		t.Fatalf("marshal rotated credential: %v", err)
 	}
-	persisted, handled, err := authstore.Parse(resp.JSON, region.ProviderCN)
-	if err != nil || !handled {
-		t.Fatalf("Parse persisted: handled=%v err=%v", handled, err)
+	if _, err := authHost.AuthSave(context.Background(), acct.FileName, json.RawMessage(rawRot)); err != nil {
+		t.Fatalf("AuthSave rotated credential: %v", err)
 	}
-	if persisted.AccessToken != "rotated-access" || persisted.RefreshToken != "rotated-refresh" {
-		t.Fatalf("persisted tokens regressed: access=%q refresh=%q", persisted.AccessToken, persisted.RefreshToken)
+	savesBefore := len(authHost.savedCalls())
+
+	updated2, autoDisabled2, err := sched.handleAuthFailure(
+		context.Background(),
+		config.Default(),
+		acct,
+		acct.Cred,
+		RefreshErrorAuthRejected,
+		errors.New("HTTP 401 auth rejected"),
+	)
+	if err != nil {
+		t.Fatalf("handleAuthFailure on rotated cred error: %v", err)
 	}
-	if persisted.ConsecutiveAuthFailures != 1 {
-		t.Fatalf("persisted failures=%d, want 1", persisted.ConsecutiveAuthFailures)
+	if autoDisabled2 {
+		t.Fatal("stale failure must never auto-disable rotated generation")
 	}
-	if persisted.Extra["proxy_url"] != "http://127.0.0.1:8080" {
-		t.Fatalf("persisted Extra lost proxy_url: %#v", persisted.Extra)
+	if len(authHost.savedCalls()) != savesBefore {
+		t.Fatalf("stale failure must not call AuthSave on rotated generation: before=%d after=%d", savesBefore, len(authHost.savedCalls()))
+	}
+	if updated2.ConsecutiveAuthFailures != 0 {
+		t.Fatalf("rotated generation failures = %d, want 0", updated2.ConsecutiveAuthFailures)
+	}
+	if updated2.AccessToken != "rotated-access" || updated2.RefreshToken != "rotated-refresh" {
+		t.Fatalf("rotated tokens regressed: access=%q refresh=%q", updated2.AccessToken, updated2.RefreshToken)
+	}
+	if updated2.Extra["proxy_url"] != "http://127.0.0.1:8080" {
+		t.Fatalf("rotated Extra lost proxy_url: %#v", updated2.Extra)
 	}
 }
 
@@ -1984,7 +2021,9 @@ func TestKeepaliveRefreshPreservesConcurrentExtraEdits(t *testing.T) {
 		},
 	}
 
-	sched := New(authHost, &fakeHTTPClient{}, refresher, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
+	sched := New(authHost, &fakeHTTPClient{}, refresher, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
 	sched.SetClock(func() time.Time { return now })
 
 	rec, err := sched.TriggerNow(context.Background(), TaskKeepalive)
@@ -2051,7 +2090,9 @@ func TestKeepaliveRefreshDoesNotRegressNewerConcurrentToken(t *testing.T) {
 		},
 	}
 
-	sched := New(authHost, &fakeHTTPClient{}, refresher, &fakeBalanceFetcher{}, &fakeLogger{}, config.Default())
+	cfg := config.Default()
+	cfg.KeepaliveEnabled = true
+	sched := New(authHost, &fakeHTTPClient{}, refresher, &fakeBalanceFetcher{}, &fakeLogger{}, cfg)
 	sched.SetClock(func() time.Time { return now })
 
 	if _, err := sched.TriggerNow(context.Background(), TaskKeepalive); err != nil {
@@ -2072,8 +2113,10 @@ func TestKeepaliveRefreshDoesNotRegressNewerConcurrentToken(t *testing.T) {
 	if persisted.LastRefreshAt != now.Add(10*time.Minute).Unix() {
 		t.Fatalf("newer LastRefreshAt regressed: got %d", persisted.LastRefreshAt)
 	}
-	if persisted.ConsecutiveAuthFailures != 0 || persisted.Disabled || persisted.DisabledReason != "" {
-		t.Fatalf("successful refresh did not clear failure state: failures=%d disabled=%v reason=%q",
+	// Strict generation isolation (P1-6): discarding a stale refresh result MUST NOT
+	// overwrite or clear the newer generation's failure/disable/revocation state.
+	if persisted.ConsecutiveAuthFailures != 2 || !persisted.Disabled || persisted.DisabledReason != "stale failure" {
+		t.Fatalf("stale refresh clobbered newer generation failure state: failures=%d disabled=%v reason=%q",
 			persisted.ConsecutiveAuthFailures, persisted.Disabled, persisted.DisabledReason)
 	}
 }
@@ -2150,13 +2193,15 @@ func TestActivityForcedAdoptionAuthFailureSurfacesInResult(t *testing.T) {
 		t.Fatalf("TriggerNow(activity) error: %v", err)
 	}
 	res := indexResultsByKey(rec.Results)["workbuddy-cn:uid-cn-act-adopt-auth"]
-	if res.Status != "auth_failed" {
-		t.Fatalf("status=%q, want auth_failed (forced adoption auth rejection must surface)", res.Status)
+	if res.Status != "auto_disabled" {
+		t.Fatalf("status=%q, want auto_disabled (confirmed 12153 session revocation must persist and auto-disable)", res.Status)
 	}
-	resp, _ := authHost.AuthGet(context.Background(), "idx-cn-act-adopt-auth")
-	parsed, _, _ := authstore.Parse(resp.JSON, region.ProviderCN)
-	if parsed.ConsecutiveAuthFailures != 1 {
-		t.Fatalf("ConsecutiveAuthFailures=%d, want 1", parsed.ConsecutiveAuthFailures)
+	if len(authHost.savedCalls()) != 1 {
+		t.Fatalf("confirmed 12153 must persist revocation via AuthSave, got %d saves", len(authHost.savedCalls()))
+	}
+	snaps := sched.Accounts(context.Background())
+	if len(snaps) != 1 || snaps[0].ConsecutiveAuthFailures != 1 || !snaps[0].SessionRevoked || !snaps[0].Disabled {
+		t.Fatalf("expected persisted ConsecutiveAuthFailures=1, SessionRevoked=true, Disabled=true, got %+v", snaps)
 	}
 }
 
@@ -2241,17 +2286,16 @@ func TestTravelClaimAndDepartAuthFailuresIncrementFailureCount(t *testing.T) {
 			t.Fatalf("%s status=%q, want auth_failed", key, res[key].Status)
 		}
 	}
+	if len(authHost.savedCalls()) != 0 {
+		t.Fatalf("default mode must make 0 AuthSave calls, got %d", len(authHost.savedCalls()))
+	}
+	snapsByIdx := make(map[string]AccountSnapshot)
+	for _, s := range sched.Accounts(context.Background()) {
+		snapsByIdx[s.AuthIndex] = s
+	}
 	for _, authIndex := range []string{"idx-cn-claim-auth", "idx-cn-depart-auth"} {
-		resp, err := authHost.AuthGet(context.Background(), authIndex)
-		if err != nil {
-			t.Fatalf("AuthGet %s: %v", authIndex, err)
-		}
-		parsed, handled, err := authstore.Parse(resp.JSON, region.ProviderCN)
-		if err != nil || !handled {
-			t.Fatalf("Parse %s: handled=%v err=%v", authIndex, handled, err)
-		}
-		if parsed.ConsecutiveAuthFailures != 1 {
-			t.Fatalf("%s ConsecutiveAuthFailures=%d, want 1", authIndex, parsed.ConsecutiveAuthFailures)
+		if snapsByIdx[authIndex].ConsecutiveAuthFailures != 1 {
+			t.Fatalf("%s snapshot ConsecutiveAuthFailures=%d, want 1", authIndex, snapsByIdx[authIndex].ConsecutiveAuthFailures)
 		}
 	}
 }
@@ -2635,16 +2679,18 @@ func TestTravelAdoptionAuthFailureSurfacesStatus(t *testing.T) {
 		t.Fatalf("TriggerNow(travel) error: %v", err)
 	}
 	res := indexResultsByKey(rec.Results)["workbuddy-cn:uid-cn-travel-adopt-auth"]
-	if res.Status != "auth_failed" {
-		t.Fatalf("status=%q, want auth_failed (travel adoption auth rejection must surface)", res.Status)
+	if res.Status != "auto_disabled" {
+		t.Fatalf("status=%q, want auto_disabled (confirmed 12153 session revocation must persist and auto-disable)", res.Status)
 	}
 	if res.Error == "" {
 		t.Fatalf("error empty, want upstream auth rejection detail")
 	}
-	resp, _ := authHost.AuthGet(context.Background(), "idx-cn-travel-adopt-auth")
-	parsed, _, _ := authstore.Parse(resp.JSON, region.ProviderCN)
-	if parsed.ConsecutiveAuthFailures != 1 {
-		t.Fatalf("ConsecutiveAuthFailures=%d, want 1", parsed.ConsecutiveAuthFailures)
+	if len(authHost.savedCalls()) != 1 {
+		t.Fatalf("confirmed 12153 must persist revocation via AuthSave, got %d saves", len(authHost.savedCalls()))
+	}
+	snaps := sched.Accounts(context.Background())
+	if len(snaps) != 1 || snaps[0].ConsecutiveAuthFailures != 1 || !snaps[0].SessionRevoked || !snaps[0].Disabled {
+		t.Fatalf("expected persisted ConsecutiveAuthFailures=1, SessionRevoked=true, Disabled=true, got %+v", snaps)
 	}
 }
 
@@ -2763,21 +2809,11 @@ func TestExperimentalClaim400FallsBackToWebDomain(t *testing.T) {
 		t.Fatalf("TriggerNow(experimental) error: %v", err)
 	}
 	res := indexResultsByKey(rec.Results)["workbuddy-cn:uid-cn-exp-web"]
-	if got, _ := res.Details["growth_claimed"].(int); got != 1 {
-		t.Fatalf("growth_claimed=%v want 1 via web fallback", res.Details["growth_claimed"])
+	if got, _ := res.Details["growth_claimed"].(int); got != 0 {
+		t.Fatalf("growth_claimed=%v want 0 (HTTP 400 must skip without web UA fallback)", res.Details["growth_claimed"])
 	}
-	if webReq == nil {
-		t.Fatal("expected web fallback claim request")
-	}
-	h := webReq.Headers
-	if h.Get("Origin") != "https://www.workbuddy.cn" ||
-		h.Get("Referer") != "https://www.workbuddy.cn/profile/growth-center" ||
-		h.Get("x-client-platform") != "web" ||
-		h.Get("X-Domain") != "https://www.workbuddy.cn" ||
-		h.Get("X-User-Id") != "uid-cn-exp-web" ||
-		h.Get("Authorization") != "Bearer cn-secret-access-uid-cn-exp-web" ||
-		h.Get("Content-Type") != "application/json" {
-		t.Fatalf("unexpected web claim headers: %v", h)
+	if webReq != nil {
+		t.Fatalf("unexpected web fallback claim request on HTTP 400: %+v", webReq)
 	}
 }
 
@@ -3581,7 +3617,7 @@ func TestTriggerAccountTaskSingleAccountCheckinAndErrors(t *testing.T) {
 		handler: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 			if req.Headers.Get("X-User-Id") == "uid-gl-one" {
 				glHits.Add(1)
-				return pluginapi.HTTPResponse{StatusCode: 500}, nil
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"msg":"ok"}`)}, nil
 			}
 			cnHits.Add(1)
 			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"msg":"ok"}`)}, nil
@@ -3611,19 +3647,19 @@ func TestTriggerAccountTaskSingleAccountCheckinAndErrors(t *testing.T) {
 		t.Fatalf("CN checkin hits = %d, want 1", cnHits.Load())
 	}
 
-	// Global single-account checkin: skipped_global, no checkin HTTP call.
+	// Global single-account checkin: performs daily check-in and omits CN growth.
 	recGl, err := sched.TriggerAccountTask(context.Background(), "idx-gl-one", TaskCheckin)
 	if err != nil {
 		t.Fatalf("TriggerAccountTask(global checkin): %v", err)
 	}
-	if len(recGl.Results) != 1 || recGl.Results[0].Status != "skipped_global" {
+	if len(recGl.Results) != 1 || recGl.Results[0].Status != "checked_in" {
 		t.Fatalf("unexpected global result: %+v", recGl.Results)
 	}
-	if recGl.Skipped != 1 || recGl.Succeeded != 0 {
+	if recGl.Skipped != 0 || recGl.Succeeded != 1 {
 		t.Fatalf("unexpected global counters: ok=%d skip=%d fail=%d", recGl.Succeeded, recGl.Skipped, recGl.Failed)
 	}
-	if glHits.Load() != 0 {
-		t.Fatalf("Global checkin HTTP hits = %d, want 0", glHits.Load())
+	if glHits.Load() != 1 {
+		t.Fatalf("Global checkin HTTP hits = %d, want 1", glHits.Load())
 	}
 
 	// Growth is populated for CN (checked_in_date) and omitted for Global.
@@ -4259,6 +4295,7 @@ func TestProactiveRefreshForActivityTravelExperimental(t *testing.T) {
 				},
 			}
 			cfg := config.Default()
+			cfg.ProactiveRefreshEnabled = true
 			cfg.ExperimentalActivityTasksEnabled = true
 			cfg.ActivityReportCount = 1
 			cfg.AccountDelayMinSeconds = 0
@@ -4310,6 +4347,7 @@ func TestProactiveRefreshForActivityTravelExperimental(t *testing.T) {
 				},
 			}
 			cfg := config.Default()
+			cfg.ProactiveRefreshEnabled = true
 			cfg.ExperimentalActivityTasksEnabled = true
 			cfg.ActivityReportCount = 1
 			cfg.AccountDelayMinSeconds = 0

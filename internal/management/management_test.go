@@ -44,6 +44,8 @@ type fakeBackend struct {
 	growthRefreshAuth  string
 	growthRefreshErr   error
 	growthRefreshAcct  *AccountView
+
+	breakerResetCalls int
 }
 
 func (f *fakeBackend) Status(context.Context) StatusView { return f.status }
@@ -139,6 +141,13 @@ func (f *fakeBackend) RefreshAccountGrowth(_ context.Context, authIndex string) 
 		}
 	}
 	return AccountView{}, ErrAccountNotFound
+}
+
+func (f *fakeBackend) ResetCNBreaker(_ context.Context) CNBreakerStatusView {
+	f.breakerResetCalls++
+	closed := CNBreakerStatusView{Open: false, TriggeredAccounts: 0, RemainingSeconds: 0}
+	f.status.CNRevocationBreaker = &closed
+	return closed
 }
 
 func intPtr(v int) *int { return &v }
@@ -260,19 +269,21 @@ func TestRegisterManagementCustomPluginID(t *testing.T) {
 	}
 
 	wantRoutes := map[string]bool{
-		"GET /workbuddy-custom/status":                           false,
-		"GET /workbuddy-custom/accounts":                         false,
-		"GET /workbuddy-custom/history":                          false,
-		"POST /workbuddy-custom/tasks/checkin":                   false,
-		"POST /workbuddy-custom/tasks/keepalive":                 false,
-		"POST /workbuddy-custom/tasks/activity":                  false,
-		"POST /workbuddy-custom/tasks/travel":                    false,
-		"POST /workbuddy-custom/tasks/experimental":              false,
-		"GET /workbuddy-custom/account/snapshot":                 false,
-		"POST /workbuddy-custom/account/skip-tasks":              false,
-		"POST /workbuddy-custom/account/task":                    false,
-		"POST /workbuddy-custom/account/growth/refresh":          false,
-		"GET /v0/management/cpamp-ext/workbuddy-custom/manifest": false,
+		"GET /workbuddy-custom/status":                               false,
+		"GET /workbuddy-custom/accounts":                             false,
+		"GET /workbuddy-custom/history":                              false,
+		"POST /workbuddy-custom/tasks/checkin":                       false,
+		"POST /workbuddy-custom/tasks/keepalive":                     false,
+		"POST /workbuddy-custom/tasks/activity":                      false,
+		"POST /workbuddy-custom/tasks/travel":                        false,
+		"POST /workbuddy-custom/tasks/experimental":                  false,
+		"GET /workbuddy-custom/account/snapshot":                     false,
+		"POST /workbuddy-custom/account/skip-tasks":                  false,
+		"POST /workbuddy-custom/account/task":                        false,
+		"POST /workbuddy-custom/account/growth/refresh":              false,
+		"POST /workbuddy-custom/breaker/reset":                       false,
+		"POST /v0/management/plugins/workbuddy-custom/breaker/reset": false,
+		"GET /v0/management/cpamp-ext/workbuddy-custom/manifest":     false,
 	}
 	if len(resp.Routes) != len(wantRoutes) {
 		t.Fatalf("Routes count = %d, want %d", len(resp.Routes), len(wantRoutes))
@@ -1756,5 +1767,83 @@ func TestAccountTabResourcePage(t *testing.T) {
 	nilResp := handle(t, New(nil), http.MethodGet, "/v0/resource/plugins/cpamp-workbuddy/account-tab.html", nil)
 	if nilResp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("nil-backend account tab status = %d, want 503; body=%s", nilResp.StatusCode, nilResp.Body)
+	}
+}
+
+func TestHandleManagementCNBreakerStatusAndResetRoutes(t *testing.T) {
+	h, backend := newTestHandler()
+	registerCustom(t, h)
+
+	openedAt := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	resumeAt := openedAt.Add(30 * time.Minute)
+	backend.status.CNRevocationBreaker = &CNBreakerStatusView{
+		Open:              true,
+		TriggeredAccounts: 2,
+		OpenedAt:          &openedAt,
+		ResumeAt:          &resumeAt,
+		RemainingSeconds:  1200,
+	}
+
+	// GET /status exposes the full breaker snapshot.
+	statusResp := handle(t, h, http.MethodGet, "/v0/management/workbuddy-custom/status", nil)
+	if statusResp.StatusCode != http.StatusOK {
+		t.Fatalf("status HTTP = %d, want 200", statusResp.StatusCode)
+	}
+	var statusPayload map[string]any
+	if err := json.Unmarshal(statusResp.Body, &statusPayload); err != nil {
+		t.Fatalf("decode status json: %v", err)
+	}
+	br, ok := statusPayload["cn_revocation_breaker"].(map[string]any)
+	if !ok {
+		t.Fatalf("status missing cn_revocation_breaker: %s", string(statusResp.Body))
+	}
+	if br["open"] != true || br["triggered_accounts"] != float64(2) || br["remaining_seconds"] != float64(1200) ||
+		br["opened_at"] == "" || br["resume_at"] == "" {
+		t.Fatalf("unexpected cn_revocation_breaker payload: %+v", br)
+	}
+
+	// Both CPA v8 scoped (/v0/management/plugins/<id>/breaker/reset) and
+	// standard (/v0/management/<id>/breaker/reset) routes reset the breaker.
+	for _, resetPath := range []string{
+		"/v0/management/plugins/workbuddy-custom/breaker/reset",
+		"/v0/management/plugins/cpamp-workbuddy/breaker/reset",
+		"/v0/management/workbuddy-custom/breaker/reset",
+	} {
+		// Non-POST returns 405.
+		getResp := handle(t, h, http.MethodGet, resetPath, nil)
+		if getResp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("GET %s status = %d, want 405", resetPath, getResp.StatusCode)
+		}
+
+		// POST resets and returns closed snapshot.
+		postResp := handle(t, h, http.MethodPost, resetPath, nil)
+		if postResp.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s status = %d, want 200; body=%s", resetPath, postResp.StatusCode, postResp.Body)
+		}
+		var out struct {
+			OK                  bool                `json:"ok"`
+			CNRevocationBreaker CNBreakerStatusView `json:"cn_revocation_breaker"`
+		}
+		if err := json.Unmarshal(postResp.Body, &out); err != nil {
+			t.Fatalf("decode reset response: %v", err)
+		}
+		if !out.OK || out.CNRevocationBreaker.Open || out.CNRevocationBreaker.TriggeredAccounts != 0 || out.CNRevocationBreaker.RemainingSeconds != 0 {
+			t.Fatalf("POST %s unexpected body: %+v", resetPath, out)
+		}
+	}
+	if backend.breakerResetCalls != 3 {
+		t.Fatalf("breakerResetCalls = %d, want 3", backend.breakerResetCalls)
+	}
+
+	// Unknown plugin ID or unknown scoped sub-path returns 404.
+	if resp := handle(t, h, http.MethodPost, "/v0/management/plugins/other-plugin/breaker/reset", nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("other plugin reset status = %d, want 404", resp.StatusCode)
+	}
+	if resp := handle(t, h, http.MethodPost, "/v0/management/plugins/workbuddy-custom/unknown", nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown scoped route status = %d, want 404", resp.StatusCode)
+	}
+	// Nil backend returns 503.
+	if resp := handle(t, New(nil), http.MethodPost, "/v0/management/plugins/cpamp-workbuddy/breaker/reset", nil); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("nil backend reset status = %d, want 503", resp.StatusCode)
 	}
 }

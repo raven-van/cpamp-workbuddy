@@ -2,15 +2,20 @@ package executor
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+
+	"github.com/raven-van/cpamp-workbuddy/internal/authstore"
 )
 
 // shanghai is Asia/Shanghai (UTC+8) without requiring tzdata on the host.
@@ -39,6 +44,11 @@ var nowFn = time.Now
 
 // maxRetryAfterSeconds bounds upstream retry hints (24h).
 const maxRetryAfterSeconds = 24 * 60 * 60
+
+// ErrorCodeTerminalUnauthorized matches CPA v8.1.41 ErrorCodeTerminalUnauthorized
+// for confirmed session revocations where retrying or refreshing the dead session
+// is futile.
+const ErrorCodeTerminalUnauthorized = "terminal_unauthorized"
 
 // errorEnvelope is the optional `{code, msg, data}` upstream envelope shape.
 type errorEnvelope struct {
@@ -180,6 +190,16 @@ func businessCode(raw string) string {
 	return c
 }
 
+// parseStrictJSONCode delegates to authstore.ParseStrictJSONCode and reports
+// only non-zero exact integer business codes for executor error classification.
+func parseStrictJSONCode(raw []byte) (int, bool) {
+	n, ok := authstore.ParseStrictJSONCode(raw)
+	if !ok || n == 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 func collectMessages(obj map[string]any) string {
 	var parts []string
 	add := func(v any) {
@@ -254,7 +274,12 @@ func ClassifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 
 func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*pluginabi.Error, bool) {
 	body := parseErrorBody(rawBody)
-	status = normalizeStatus(status, body)
+	strictCode, hasStrictCode := parseStrictJSONCode(rawBody)
+	strictCodeStr := ""
+	if hasStrictCode {
+		strictCodeStr = strconv.Itoa(strictCode)
+	}
+	status = normalizeStatus(status, body, strictCode, hasStrictCode)
 	msg := strings.TrimSpace(body.messageText)
 	if msg == "" {
 		msg = fmt.Sprintf("upstream returned HTTP %d", status)
@@ -263,6 +288,67 @@ func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 	lowerMsg := strings.ToLower(msg)
 	lowerRaw := strings.ToLower(string(rawBody))
 
+	// HTTP 401 strict whitelist boundary:
+	// Only exact structured JSON integer business codes 11128 / 14018 / 6004 keep
+	// their specific classification/retry/fallback semantics, and EVERY 401 ABI
+	// error emits a fixed secret-free message (never raw body or free-form msg).
+	// Loose businessCode (digit-stripping, float truncation, regex extraction) is
+	// NEVER passed into the 401 whitelist or ClassifyAuth401.
+	if status == http.StatusUnauthorized {
+		if hasStrictCode {
+			switch strictCode {
+			case 11128:
+				return &pluginabi.Error{
+					Code:       "channel_check_failed",
+					Message:    "workbuddy channel verification failed (code 11128)",
+					HTTPStatus: http.StatusBadGateway,
+					Retryable:  true,
+				}, true
+			case 14018:
+				return &pluginabi.Error{
+					Code:              pluginabi.ErrorCodeCredentialQuota,
+					Message:           "workbuddy credential quota exhausted (code 14018)",
+					HTTPStatus:        http.StatusTooManyRequests,
+					CredentialScoped:  true,
+					Retryable:         true,
+					RetryAfterSeconds: parseRetryAfter(headers, msg, rawBody),
+				}, false
+			case 6004:
+				return &pluginabi.Error{
+					Code:              pluginabi.ErrorCodeTransientRateLimit,
+					Message:           "workbuddy upstream rate limited (code 6004)",
+					HTTPStatus:        http.StatusTooManyRequests,
+					CredentialScoped:  false,
+					Retryable:         true,
+					RetryAfterSeconds: parseRetryAfter(headers, msg, rawBody),
+				}, false
+			}
+		}
+		cls := authstore.ClassifyAuth401(status, headers, rawBody, strictCodeStr)
+		switch cls.Kind {
+		case authstore.Auth401SessionRevoked:
+			return &pluginabi.Error{
+				Code:             ErrorCodeTerminalUnauthorized,
+				Message:          "workbuddy session revoked; re-login required",
+				HTTPStatus:       http.StatusUnauthorized,
+				CredentialScoped: true,
+			}, false
+		case authstore.Auth401GatewayHTML:
+			return &pluginabi.Error{
+				Code:             pluginabi.ErrorCodeRequestScoped,
+				Message:          "workbuddy upstream edge gateway rejected request",
+				HTTPStatus:       http.StatusUnauthorized,
+				CredentialScoped: false,
+			}, false
+		default: // authstore.Auth401TokenRejected
+			return &pluginabi.Error{
+				Code:             "authentication_error",
+				Message:          "workbuddy access token rejected",
+				HTTPStatus:       http.StatusUnauthorized,
+				CredentialScoped: true,
+			}, false
+		}
+	}
 	// 11102 / service info not found on 400/404 -> model not found (404).
 	if (code == "11102" || containsAny(lowerMsg, "service info not found") || containsAny(lowerRaw, "service info not found")) &&
 		(status == 400 || status == 404) {
@@ -347,14 +433,34 @@ func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 		}, false
 	}
 
-	// 401 / 12153 offline user session -> authentication error (credential-scoped).
-	if status == http.StatusUnauthorized || code == "12153" || containsAny(lowerMsg, "offline user session not found") || containsAny(lowerRaw, "offline user session not found") {
-		return &pluginabi.Error{
-			Code:             "authentication_error",
-			Message:          msg,
-			HTTPStatus:       http.StatusUnauthorized,
-			CredentialScoped: true,
-		}, false
+	// Non-401 (and < 500) 12153 / explicit session-revoked auth classification.
+	// Fixed secret-free ABI messages: never copy raw upstream bodies or WWW-Authenticate headers.
+	if status < http.StatusInternalServerError {
+		if cls := authstore.ClassifyAuth401(status, headers, rawBody, strictCodeStr); cls.Kind != authstore.Auth401None {
+			switch cls.Kind {
+			case authstore.Auth401SessionRevoked:
+				return &pluginabi.Error{
+					Code:             ErrorCodeTerminalUnauthorized,
+					Message:          "workbuddy session revoked; re-login required",
+					HTTPStatus:       http.StatusUnauthorized,
+					CredentialScoped: true,
+				}, false
+			case authstore.Auth401GatewayHTML:
+				return &pluginabi.Error{
+					Code:             pluginabi.ErrorCodeRequestScoped,
+					Message:          "workbuddy upstream edge gateway rejected request",
+					HTTPStatus:       http.StatusUnauthorized,
+					CredentialScoped: false,
+				}, false
+			default: // authstore.Auth401TokenRejected
+				return &pluginabi.Error{
+					Code:             "authentication_error",
+					Message:          "workbuddy access token rejected",
+					HTTPStatus:       http.StatusUnauthorized,
+					CredentialScoped: true,
+				}, false
+			}
+		}
 	}
 
 	// Request-scoped 400 conditions.
@@ -420,11 +526,15 @@ func classifyHTTPError(status int, headers http.Header, rawBody []byte) (*plugin
 	}, false
 }
 
-func normalizeStatus(status int, body parsedBody) int {
+func normalizeStatus(status int, body parsedBody, strictCode int, hasStrictCode bool) int {
 	if status > 0 && !(status >= 200 && status < 300) {
 		return status
 	}
 	// Some upstreams deliver business errors on HTTP 200; infer a status from code.
+	// 12153 (session revoked) requires a strict exact-integer JSON business code.
+	if hasStrictCode && strictCode == 12153 {
+		return http.StatusUnauthorized
+	}
 	switch body.codeText {
 	case "11102":
 		return http.StatusNotFound
@@ -432,8 +542,6 @@ func normalizeStatus(status int, body parsedBody) int {
 		return http.StatusNotFound
 	case "14018", "6020", "6004":
 		return http.StatusTooManyRequests
-	case "12153":
-		return http.StatusUnauthorized
 	case "11140":
 		return http.StatusForbidden
 	case "11115", "11135", "11148", "11151", "11133", "11101":
@@ -684,5 +792,41 @@ func StreamTruncatedError(msg string) *pluginabi.Error {
 		Code:       pluginabi.ErrorCodeStreamTruncated,
 		Message:    msg,
 		HTTPStatus: http.StatusBadGateway,
+	}
+}
+
+// isLargePayloadResetError reports whether a pre-response transport error
+// indicates an upstream TCP RST, broken pipe, unexpected EOF, or plain EOF
+// commonly triggered by edge gateway body limits. Used strictly on pre-response
+// transport errors (never mid-stream).
+func isLargePayloadResetError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	trimmed := strings.TrimSpace(err.Error())
+	if trimmed == "EOF" || strings.HasSuffix(trimmed, ": EOF") {
+		return true
+	}
+	low := strings.ToLower(trimmed)
+	return strings.Contains(low, "connection reset by peer") ||
+		strings.Contains(low, "econnreset") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "unexpected eof")
+}
+
+// LargePayloadResetError builds a 413 request-scoped error returned when a large
+// request payload triggers an upstream edge connection reset on a healthy session.
+func LargePayloadResetError() *pluginabi.Error {
+	return &pluginabi.Error{
+		Code:             pluginabi.ErrorCodeRequestScoped,
+		HTTPStatus:       http.StatusRequestEntityTooLarge,
+		Message:          "request payload exceeded upstream gateway limit (connection reset)",
+		CredentialScoped: false,
 	}
 }

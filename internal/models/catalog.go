@@ -82,7 +82,19 @@ type discoverResult struct {
 	authErr bool
 }
 
-// Catalog discovers and serves WorkBuddy models strictly partitioned by region.
+type catalogCacheKey struct {
+	reg       region.Region
+	cnProfile string
+}
+
+func makeCatalogKey(reg region.Region, cnProfile string) catalogCacheKey {
+	if reg != region.RegionCN {
+		return catalogCacheKey{reg: reg}
+	}
+	return catalogCacheKey{reg: reg, cnProfile: region.NormalizeCNProfile(cnProfile)}
+}
+
+// Catalog discovers and serves WorkBuddy models strictly partitioned by region and CN profile.
 type Catalog struct {
 	httpClient hostclient.HTTPClient
 	logger     hostclient.Logger
@@ -90,8 +102,8 @@ type Catalog struct {
 
 	mu       sync.Mutex
 	clock    func() time.Time
-	cache    map[region.Region]cachedCatalog
-	inflight map[region.Region]*catalogCall
+	cache    map[catalogCacheKey]cachedCatalog
+	inflight map[catalogCacheKey]*catalogCall
 }
 
 // New constructs a Catalog. cfgFn may be nil (treated as config.Default()).
@@ -104,8 +116,8 @@ func New(httpClient hostclient.HTTPClient, logger hostclient.Logger, cfgFn func(
 		logger:     logger,
 		cfgFn:      cfgFn,
 		clock:      time.Now,
-		cache:      make(map[region.Region]cachedCatalog),
-		inflight:   make(map[region.Region]*catalogCall),
+		cache:      make(map[catalogCacheKey]cachedCatalog),
+		inflight:   make(map[catalogCacheKey]*catalogCall),
 	}
 }
 
@@ -233,9 +245,11 @@ func credentialRegion(typeVal, realm, regionVal, provider, domain string) (regio
 // being overwritten; static fallback happens only when no successful dynamic
 // discovery has ever been cached.
 func (c *Catalog) fetchRegion(ctx context.Context, reg region.Region, cfg config.Config, storageJSON []byte) ([]remoteModel, bool) {
+	acct := accountContextFromStorage(reg, storageJSON)
+	key := makeCatalogKey(reg, acct.CNProfile)
 	now := c.now()
 	c.mu.Lock()
-	cached, exists := c.cache[reg]
+	cached, exists := c.cache[key]
 	if exists {
 		ttl := cacheFailureTTL
 		if cached.ok {
@@ -251,25 +265,25 @@ func (c *Catalog) fetchRegion(ctx context.Context, reg region.Region, cfg config
 		}
 	}
 	if c.inflight == nil {
-		c.inflight = make(map[region.Region]*catalogCall)
+		c.inflight = make(map[catalogCacheKey]*catalogCall)
 	}
-	if call, ok := c.inflight[reg]; ok {
+	if call, ok := c.inflight[key]; ok {
 		c.mu.Unlock()
 		<-call.done
 		return call.models, call.ok
 	}
 	call := &catalogCall{done: make(chan struct{})}
-	c.inflight[reg] = call
+	c.inflight[key] = call
 	c.mu.Unlock()
 
-	res := c.discover(ctx, reg, cfg, storageJSON)
+	res := c.discover(ctx, reg, cfg, acct)
 	fetchedAt := c.now()
 
 	c.mu.Lock()
 	var staleModels []remoteModel
 	staleOK := false
 	var prevFetchedAt time.Time
-	if prev, ok := c.cache[reg]; ok && prev.ok {
+	if prev, ok := c.cache[key]; ok && prev.ok {
 		staleModels = prev.models
 		prevFetchedAt = prev.fetchedAt
 		staleOK = true
@@ -281,16 +295,16 @@ func (c *Catalog) fetchRegion(ctx context.Context, reg region.Region, cfg config
 			res.models, res.ok = staleModels, true
 		}
 	case res.ok:
-		c.cache[reg] = cachedCatalog{models: res.models, fetchedAt: fetchedAt, ok: true}
+		c.cache[key] = cachedCatalog{models: res.models, fetchedAt: fetchedAt, ok: true}
 	case staleOK:
 		// Keep last-known-good dynamic catalog; failedAt starts the 5m
 		// cooldown without resetting the success TTL for other regions/calls.
-		c.cache[reg] = cachedCatalog{models: staleModels, fetchedAt: prevFetchedAt, ok: true, failedAt: fetchedAt}
+		c.cache[key] = cachedCatalog{models: staleModels, fetchedAt: prevFetchedAt, ok: true, failedAt: fetchedAt}
 		res.models, res.ok = staleModels, true
 	default:
-		c.cache[reg] = cachedCatalog{models: res.models, fetchedAt: fetchedAt, ok: false}
+		c.cache[key] = cachedCatalog{models: res.models, fetchedAt: fetchedAt, ok: false}
 	}
-	delete(c.inflight, reg)
+	delete(c.inflight, key)
 	call.models = res.models
 	call.ok = res.ok
 	close(call.done)
@@ -298,15 +312,16 @@ func (c *Catalog) fetchRegion(ctx context.Context, reg region.Region, cfg config
 	return res.models, res.ok
 }
 
-func (c *Catalog) discover(ctx context.Context, reg region.Region, cfg config.Config, storageJSON []byte) discoverResult {
+func (c *Catalog) discover(ctx context.Context, reg region.Region, cfg config.Config, acct region.AccountContext) discoverResult {
 	if c.httpClient == nil {
 		return discoverResult{}
 	}
-	ep := cfg.Endpoints(reg)
+	ep := cfg.EndpointsForProfile(reg, acct.CNProfile)
 	opts := cfg.HeaderOptions()
-	acct := accountContextFromStorage(storageJSON)
-	if strings.TrimSpace(acct.DeviceToken) == "" {
-		acct.DeviceToken = opts.DeviceToken
+	if reg != region.RegionCN || region.NormalizeCNProfile(acct.CNProfile) == region.CNProfileLegacy {
+		if strings.TrimSpace(acct.DeviceToken) == "" {
+			acct.DeviceToken = opts.DeviceToken
+		}
 	}
 
 	v3Models, _, v3AuthErr := c.fetchV3Config(ctx, reg, ep, opts, acct)
@@ -322,9 +337,12 @@ func (c *Catalog) discover(ctx context.Context, reg region.Region, cfg config.Co
 	return discoverResult{models: merged, ok: true}
 }
 
-func accountContextFromStorage(storageJSON []byte) region.AccountContext {
+func accountContextFromStorage(reg region.Region, storageJSON []byte) region.AccountContext {
 	raw := strings.TrimSpace(string(storageJSON))
 	if raw == "" {
+		if reg == region.RegionCN {
+			return region.AccountContext{CNProfile: region.CNProfileLegacy}
+		}
 		return region.AccountContext{}
 	}
 	var obj struct {
@@ -333,9 +351,22 @@ func accountContextFromStorage(storageJSON []byte) region.AccountContext {
 		EnterpriseID string `json:"enterprise_id"`
 		Domain       string `json:"domain"`
 		DeviceToken  string `json:"device_token"`
+		CNProfile    string `json:"cn_profile"`
+		CNProfileAlt string `json:"cnProfile"`
 	}
 	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		if reg == region.RegionCN {
+			return region.AccountContext{CNProfile: region.CNProfileLegacy}
+		}
 		return region.AccountContext{}
+	}
+	cnProfile := ""
+	if reg == region.RegionCN {
+		rawProfile := strings.TrimSpace(obj.CNProfile)
+		if rawProfile == "" {
+			rawProfile = strings.TrimSpace(obj.CNProfileAlt)
+		}
+		cnProfile = region.NormalizeCNProfile(rawProfile)
 	}
 	return region.AccountContext{
 		UID:          strings.TrimSpace(obj.UID),
@@ -343,6 +374,7 @@ func accountContextFromStorage(storageJSON []byte) region.AccountContext {
 		Domain:       strings.TrimSpace(obj.Domain),
 		AccessToken:  strings.TrimSpace(obj.AccessToken),
 		DeviceToken:  strings.TrimSpace(obj.DeviceToken),
+		CNProfile:    cnProfile,
 	}
 }
 
@@ -367,8 +399,25 @@ func (c *Catalog) fetchV3Config(ctx context.Context, reg region.Region, ep regio
 		authErr := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
 		return nil, false, authErr
 	}
-	parsed := parseV3Config(resp.Body)
+	parsed, parseErr := parseV3Config(resp.Body)
+	if parseErr != nil {
+		c.logf(ctx, "warn", "workbuddy v3 config decode failed", map[string]any{
+			"region":   reg,
+			"url":      url,
+			"status":   resp.StatusCode,
+			"body_len": len(resp.Body),
+			"error":    parseErr.Error(),
+		})
+		return nil, false, false
+	}
 	if len(parsed) == 0 {
+		c.logf(ctx, "warn", "workbuddy v3 config parsed zero models", map[string]any{
+			"region":   reg,
+			"url":      url,
+			"status":   resp.StatusCode,
+			"body_len": len(resp.Body),
+			"error":    "empty model list",
+		})
 		return nil, false, false
 	}
 	return parsed, true, false
@@ -378,28 +427,7 @@ func (c *Catalog) fetchEnterpriseModels(ctx context.Context, reg region.Region, 
 	authErr := false
 	for _, path := range region.EnterpriseModelPaths(reg) {
 		url := ep.ChatBase + path
-		headers := region.CommonHeaders(reg, ep, opts, acct)
-		if tok := strings.TrimSpace(acct.AccessToken); tok != "" {
-			headers.Set("Authorization", "Bearer "+tok)
-		}
-		if uid := strings.TrimSpace(acct.UID); uid != "" {
-			headers.Set("X-User-Id", uid)
-		}
-		if reg == region.RegionGlobal {
-			headers.Set("X-No-Enterprise-Id", "1")
-			headers.Set("X-Domain", "www.workbuddy.ai")
-		} else {
-			if ent := strings.TrimSpace(acct.EnterpriseID); ent != "" {
-				headers.Set("X-Enterprise-Id", ent)
-			} else {
-				headers.Set("X-No-Enterprise-Id", "1")
-			}
-			if dom := strings.TrimSpace(acct.Domain); dom != "" {
-				headers.Set("X-Domain", dom)
-			} else {
-				headers.Set("X-No-Department-Info", "1")
-			}
-		}
+		headers := region.CatalogHeaders(reg, ep, opts, acct)
 		resp, err := c.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
 			Method:  http.MethodGet,
 			URL:     url,
@@ -415,10 +443,28 @@ func (c *Catalog) fetchEnterpriseModels(ctx context.Context, reg region.Region, 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			continue
 		}
-		parsed := parseEnterpriseModels(reg, resp.Body)
-		if len(parsed) > 0 {
-			return parsed, false
+		parsed, parseErr := parseEnterpriseModels(reg, resp.Body)
+		if parseErr != nil {
+			c.logf(ctx, "warn", "workbuddy enterprise models decode failed", map[string]any{
+				"region":   reg,
+				"url":      url,
+				"status":   resp.StatusCode,
+				"body_len": len(resp.Body),
+				"error":    parseErr.Error(),
+			})
+			continue
 		}
+		if len(parsed) == 0 {
+			c.logf(ctx, "warn", "workbuddy enterprise models parsed zero models", map[string]any{
+				"region":   reg,
+				"url":      url,
+				"status":   resp.StatusCode,
+				"body_len": len(resp.Body),
+				"error":    "empty model list",
+			})
+			continue
+		}
+		return parsed, false
 	}
 	return nil, authErr
 }
@@ -433,52 +479,287 @@ func (c *Catalog) logf(ctx context.Context, level, message string, fields map[st
 // Upstream payload parsing
 // ---------------------------------------------------------------------------
 
+// flexReasoning decodes upstream `reasoning` fields that may be either a JSON
+// boolean or a JSON object describing reasoning capabilities and efforts.
+// Unknown object fields and unexpected JSON types are ignored gracefully so
+// /v3/config decoding never fails on upstream schema additions.
+type flexReasoning struct {
+	Supported          bool
+	DefaultEffort      string
+	SupportedEfforts   []string
+	CanDisableThinking *bool
+}
+
+func (r *flexReasoning) UnmarshalJSON(data []byte) error {
+	*r = flexReasoning{}
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	if trimmed == "true" || trimmed == "false" {
+		var b bool
+		if err := json.Unmarshal(data, &b); err == nil {
+			r.Supported = b
+		}
+		return nil
+	}
+	if trimmed[0] != '{' {
+		// Gracefully ignore non-bool, non-object shapes.
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil
+	}
+	var explicitSupported *bool
+	var explicitEnabled *bool
+	var defaultEffort, defaultEffortSnake, defaultPlain, effortPlain string
+	var efforts []string
+
+	decodeBool := func(b json.RawMessage) (bool, bool) {
+		var v bool
+		if err := json.Unmarshal(b, &v); err == nil {
+			return v, true
+		}
+		return false, false
+	}
+	decodeString := func(b json.RawMessage) string {
+		var s string
+		if err := json.Unmarshal(b, &s); err == nil {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+	decodeStringSlice := func(b json.RawMessage) []string {
+		var list []string
+		if err := json.Unmarshal(b, &list); err == nil {
+			return list
+		}
+		return nil
+	}
+
+	for k, v := range raw {
+		switch k {
+		case "supported":
+			if b, ok := decodeBool(v); ok {
+				explicitSupported = &b
+			}
+		case "enabled":
+			if b, ok := decodeBool(v); ok {
+				explicitEnabled = &b
+			}
+		case "defaultEffort":
+			defaultEffort = decodeString(v)
+		case "default_effort":
+			defaultEffortSnake = decodeString(v)
+		case "default":
+			defaultPlain = decodeString(v)
+		case "effort":
+			effortPlain = decodeString(v)
+		case "supportedEfforts", "supported_efforts", "efforts", "levels":
+			if list := decodeStringSlice(v); len(list) > 0 {
+				efforts = append(efforts, list...)
+			}
+		case "canDisableThinking", "can_disable_thinking":
+			if b, ok := decodeBool(v); ok {
+				r.CanDisableThinking = &b
+			}
+		}
+	}
+
+	r.DefaultEffort = firstNonEmpty(defaultEffort, defaultEffortSnake, defaultPlain, effortPlain)
+	r.SupportedEfforts = normalizeEfforts(efforts)
+
+	switch {
+	case explicitSupported != nil:
+		r.Supported = *explicitSupported
+	case explicitEnabled != nil:
+		r.Supported = *explicitEnabled
+	case len(r.SupportedEfforts) > 0 || r.DefaultEffort != "" || r.CanDisableThinking != nil:
+		r.Supported = true
+	}
+	return nil
+}
+
+// flexContextWindow decodes upstream `contextWindow` fields that may be either
+// a JSON number or an object `{defaultLength, supportedLengths}` where the
+// maximum positive value in supportedLengths wins over defaultLength.
+type flexContextWindow struct {
+	Value int64
+}
+
+func (w *flexContextWindow) UnmarshalJSON(data []byte) error {
+	*w = flexContextWindow{}
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	if trimmed[0] == '{' {
+		var obj struct {
+			DefaultLength         int64   `json:"defaultLength"`
+			DefaultLengthSnake    int64   `json:"default_length"`
+			SupportedLengths      []int64 `json:"supportedLengths"`
+			SupportedLengthsSnake []int64 `json:"supported_lengths"`
+		}
+		if err := json.Unmarshal(data, &obj); err != nil {
+			return nil
+		}
+		var maxLen int64
+		for _, n := range obj.SupportedLengths {
+			if n > maxLen {
+				maxLen = n
+			}
+		}
+		for _, n := range obj.SupportedLengthsSnake {
+			if n > maxLen {
+				maxLen = n
+			}
+		}
+		if maxLen > 0 {
+			w.Value = maxLen
+			return nil
+		}
+		w.Value = firstPositiveInt64(obj.DefaultLength, obj.DefaultLengthSnake)
+		return nil
+	}
+	var n int64
+	if err := json.Unmarshal(data, &n); err == nil && n > 0 {
+		w.Value = n
+		return nil
+	}
+	var f float64
+	if err := json.Unmarshal(data, &f); err == nil && f > 0 {
+		w.Value = int64(f)
+	}
+	return nil
+}
+
 type rawUpstreamModel struct {
-	ID                string   `json:"id"`
-	Name              string   `json:"name"`
-	Model             string   `json:"model"`
-	Disabled          bool     `json:"disabled"`
-	ContextLength     int64    `json:"context_length"`
-	MaxOutputTokens   int64    `json:"max_output_tokens"`
-	MaxTokens         int64    `json:"max_tokens"`
-	MaxCompletion     int64    `json:"max_completion_tokens"`
-	SupportedEfforts  []string `json:"supported_reasoning_efforts"`
-	Efforts           []string `json:"reasoning_efforts"`
-	EffortLevels      []string `json:"reasoning_effort_levels"`
-	DefaultEffort     string   `json:"default_reasoning_effort"`
-	SupportsReasoning bool     `json:"supports_reasoning"`
-	Reasoning         bool     `json:"reasoning"`
-	Tags              []string `json:"tags"`
-	Categories        []string `json:"categories"`
-	Modalities        []string `json:"input_modalities"`
-	InputModalities   []string `json:"supported_input_modalities"`
+	ID                     string            `json:"id"`
+	ModelID                string            `json:"modelId"`
+	Name                   string            `json:"name"`
+	Model                  string            `json:"model"`
+	Disabled               bool              `json:"disabled"`
+	ContextLength          int64             `json:"context_length"`
+	ContextWindow          flexContextWindow `json:"contextWindow"`
+	ContextWindowSnake     flexContextWindow `json:"context_window"`
+	MaxInputTokens         int64             `json:"maxInputTokens"`
+	MaxInputTokensSnake    int64             `json:"max_input_tokens"`
+	MaxOutputTokens        int64             `json:"max_output_tokens"`
+	MaxOutputTokensCamel   int64             `json:"maxOutputTokens"`
+	MaxTokens              int64             `json:"max_tokens"`
+	MaxCompletion          int64             `json:"max_completion_tokens"`
+	SupportedEfforts       []string          `json:"supported_reasoning_efforts"`
+	SupportedEffortsCamel  []string          `json:"supportedReasoningEfforts"`
+	Efforts                []string          `json:"reasoning_efforts"`
+	EffortLevels           []string          `json:"reasoning_effort_levels"`
+	DefaultEffort          string            `json:"default_reasoning_effort"`
+	DefaultEffortCamel     string            `json:"defaultReasoningEffort"`
+	SupportsReasoning      bool              `json:"supports_reasoning"`
+	SupportsReasoningCamel bool              `json:"supportsReasoning"`
+	Reasoning              flexReasoning     `json:"reasoning"`
+	SupportsImages         bool              `json:"supportsImages"`
+	SupportsImagesSnake    bool              `json:"supports_images"`
+	Tags                   []string          `json:"tags"`
+	Categories             []string          `json:"categories"`
+	Modalities             []string          `json:"input_modalities"`
+	InputModalities        []string          `json:"supported_input_modalities"`
+	InputModalitiesCamel   []string          `json:"inputModalities"`
 }
 
 type rawV3Config struct {
-	Models []rawUpstreamModel `json:"models"`
-	Data   struct {
-		Models []rawUpstreamModel `json:"models"`
+	Models                []rawUpstreamModel `json:"models"`
+	ProductFeaturesConfig json.RawMessage    `json:"productFeaturesConfig"`
+	Data                  struct {
+		Models                []rawUpstreamModel `json:"models"`
+		ProductFeaturesConfig json.RawMessage    `json:"productFeaturesConfig"`
 	} `json:"data"`
 }
 
-func parseV3Config(body []byte) []remoteModel {
+func extractProductFeaturesModelIDs(raw json.RawMessage) []string {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return nil
+	}
+	var ids []string
+	if bannerRaw, ok := root["ModelTrialBanner"]; ok && len(bannerRaw) > 0 {
+		var bannerCfg struct {
+			Banners []struct {
+				ModelID string `json:"modelId"`
+			} `json:"banners"`
+		}
+		if err := json.Unmarshal(bannerRaw, &bannerCfg); err == nil {
+			for _, b := range bannerCfg.Banners {
+				if id := strings.TrimSpace(b.ModelID); id != "" {
+					ids = append(ids, id)
+				}
+			}
+		}
+	}
+	if capRaw, ok := root["ModelRateLimitCap"]; ok && len(capRaw) > 0 {
+		var capCfg struct {
+			Lines []struct {
+				PaidID string `json:"paidId"`
+			} `json:"lines"`
+		}
+		if err := json.Unmarshal(capRaw, &capCfg); err == nil {
+			for _, line := range capCfg.Lines {
+				if id := strings.TrimSpace(line.PaidID); id != "" {
+					ids = append(ids, id)
+				}
+			}
+		}
+	}
+	return ids
+}
+
+func parseV3Config(body []byte) ([]remoteModel, error) {
 	var cfg rawV3Config
 	if err := json.Unmarshal(body, &cfg); err != nil {
-		return nil
+		return nil, err
 	}
 	raw := cfg.Models
 	if len(raw) == 0 {
 		raw = cfg.Data.Models
 	}
-	out := make([]remoteModel, 0, len(raw))
+	disabledIDs := make(map[string]struct{})
+	primary := make([]remoteModel, 0, len(raw))
 	for _, item := range raw {
+		if item.Disabled {
+			if id := strings.ToLower(strings.TrimSpace(firstNonEmpty(item.ID, item.ModelID, item.Model, item.Name))); id != "" {
+				disabledIDs[id] = struct{}{}
+			}
+			continue
+		}
 		m, ok := toRemoteModel(item)
 		if !ok {
 			continue
 		}
-		out = append(out, m)
+		primary = append(primary, m)
 	}
-	return out
+	pfcRaw := cfg.Data.ProductFeaturesConfig
+	if len(strings.TrimSpace(string(pfcRaw))) == 0 {
+		pfcRaw = cfg.ProductFeaturesConfig
+	}
+	extraIDs := extractProductFeaturesModelIDs(pfcRaw)
+	if len(extraIDs) == 0 {
+		return primary, nil
+	}
+	extras := make([]remoteModel, 0, len(extraIDs))
+	for _, id := range extraIDs {
+		if _, disabled := disabledIDs[strings.ToLower(strings.TrimSpace(id))]; disabled {
+			continue
+		}
+		m := remoteModel{
+			ID:         id,
+			InputImage: knownInputImage(id),
+		}
+		extras = append(extras, m)
+	}
+	return mergeRemoteModels(primary, extras), nil
 }
 
 type rawEnterpriseModels struct {
@@ -492,10 +773,10 @@ type rawEnterpriseModels struct {
 	Models []rawUpstreamModel `json:"models"`
 }
 
-func parseEnterpriseModels(reg region.Region, body []byte) []remoteModel {
+func parseEnterpriseModels(reg region.Region, body []byte) ([]remoteModel, error) {
 	var payload rawEnterpriseModels
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil
+		return nil, err
 	}
 	out := make([]remoteModel, 0)
 	if reg == region.RegionCN {
@@ -515,9 +796,9 @@ func parseEnterpriseModels(reg region.Region, body []byte) []remoteModel {
 			break
 		}
 		if len(out) > 0 {
-			return out
+			return out, nil
 		}
-		return nil
+		return nil, nil
 	}
 	// Global: take non-disabled data.models.
 	for _, item := range payload.Data.Models {
@@ -538,17 +819,18 @@ func parseEnterpriseModels(reg region.Region, body []byte) []remoteModel {
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 func isNonChatModel(item rawUpstreamModel) bool {
-	id := strings.ToLower(strings.TrimSpace(firstNonEmpty(item.ID, item.Model, item.Name)))
+	id := strings.ToLower(strings.TrimSpace(firstNonEmpty(item.ID, item.ModelID, item.Model, item.Name)))
 	for _, prefix := range []string{"nes-", "completion-", "codewise-"} {
 		if strings.HasPrefix(id, prefix) {
 			return true
 		}
 	}
-	if item.MaxOutputTokens > 0 && item.MaxOutputTokens <= 256 {
+	maxOut := firstPositiveInt64(item.MaxOutputTokens, item.MaxOutputTokensCamel)
+	if maxOut > 0 && maxOut <= 256 {
 		return true
 	}
 	for _, tag := range item.Tags {
@@ -560,22 +842,47 @@ func isNonChatModel(item rawUpstreamModel) bool {
 }
 
 func toRemoteModel(item rawUpstreamModel) (remoteModel, bool) {
-	id := strings.TrimSpace(firstNonEmpty(item.ID, item.Model, item.Name))
+	id := strings.TrimSpace(firstNonEmpty(item.ID, item.ModelID, item.Model, item.Name))
 	if id == "" || item.Disabled {
 		return remoteModel{}, false
 	}
+	efforts := make([]string, 0, len(item.SupportedEfforts)+len(item.SupportedEffortsCamel)+len(item.Efforts)+len(item.EffortLevels)+len(item.Reasoning.SupportedEfforts))
+	efforts = append(efforts, item.SupportedEfforts...)
+	efforts = append(efforts, item.SupportedEffortsCamel...)
+	efforts = append(efforts, item.Efforts...)
+	efforts = append(efforts, item.EffortLevels...)
+	efforts = append(efforts, item.Reasoning.SupportedEfforts...)
+
 	m := remoteModel{
-		ID:                id,
-		ContextLength:     firstPositiveInt64(item.ContextLength),
-		MaxOutputTokens:   firstPositiveInt64(item.MaxOutputTokens, item.MaxTokens, item.MaxCompletion),
-		SupportsReasoning: item.SupportsReasoning || item.Reasoning,
-		SupportedEfforts:  normalizeEfforts(append(append(append([]string{}, item.SupportedEfforts...), item.Efforts...), item.EffortLevels...)),
-		DefaultEffort:     strings.TrimSpace(item.DefaultEffort),
+		ID: id,
+		ContextLength: firstPositiveInt64(
+			item.ContextLength,
+			item.ContextWindow.Value,
+			item.ContextWindowSnake.Value,
+			item.MaxInputTokens,
+			item.MaxInputTokensSnake,
+		),
+		MaxOutputTokens: firstPositiveInt64(
+			item.MaxOutputTokens,
+			item.MaxOutputTokensCamel,
+			item.MaxTokens,
+			item.MaxCompletion,
+		),
+		SupportsReasoning: item.SupportsReasoning || item.SupportsReasoningCamel || item.Reasoning.Supported,
+		SupportedEfforts:  normalizeEfforts(efforts),
+		DefaultEffort:     strings.TrimSpace(firstNonEmpty(item.DefaultEffort, item.DefaultEffortCamel, item.Reasoning.DefaultEffort)),
+		InputImage:        item.SupportsImages || item.SupportsImagesSnake,
 	}
-	for _, mod := range append(append([]string{}, item.Modalities...), item.InputModalities...) {
-		if strings.EqualFold(strings.TrimSpace(mod), "image") {
-			m.InputImage = true
-			break
+	if !m.InputImage {
+		modalities := make([]string, 0, len(item.Modalities)+len(item.InputModalities)+len(item.InputModalitiesCamel))
+		modalities = append(modalities, item.Modalities...)
+		modalities = append(modalities, item.InputModalities...)
+		modalities = append(modalities, item.InputModalitiesCamel...)
+		for _, mod := range modalities {
+			if strings.EqualFold(strings.TrimSpace(mod), "image") {
+				m.InputImage = true
+				break
+			}
 		}
 	}
 	if len(m.SupportedEfforts) > 0 {
@@ -767,7 +1074,7 @@ func staticRemoteModels(reg region.Region) []remoteModel {
 	var ids []string
 	if reg == region.RegionGlobal {
 		ids = []string{
-			"deepseek-v4.1-flash",
+			"deepseek-v4.1-flash", "deepseek-v4.1-flash-sg",
 			"gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
 			"gpt-5.5", "gpt-5.4", "gpt-5.3-codex", "gemini-3.5-flash",
 			"glm-5.3", "glm-5.2",
@@ -790,9 +1097,7 @@ func staticRemoteModels(reg region.Region) []remoteModel {
 			ID:              id,
 			ContextLength:   knownContextLength(id),
 			MaxOutputTokens: knownOutputTokens(id),
-		}
-		if strings.HasPrefix(id, "gpt-") || id == "gemini-3.5-flash" {
-			m.InputImage = true
+			InputImage:      knownInputImage(id),
 		}
 		if lvl, ok := staticEffortSpecs[reg]; ok {
 			if spec, ok := lvl[id]; ok {
@@ -807,39 +1112,45 @@ func staticRemoteModels(reg region.Region) []remoteModel {
 }
 
 // knownLimits maps model ID to context/output token limits from upstream research.
+func knownInputImage(id string) bool {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	return strings.HasPrefix(lower, "gpt-") || lower == "gemini-3.5-flash" || lower == "deepseek-v4.1-flash-sg"
+}
+
 var knownLimits = map[string]modelLimits{
-	"deepseek-v4.1-flash": {1048576, 393216},
-	"deepseek-v4-flash":   {1048576, 393216},
-	"deepseek-v4-pro":     {1048576, 393216},
-	"glm-5.3":             {1048576, 131072},
-	"glm-5.3-flash":       {1048576, 131072},
-	"glm-5.2":             {1048576, 131072},
-	"glm-5.1":             {204800, 131072},
-	"glm-5v-turbo":        {204800, 131072},
-	"kimi-k3":             {1048576, 131072},
-	"kimi-k2.8-preview":   {1048576, 131072},
-	"kimi-k2.7":           {262144, 65536},
-	"kimi-k2.6":           {262144, 262144},
-	"kimi-k2.5":           {167936, 262144},
-	"minimax-m3":          {524288, 524288},
-	"hy4-preview":         {1048576, 65536},
-	"hy4-preview-x":       {1048576, 65536},
-	"hy4-preview-f":       {1048576, 65536},
-	"hy3":                 {196608, 65536},
-	"hy3-preview":         {262144, 65536},
-	"gpt-6-astra":         {1050000, 131072},
-	"gpt-5.6-sol":         {1050000, 131072},
-	"gpt-5.6-terra":       {1050000, 131072},
-	"gpt-5.6-luna":        {1050000, 131072},
-	"gpt-5.5":             {1050000, 131072},
-	"gpt-5.4":             {1050000, 131072},
-	"gpt-5.3-codex":       {409600, 131072},
-	"gemini-3.5-flash":    {1048576, 65536},
-	"default-model":       {262144, 65536},
-	"fast-model":          {262144, 65536},
-	"balanced-model":      {262144, 65536},
-	"primary-model":       {262144, 65536},
-	"deep-model":          {262144, 65536},
+	"deepseek-v4.1-flash":    {1048576, 393216},
+	"deepseek-v4.1-flash-sg": {1000000, 128000},
+	"deepseek-v4-flash":      {1048576, 393216},
+	"deepseek-v4-pro":        {1048576, 393216},
+	"glm-5.3":                {1048576, 131072},
+	"glm-5.3-flash":          {1048576, 131072},
+	"glm-5.2":                {1048576, 131072},
+	"glm-5.1":                {204800, 131072},
+	"glm-5v-turbo":           {204800, 131072},
+	"kimi-k3":                {1048576, 131072},
+	"kimi-k2.8-preview":      {1048576, 131072},
+	"kimi-k2.7":              {262144, 65536},
+	"kimi-k2.6":              {262144, 262144},
+	"kimi-k2.5":              {167936, 262144},
+	"minimax-m3":             {524288, 524288},
+	"hy4-preview":            {1048576, 65536},
+	"hy4-preview-x":          {1048576, 65536},
+	"hy4-preview-f":          {1048576, 65536},
+	"hy3":                    {196608, 65536},
+	"hy3-preview":            {262144, 65536},
+	"gpt-6-astra":            {1050000, 131072},
+	"gpt-5.6-sol":            {1050000, 131072},
+	"gpt-5.6-terra":          {1050000, 131072},
+	"gpt-5.6-luna":           {1050000, 131072},
+	"gpt-5.5":                {1050000, 131072},
+	"gpt-5.4":                {1050000, 131072},
+	"gpt-5.3-codex":          {409600, 131072},
+	"gemini-3.5-flash":       {1048576, 65536},
+	"default-model":          {262144, 65536},
+	"fast-model":             {262144, 65536},
+	"balanced-model":         {262144, 65536},
+	"primary-model":          {262144, 65536},
+	"deep-model":             {262144, 65536},
 }
 
 func knownContextLength(id string) int64 {
@@ -877,24 +1188,25 @@ var staticEffortSpecs = map[region.Region]map[string]effortSpec{
 		"minimax-m3":          {[]string{"medium"}, "medium"},
 	},
 	region.RegionGlobal: {
-		"deepseek-v4.1-flash": {[]string{"high", "max"}, "high"},
-		"gpt-6-astra":         {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
-		"gpt-5.6-sol":         {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
-		"gpt-5.6-terra":       {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
-		"gpt-5.6-luna":        {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
-		"gpt-5.5":             {[]string{"low", "medium", "high", "xhigh"}, "high"},
-		"gpt-5.4":             {[]string{"low", "medium", "high", "xhigh"}, "high"},
-		"gpt-5.3-codex":       {[]string{"medium"}, "medium"},
-		"gemini-3.5-flash":    {[]string{"medium"}, "medium"},
-		"hy4-preview-f":       {[]string{"high"}, "high"},
-		"hy3":                 {[]string{"low", "high"}, "high"},
-		"glm-5.3":             {[]string{"low", "high", "max"}, "high"},
-		"glm-5.2":             {[]string{"high", "xhigh"}, "high"},
-		"kimi-k3":             {[]string{"medium"}, "medium"},
-		"kimi-k2.6":           {[]string{"medium"}, "medium"},
-		"fast-model":          {[]string{"medium"}, "medium"},
-		"balanced-model":      {[]string{"medium"}, "medium"},
-		"primary-model":       {[]string{"high"}, "high"},
+		"deepseek-v4.1-flash":    {[]string{"high", "max"}, "high"},
+		"deepseek-v4.1-flash-sg": {[]string{"high", "max"}, "high"},
+		"gpt-6-astra":            {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
+		"gpt-5.6-sol":            {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
+		"gpt-5.6-terra":          {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
+		"gpt-5.6-luna":           {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
+		"gpt-5.5":                {[]string{"low", "medium", "high", "xhigh"}, "high"},
+		"gpt-5.4":                {[]string{"low", "medium", "high", "xhigh"}, "high"},
+		"gpt-5.3-codex":          {[]string{"medium"}, "medium"},
+		"gemini-3.5-flash":       {[]string{"medium"}, "medium"},
+		"hy4-preview-f":          {[]string{"high"}, "high"},
+		"hy3":                    {[]string{"low", "high"}, "high"},
+		"glm-5.3":                {[]string{"low", "high", "max"}, "high"},
+		"glm-5.2":                {[]string{"high", "xhigh"}, "high"},
+		"kimi-k3":                {[]string{"medium"}, "medium"},
+		"kimi-k2.6":              {[]string{"medium"}, "medium"},
+		"fast-model":             {[]string{"medium"}, "medium"},
+		"balanced-model":         {[]string{"medium"}, "medium"},
+		"primary-model":          {[]string{"high"}, "high"},
 	},
 }
 
@@ -924,7 +1236,8 @@ func applyEffortTable(reg region.Region, m *remoteModel) {
 // is appended preserving order and deduping.
 func extendGlobalEfforts(modelID string, efforts []string) []string {
 	normalized := normalizeEfforts(efforts)
-	if strings.EqualFold(strings.TrimSpace(modelID), "deepseek-v4.1-flash") {
+	id := strings.TrimSpace(modelID)
+	if strings.EqualFold(id, "deepseek-v4.1-flash") || strings.EqualFold(id, "deepseek-v4.1-flash-sg") {
 		if !containsFold(normalized, "max") {
 			normalized = append(normalized, "max")
 		}
@@ -963,9 +1276,15 @@ func effortRank(e string) int {
 // ---------------------------------------------------------------------------
 
 // EffortSpec returns the supported reasoning effort tiers and default effort
-// for upstreamID within reg. It checks the region's static table first, then
-// the region's cached dynamic catalog.
+// for upstreamID within reg (default profile). It checks the region's static
+// table first, then the profile's cached dynamic catalog.
 func (c *Catalog) EffortSpec(reg region.Region, upstreamID string) (efforts []string, defaultEffort string) {
+	return c.EffortSpecForProfile(reg, "", upstreamID)
+}
+
+// EffortSpecForProfile returns the supported reasoning effort tiers and default
+// effort for upstreamID strictly partitioned by (reg, cnProfile).
+func (c *Catalog) EffortSpecForProfile(reg region.Region, cnProfile, upstreamID string) (efforts []string, defaultEffort string) {
 	id := strings.ToLower(strings.TrimSpace(upstreamID))
 	if id == "" {
 		return nil, ""
@@ -975,17 +1294,37 @@ func (c *Catalog) EffortSpec(reg region.Region, upstreamID string) (efforts []st
 			return append([]string(nil), spec.efforts...), spec.defaultEffort
 		}
 	}
-	c.mu.Lock()
-	cached, ok := c.cache[reg]
-	c.mu.Unlock()
-	if ok {
-		for _, m := range cached.models {
-			if strings.EqualFold(m.ID, id) && len(m.SupportedEfforts) > 0 {
-				return append([]string(nil), m.SupportedEfforts...), m.DefaultEffort
-			}
+	for _, m := range c.cachedModelsForProfile(reg, cnProfile) {
+		if strings.EqualFold(m.ID, id) && len(m.SupportedEfforts) > 0 {
+			return append([]string(nil), m.SupportedEfforts...), m.DefaultEffort
 		}
 	}
 	return nil, ""
+}
+
+func (c *Catalog) cachedModelsForProfile(reg region.Region, cnProfile string) []remoteModel {
+	key := makeCatalogKey(reg, cnProfile)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cached, ok := c.cache[key]
+	if !ok || len(cached.models) == 0 {
+		return nil
+	}
+	out := make([]remoteModel, len(cached.models))
+	copy(out, cached.models)
+	return out
+}
+
+func (c *Catalog) cachedModelsAnyProfile(reg region.Region) []remoteModel {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []remoteModel
+	for k, cached := range c.cache {
+		if k.reg == reg && len(cached.models) > 0 {
+			out = append(out, cached.models...)
+		}
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------
@@ -995,6 +1334,13 @@ func (c *Catalog) EffortSpec(reg region.Region, upstreamID string) (efforts []st
 // ResolveForRegion applies the strict cross-region fence and returns the
 // upstream model ID and reasoning metadata for requestedModel within reg.
 func (c *Catalog) ResolveForRegion(reg region.Region, requestedModel string) (ResolvedModel, error) {
+	return c.ResolveForRegionAndProfile(reg, "", requestedModel)
+}
+
+// ResolveForRegionAndProfile applies the strict cross-region fence partitioned
+// by (reg, cnProfile) so CN legacy/desktop/cli-linux catalogs never overwrite
+// or bleed across profiles.
+func (c *Catalog) ResolveForRegionAndProfile(reg region.Region, cnProfile, requestedModel string) (ResolvedModel, error) {
 	requested := strings.TrimSpace(requestedModel)
 	if requested == "" {
 		return ResolvedModel{}, modelNotFound("model name is required")
@@ -1014,23 +1360,23 @@ func (c *Catalog) ResolveForRegion(reg region.Region, requestedModel string) (Re
 
 	// Lookup mapping for the raw requested model and for a prefix-stripped form.
 	if target, ok := lookupMapping(mapping, requested); ok {
-		return c.resolveUpstream(reg, requested, target, cfg)
+		return c.resolveUpstream(reg, cnProfile, requested, target, cfg)
 	}
 	stripped := stripRegionPrefix(requested, prefix, ownTag)
 	if stripped != requested {
 		if target, ok := lookupMapping(mapping, stripped); ok {
-			return c.resolveUpstream(reg, requested, target, cfg)
+			return c.resolveUpstream(reg, cnProfile, requested, target, cfg)
 		}
 	}
 
-	// Resolve directly within reg's dynamic catalog or static catalog.
-	if upstream, ok := c.resolveInRegion(reg, stripped, cfg); ok {
-		return c.buildResolved(reg, requested, upstream), nil
+	// Resolve directly within (reg, cnProfile)'s dynamic catalog or static catalog.
+	if upstream, ok := c.resolveInRegion(reg, cnProfile, stripped, cfg); ok {
+		return c.buildResolved(reg, cnProfile, requested, upstream), nil
 	}
 	// Also try the raw requested model in case it had no prefix to strip.
 	if stripped != requested {
-		if upstream, ok := c.resolveInRegion(reg, requested, cfg); ok {
-			return c.buildResolved(reg, requested, upstream), nil
+		if upstream, ok := c.resolveInRegion(reg, cnProfile, requested, cfg); ok {
+			return c.buildResolved(reg, cnProfile, requested, upstream), nil
 		}
 	}
 
@@ -1044,28 +1390,28 @@ func (c *Catalog) ResolveForRegion(reg region.Region, requestedModel string) (Re
 	return ResolvedModel{}, modelNotFound(fmt.Sprintf("model %q is not available on %s", requested, reg.ProviderID()))
 }
 
-func (c *Catalog) resolveUpstream(reg region.Region, requested, target string, cfg config.Config) (ResolvedModel, error) {
+func (c *Catalog) resolveUpstream(reg region.Region, cnProfile, requested, target string, cfg config.Config) (ResolvedModel, error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return ResolvedModel{}, modelNotFound(fmt.Sprintf("model %q has an empty mapping target", requested))
 	}
 	prefix, _ := regionPrefixAndMapping(reg, cfg)
 	bareTarget := stripRegionPrefix(target, prefix, string(reg)+":")
-	if hasOppositePrefix(reg, target, cfg) || c.isOppositeExclusiveStatic(reg, bareTarget) {
+	if hasOppositePrefix(reg, target, cfg) || c.isOppositeExclusiveStatic(reg, cnProfile, bareTarget) {
 		return ResolvedModel{}, modelNotFound(fmt.Sprintf("model %q maps to %q which belongs to the opposite region and is not available on %s", requested, target, reg.ProviderID()))
 	}
 	// A mapping target is trusted as an explicit user-configured upstream ID,
-	// but if it is an upstream model present in reg's catalog we still attach
-	// its metadata.
+	// but if it is an upstream model present in (reg, cnProfile)'s catalog we still
+	// attach its metadata.
 	source := target
-	if p := stripRegionPrefix(target, prefix, string(reg)+":"); p != target && c.hasInRegion(reg, p, cfg) {
+	if p := stripRegionPrefix(target, prefix, string(reg)+":"); p != target && c.hasInRegion(reg, cnProfile, p, cfg) {
 		source = p
 	}
-	return c.buildResolved(reg, requested, source), nil
+	return c.buildResolved(reg, cnProfile, requested, source), nil
 }
 
-func (c *Catalog) buildResolved(reg region.Region, requested, upstream string) ResolvedModel {
-	efforts, defaultEffort := c.EffortSpec(reg, upstream)
+func (c *Catalog) buildResolved(reg region.Region, cnProfile, requested, upstream string) ResolvedModel {
+	efforts, defaultEffort := c.EffortSpecForProfile(reg, cnProfile, upstream)
 	resolved := ResolvedModel{
 		Region:           reg,
 		ExternalID:       requested,
@@ -1080,27 +1426,22 @@ func (c *Catalog) buildResolved(reg region.Region, requested, upstream string) R
 	return resolved
 }
 
-// hasInRegion reports whether id (exact or case-insensitive) exists in reg's
+// hasInRegion reports whether id (exact or case-insensitive) exists in (reg, cnProfile)'s
 // cached dynamic catalog or static catalog.
-func (c *Catalog) hasInRegion(reg region.Region, id string, cfg config.Config) bool {
-	_, ok := c.resolveInRegion(reg, id, cfg)
+func (c *Catalog) hasInRegion(reg region.Region, cnProfile, id string, cfg config.Config) bool {
+	_, ok := c.resolveInRegion(reg, cnProfile, id, cfg)
 	return ok
 }
 
-func (c *Catalog) resolveInRegion(reg region.Region, id string, cfg config.Config) (string, bool) {
+func (c *Catalog) resolveInRegion(reg region.Region, cnProfile, id string, cfg config.Config) (string, bool) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return "", false
 	}
-	// dynamic cache
-	c.mu.Lock()
-	cached, ok := c.cache[reg]
-	c.mu.Unlock()
-	if ok {
-		for _, m := range cached.models {
-			if strings.EqualFold(m.ID, id) {
-				return m.ID, true
-			}
+	// dynamic cache strictly for (reg, cnProfile)
+	for _, m := range c.cachedModelsForProfile(reg, cnProfile) {
+		if strings.EqualFold(m.ID, id) {
+			return m.ID, true
 		}
 	}
 	// static catalog
@@ -1116,7 +1457,7 @@ func (c *Catalog) resolveInRegion(reg region.Region, id string, cfg config.Confi
 		return id, true
 	}
 	bare := stripRegionPrefix(id, prefix, string(reg)+":")
-	if c.isOppositeExclusiveStatic(reg, bare) {
+	if c.isOppositeExclusiveStatic(reg, cnProfile, bare) {
 		return "", false
 	}
 	for _, target := range mapping {
@@ -1143,9 +1484,19 @@ func (c *Catalog) belongsToOpposite(opp region.Region, model string, cfg config.
 			return true
 		}
 	}
-	// Opposing catalog (static or cached dynamic).
-	if c.hasInRegion(opp, stripped, cfg) || c.hasInRegion(opp, model, cfg) {
-		return true
+	// Opposing catalog (static or any cached dynamic profile of opp).
+	for _, candidate := range []string{stripped, model} {
+		if candidate == "" {
+			continue
+		}
+		if isStaticModel(opp, candidate) {
+			return true
+		}
+		for _, m := range c.cachedModelsAnyProfile(opp) {
+			if strings.EqualFold(m.ID, candidate) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -1207,19 +1558,14 @@ func isStaticModel(reg region.Region, id string) bool {
 	return false
 }
 
-func (c *Catalog) isOppositeExclusiveStatic(reg region.Region, id string) bool {
+func (c *Catalog) isOppositeExclusiveStatic(reg region.Region, cnProfile, id string) bool {
 	id = strings.TrimSpace(id)
 	if id == "" || !isStaticModel(reg.Opposite(), id) || isStaticModel(reg, id) {
 		return false
 	}
-	c.mu.Lock()
-	cached, ok := c.cache[reg]
-	c.mu.Unlock()
-	if ok {
-		for _, m := range cached.models {
-			if strings.EqualFold(m.ID, id) {
-				return false
-			}
+	for _, m := range c.cachedModelsForProfile(reg, cnProfile) {
+		if strings.EqualFold(m.ID, id) {
+			return false
 		}
 	}
 	return true

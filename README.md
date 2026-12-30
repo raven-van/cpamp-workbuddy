@@ -94,17 +94,19 @@ plugins:
       global_model_prefix: ""
       cn_model_mapping: {}
       global_model_mapping: {}
-      # Inference behavior
+      # Inference & CN outbound identity profile (legacy | desktop | cli-linux)
+      cn_profile: legacy
       ua_style: desktop
       reasoning_as_content: true
       sanitize_prompts: true
       post_login_checkin: true
-      # Background scheduler
+      # Background scheduler (CPA host owns automatic token refresh by default)
       scheduler_enabled: true
       checkin_enabled: true
       checkin_hours: [9, 21]
-      keepalive_enabled: true
+      keepalive_enabled: false
       keepalive_hours: [22]
+      proactive_refresh_enabled: false
       activity_enabled: true
       activity_hours: [10]
       activity_report_count: 5
@@ -113,7 +115,7 @@ plugins:
       random_delay_minutes: 0
       account_delay_min_seconds: 0
       account_delay_max_seconds: 0
-      auto_disable_on_auth_rejected: true
+      auto_disable_on_auth_rejected: false
       auth_failure_disable_threshold: 3
       experimental_activity_tasks_enabled: false
 ```

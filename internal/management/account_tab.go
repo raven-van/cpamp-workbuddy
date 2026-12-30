@@ -22,15 +22,18 @@ const (
 // embedded into the account detail drawer tab page. Credentials, tokens, and
 // raw secrets must never appear here.
 type accountTabSnapshot struct {
-	PluginID            string                 `json:"plugin_id"`
-	Version             string                 `json:"version,omitempty"`
-	GeneratedAt         string                 `json:"generated_at"`
-	SchedulerEnabled    bool                   `json:"scheduler_enabled"`
-	SchedulerRunning    bool                   `json:"scheduler_running"`
-	ExperimentalEnabled bool                   `json:"experimental_enabled"`
-	Accounts            []accountTabAccount    `json:"accounts"`
-	NextRuns            map[string]string      `json:"next_runs"`
-	History             []accountTabHistoryRun `json:"history"`
+	PluginID                string                 `json:"plugin_id"`
+	Version                 string                 `json:"version,omitempty"`
+	GeneratedAt             string                 `json:"generated_at"`
+	SchedulerEnabled        bool                   `json:"scheduler_enabled"`
+	SchedulerRunning        bool                   `json:"scheduler_running"`
+	ExperimentalEnabled     bool                   `json:"experimental_enabled"`
+	CNProfile               string                 `json:"cn_profile,omitempty"`
+	KeepaliveEnabled        bool                   `json:"keepalive_enabled"`
+	ProactiveRefreshEnabled bool                   `json:"proactive_refresh_enabled"`
+	Accounts                []accountTabAccount    `json:"accounts"`
+	NextRuns                map[string]string      `json:"next_runs"`
+	History                 []accountTabHistoryRun `json:"history"`
 }
 
 type accountTabAccount struct {
@@ -44,6 +47,8 @@ type accountTabAccount struct {
 	DisabledReason          string            `json:"disabled_reason,omitempty"`
 	DisabledBy              string            `json:"disabled_by,omitempty"`
 	IsEnterprise            bool              `json:"is_enterprise,omitempty"`
+	CNProfile               string            `json:"cn_profile,omitempty"`
+	SessionRevoked          bool              `json:"session_revoked,omitempty"`
 	SkipTasks               bool              `json:"skip_tasks,omitempty"`
 	ExpiresAt               int64             `json:"expires_at,omitempty"`
 	LastRefreshAt           int64             `json:"last_refresh_at,omitempty"`
@@ -161,6 +166,8 @@ func buildAccountTabSnapshot(
 			DisabledReason:          a.DisabledReason,
 			DisabledBy:              a.DisabledBy,
 			IsEnterprise:            a.IsEnterprise,
+			CNProfile:               a.CNProfile,
+			SessionRevoked:          a.SessionRevoked,
 			SkipTasks:               a.SkipTasks,
 			ExpiresAt:               a.ExpiresAt,
 			LastRefreshAt:           a.LastRefreshAt,
@@ -263,15 +270,18 @@ func buildAccountTabSnapshot(
 	}
 
 	return accountTabSnapshot{
-		PluginID:            pluginID,
-		Version:             version,
-		GeneratedAt:         now.UTC().Format(time.RFC3339),
-		SchedulerEnabled:    status.SchedulerEnabled,
-		SchedulerRunning:    status.SchedulerRunning,
-		ExperimentalEnabled: status.ExperimentalEnabled,
-		Accounts:            sanitizedAccounts,
-		NextRuns:            nextRuns,
-		History:             sanitizedHistory,
+		PluginID:                pluginID,
+		Version:                 version,
+		GeneratedAt:             now.UTC().Format(time.RFC3339),
+		SchedulerEnabled:        status.SchedulerEnabled,
+		SchedulerRunning:        status.SchedulerRunning,
+		ExperimentalEnabled:     status.ExperimentalEnabled,
+		CNProfile:               status.CNProfile,
+		KeepaliveEnabled:        status.KeepaliveEnabled,
+		ProactiveRefreshEnabled: status.ProactiveRefreshEnabled,
+		Accounts:                sanitizedAccounts,
+		NextRuns:                nextRuns,
+		History:                 sanitizedHistory,
 	}
 }
 

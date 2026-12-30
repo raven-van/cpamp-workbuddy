@@ -84,6 +84,8 @@ type AccountView struct {
 	ActivePackages          int                  `json:"active_packages,omitempty"`
 	BalanceUpdatedAt        *time.Time           `json:"balance_updated_at,omitempty"`
 	IsEnterprise            bool                 `json:"is_enterprise,omitempty"`
+	CNProfile               string               `json:"cn_profile,omitempty"`
+	SessionRevoked          bool                 `json:"session_revoked,omitempty"`
 	DisabledBy              string               `json:"disabled_by,omitempty"`
 	LastRefreshAt           int64                `json:"last_refresh_at,omitempty"`
 	ExpiringSoon            float64              `json:"expiring_soon,omitempty"`
@@ -138,23 +140,38 @@ type TaskHistoryItem struct {
 	AccountResults []AccountTaskResult `json:"account_results,omitempty"`
 }
 
+// CNBreakerStatusView reports the CN cascading session-revocation circuit
+// breaker state for management status and reset endpoints.
+type CNBreakerStatusView struct {
+	Open              bool       `json:"open"`
+	TriggeredAccounts int        `json:"triggered_accounts"`
+	OpenedAt          *time.Time `json:"opened_at,omitempty"`
+	ResumeAt          *time.Time `json:"resume_at,omitempty"`
+	RemainingSeconds  int        `json:"remaining_seconds"`
+}
+
 // StatusView summarizes plugin, scheduler, and config state for the status
 // endpoint.
 type StatusView struct {
-	PluginID            string                      `json:"plugin_id"`
-	Version             string                      `json:"version"`
-	SchedulerRunning    bool                        `json:"scheduler_running"`
-	SchedulerEnabled    bool                        `json:"scheduler_enabled"`
-	ExperimentalEnabled bool                        `json:"experimental_enabled"`
-	CNModelPrefix       string                      `json:"cn_model_prefix,omitempty"`
-	GlobalModelPrefix   string                      `json:"global_model_prefix,omitempty"`
-	RandomDelayMinutes  int                         `json:"random_delay_minutes"`
-	AccountDelayMinSec  int                         `json:"account_delay_min_seconds"`
-	AccountDelayMaxSec  int                         `json:"account_delay_max_seconds"`
-	AccountsCN          int                         `json:"accounts_cn"`
-	AccountsGlobal      int                         `json:"accounts_global"`
-	NextRuns            map[string]time.Time        `json:"next_runs,omitempty"`
-	LastRuns            map[string]*TaskHistoryItem `json:"last_runs,omitempty"`
+	PluginID                string                      `json:"plugin_id"`
+	Version                 string                      `json:"version"`
+	SchedulerRunning        bool                        `json:"scheduler_running"`
+	SchedulerEnabled        bool                        `json:"scheduler_enabled"`
+	ExperimentalEnabled     bool                        `json:"experimental_enabled"`
+	CNProfile               string                      `json:"cn_profile,omitempty"`
+	KeepaliveEnabled        bool                        `json:"keepalive_enabled"`
+	ProactiveRefreshEnabled bool                        `json:"proactive_refresh_enabled"`
+	CNModelPrefix           string                      `json:"cn_model_prefix,omitempty"`
+	GlobalModelPrefix       string                      `json:"global_model_prefix,omitempty"`
+	RandomDelayMinutes      int                         `json:"random_delay_minutes"`
+	AccountDelayMinSec      int                         `json:"account_delay_min_seconds"`
+	AccountDelayMaxSec      int                         `json:"account_delay_max_seconds"`
+	AccountsCN              int                         `json:"accounts_cn"`
+	AccountsGlobal          int                         `json:"accounts_global"`
+	SessionRevokedAccounts  int                         `json:"session_revoked_accounts"`
+	CNRevocationBreaker     *CNBreakerStatusView        `json:"cn_revocation_breaker,omitempty"`
+	NextRuns                map[string]time.Time        `json:"next_runs,omitempty"`
+	LastRuns                map[string]*TaskHistoryItem `json:"last_runs,omitempty"`
 }
 
 // Backend supplies runtime state to the management surface. It deliberately
@@ -167,6 +184,7 @@ type Backend interface {
 	SetAccountSkipTasks(ctx context.Context, authIndex string, skipTasks bool) (AccountView, error)
 	TriggerAccountTask(ctx context.Context, authIndex string, task string) (TaskHistoryItem, error)
 	RefreshAccountGrowth(ctx context.Context, authIndex string) (AccountView, error)
+	ResetCNBreaker(ctx context.Context) CNBreakerStatusView
 }
 
 // Handler implements pluginapi.ManagementAPI, pluginapi.ManagementHandler for
@@ -234,6 +252,8 @@ func (h *Handler) RegisterManagement(_ context.Context, req pluginapi.Management
 		{Method: http.MethodPost, Path: prefix + "/account/skip-tasks", Handler: h},
 		{Method: http.MethodPost, Path: prefix + "/account/task", Handler: h},
 		{Method: http.MethodPost, Path: prefix + "/account/growth/refresh", Handler: h},
+		{Method: http.MethodPost, Path: prefix + "/breaker/reset", Handler: h},
+		{Method: http.MethodPost, Path: "/v0/management/plugins/" + pluginID + "/breaker/reset", Handler: h},
 		{Method: http.MethodGet, Path: "/v0/management/cpamp-ext/" + pluginID + "/manifest", Handler: h},
 	}
 	resources := []pluginapi.ResourceRoute{
@@ -302,6 +322,23 @@ func (h *Handler) HandleManagement(ctx context.Context, req pluginapi.Management
 		return manifestJSONResponse(h.PluginID()), nil
 	}
 
+	// CPA v8 scoped plugin management routes: /v0/management/plugins/<pluginID>/...
+	if scopedPluginID, rest, ok := splitPluginManagementPath(path); ok {
+		if scopedPluginID != h.PluginID() && scopedPluginID != DefaultPluginID {
+			return jsonError(http.StatusNotFound, "not found"), nil
+		}
+		if rest != "/breaker/reset" {
+			return jsonError(http.StatusNotFound, "not found"), nil
+		}
+		if method != http.MethodPost {
+			return jsonError(http.StatusMethodNotAllowed, "method not allowed"), nil
+		}
+		if h.backend == nil {
+			return jsonError(http.StatusServiceUnavailable, "backend unavailable"), nil
+		}
+		return h.handleResetCNBreaker(ctx), nil
+	}
+
 	// Management API: /v0/management/<pluginID>/...
 	pluginID, rest, ok := splitManagementPath(path)
 	if !ok || (pluginID != h.PluginID() && pluginID != DefaultPluginID) {
@@ -316,7 +353,7 @@ func (h *Handler) HandleManagement(ctx context.Context, req pluginapi.Management
 		if method != http.MethodGet {
 			return jsonError(http.StatusMethodNotAllowed, "method not allowed"), nil
 		}
-	case rest == "/account/skip-tasks" || rest == "/account/task" || rest == "/account/growth/refresh":
+	case rest == "/account/skip-tasks" || rest == "/account/task" || rest == "/account/growth/refresh" || rest == "/breaker/reset":
 		if method != http.MethodPost {
 			return jsonError(http.StatusMethodNotAllowed, "method not allowed"), nil
 		}
@@ -336,6 +373,8 @@ func (h *Handler) HandleManagement(ctx context.Context, req pluginapi.Management
 		return h.handleTriggerAccountTask(ctx, req.Body), nil
 	case rest == "/account/growth/refresh":
 		return h.handleRefreshAccountGrowth(ctx, req.Body), nil
+	case rest == "/breaker/reset":
+		return h.handleResetCNBreaker(ctx), nil
 	case rest == "/status":
 		return jsonResponse(http.StatusOK, h.backend.Status(ctx)), nil
 	case rest == "/accounts":
@@ -373,7 +412,7 @@ func (h *Handler) handleTriggerTask(ctx context.Context, task string) (pluginapi
 		case errors.Is(err, ErrSchedulerStopped):
 			return jsonError(http.StatusServiceUnavailable, "scheduler stopped"), nil
 		default:
-			return jsonError(http.StatusInternalServerError, err.Error()), nil
+			return jsonError(http.StatusInternalServerError, "internal server error"), nil
 		}
 	}
 	return jsonResponse(http.StatusOK, item), nil
@@ -430,6 +469,19 @@ type accountGrowthRefreshResponse struct {
 	OK       bool               `json:"ok"`
 	Account  AccountView        `json:"account"`
 	Snapshot accountTabSnapshot `json:"snapshot"`
+}
+
+type breakerResetResponse struct {
+	OK                  bool                `json:"ok"`
+	CNRevocationBreaker CNBreakerStatusView `json:"cn_revocation_breaker"`
+}
+
+func (h *Handler) handleResetCNBreaker(ctx context.Context) pluginapi.ManagementResponse {
+	snap := h.backend.ResetCNBreaker(ctx)
+	return jsonResponse(http.StatusOK, breakerResetResponse{
+		OK:                  true,
+		CNRevocationBreaker: snap,
+	})
 }
 
 // decodeAccountActionBody decodes one JSON object of at most
@@ -541,7 +593,7 @@ func accountActionErrorResponse(err error) pluginapi.ManagementResponse {
 	case errors.Is(err, ErrSchedulerStopped):
 		return jsonError(http.StatusServiceUnavailable, "scheduler stopped")
 	default:
-		return jsonError(http.StatusInternalServerError, err.Error())
+		return jsonError(http.StatusInternalServerError, "internal server error")
 	}
 }
 
@@ -597,6 +649,25 @@ func splitManagementPath(path string) (pluginID, rest string, ok bool) {
 		return "", "", false
 	}
 	tail := strings.TrimPrefix(path, managementBasePath)
+	idx := strings.IndexByte(tail, '/')
+	if idx <= 0 {
+		return "", "", false
+	}
+	pluginID = tail[:idx]
+	rest = tail[idx:]
+	if rest == "" {
+		rest = "/"
+	}
+	return pluginID, rest, true
+}
+
+// splitPluginManagementPath parses /v0/management/plugins/<pluginID>/<rest>.
+func splitPluginManagementPath(path string) (pluginID, rest string, ok bool) {
+	const pluginsBasePath = managementBasePath + "plugins/"
+	if !strings.HasPrefix(path, pluginsBasePath) {
+		return "", "", false
+	}
+	tail := strings.TrimPrefix(path, pluginsBasePath)
 	idx := strings.IndexByte(tail, '/')
 	if idx <= 0 {
 		return "", "", false

@@ -451,6 +451,8 @@ func TestPollLoginGlobalRegistrationAndIdempotentTrial(t *testing.T) {
 				t.Errorf("trial method = %s", req.Method)
 			}
 			return jsonResp(200, envCode(14051, "already claimed", nil)), nil
+		case strings.Contains(req.URL, "/v2/billing/meter/daily-checkin"):
+			return jsonResp(200, envOK(map[string]any{"checkedIn": true})), nil
 		default:
 			t.Errorf("unexpected url: %s", req.URL)
 			return jsonResp(404, "not found"), nil
@@ -1075,8 +1077,11 @@ func TestRefreshAuthCNSuccess(t *testing.T) {
 	if updated.LastRefreshAt != now.Unix() {
 		t.Errorf("last_refresh_at = %d", updated.LastRefreshAt)
 	}
-	if updated.Disabled || updated.DisabledReason != "" || updated.ConsecutiveAuthFailures != 0 {
-		t.Errorf("disable state not cleared: %+v", updated)
+	if updated.ConsecutiveAuthFailures != 0 {
+		t.Errorf("consecutive_auth_failures not reset: %+v", updated)
+	}
+	if !updated.Disabled || updated.DisabledBy != authstore.DisabledBySchedulerAuth || updated.DisabledReason != "auth_rejected" {
+		t.Errorf("auto-disable provenance must be preserved across RefreshAuth for CPA preserveAuthDisabledState: %+v", updated)
 	}
 	if resp.Auth.Provider != region.ProviderCN {
 		t.Errorf("auth provider = %q", resp.Auth.Provider)
@@ -1163,14 +1168,24 @@ func TestRefreshAuthSessionDead12153(t *testing.T) {
 
 func TestRefreshAuthSessionDeadBodyOnly(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
-	client := &fakeHTTPClient{handler: func(_ context.Context, _ pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	// Structured JSON HTTP 200 with non-zero code and revocation message -> ErrSessionDead.
+	clientStructured := &fakeHTTPClient{handler: func(_ context.Context, _ pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		return jsonResp(200, envCode(4001, "Offline user session not found", nil)), nil
+	}}
+	pStructured := newTestProvider(clientStructured, config.Default(), &now)
+	cred1 := makeCred(t, region.ProviderCN, "dead-rt-json")
+	if _, err := pStructured.RefreshCredential(context.Background(), cred1); !errors.Is(err, ErrSessionDead) {
+		t.Errorf("structured JSON 200 err = %v, want ErrSessionDead", err)
+	}
+
+	// Malformed/non-JSON HTTP 200 containing revocation text -> ErrRefreshUncertain (NEVER ErrSessionDead).
+	clientMalformed := &fakeHTTPClient{handler: func(_ context.Context, _ pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		return jsonResp(200, "Offline user session not found"), nil
 	}}
-	p := newTestProvider(client, config.Default(), &now)
-	cred := makeCred(t, region.ProviderCN, "dead-rt")
-	_, err := p.RefreshCredential(context.Background(), cred)
-	if !errors.Is(err, ErrSessionDead) {
-		t.Errorf("err = %v, want ErrSessionDead", err)
+	pMalformed := newTestProvider(clientMalformed, config.Default(), &now)
+	cred2 := makeCred(t, region.ProviderCN, "dead-rt-raw")
+	if _, err := pMalformed.RefreshCredential(context.Background(), cred2); !errors.Is(err, ErrRefreshUncertain) {
+		t.Errorf("malformed non-JSON 200 err = %v, want ErrRefreshUncertain", err)
 	}
 }
 
@@ -1193,8 +1208,14 @@ func TestRefreshAuthPlain401(t *testing.T) {
 	if !errors.As(err, &abiErr) {
 		t.Fatalf("err type = %T", err)
 	}
-	if abiErr.HTTPStatus != 401 || abiErr.Code != "authentication_error" || !abiErr.CredentialScoped {
-		t.Errorf("abi error = %+v", abiErr)
+	if abiErr.HTTPStatus != http.StatusServiceUnavailable || abiErr.Code != ErrorCodeUpstreamTemporary || !abiErr.Retryable || abiErr.CredentialScoped {
+		t.Fatalf("plain 401 without revocation must map to 503 retryable non-credential-scoped upstream_temporary, got %+v", abiErr)
+	}
+	lowerMsg := strings.ToLower(abiErr.Message)
+	for _, forbidden := range []string{"401", "unauthorized", "revoked", "invalid_grant"} {
+		if strings.Contains(lowerMsg, forbidden) {
+			t.Fatalf("503 refresh error message %q must not contain terminal trigger %q", abiErr.Message, forbidden)
+		}
 	}
 	_, err = p.RefreshCredential(context.Background(), cred)
 	if !errors.Is(err, ErrAuthRejected) {
@@ -1765,6 +1786,8 @@ func TestPollLoginGlobalTrial14051LoggedCleanly(t *testing.T) {
 				case strings.Contains(req.URL, "/billing/ide/trial"):
 					trialPosted = true
 					return jsonResp(tc.status, tc.body), nil
+				case strings.Contains(req.URL, "/v2/billing/meter/daily-checkin"):
+					return jsonResp(200, envOK(map[string]any{"checkedIn": true})), nil
 				default:
 					t.Errorf("unexpected url: %s", req.URL)
 					return jsonResp(404, "not found"), nil

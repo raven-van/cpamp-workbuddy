@@ -145,6 +145,7 @@ type Runtime struct {
 	cfg   config.Config
 
 	host              *hostclient.Client
+	reloginTracker    *authstore.ReloginTracker
 	oauth             *oauth.Provider
 	models            *models.Catalog
 	executor          *executor.Executor
@@ -162,24 +163,59 @@ func New(hostClient *hostclient.Client) *Runtime {
 		hostClient = hostclient.New(nil)
 	}
 	rt := &Runtime{
-		cfg:  config.Default(),
-		host: hostClient,
+		cfg:            config.Default(),
+		host:           hostClient,
+		reloginTracker: authstore.NewReloginTracker(),
 	}
 	cfgFn := rt.Config
 
 	rt.oauth = oauth.New(hostClient, hostClient, cfgFn)
+	rt.oauth.SetAuthHost(hostClient)
+	rt.oauth.SetReloginTracker(rt.reloginTracker)
 	rt.models = models.New(hostClient, hostClient, cfgFn)
 	rt.executor = executor.New(hostClient, hostClient, modelResolverAdapter{catalog: rt.models}, hostClient, cfgFn)
 	rt.quota = quota.New(hostClient, hostClient, cfgFn)
 	rt.scheduler = scheduler.New(
 		hostClient,
 		hostClient,
-		rt.oauth,
+		schedulerRefresherAdapter{oauth: rt.oauth},
 		balanceFetcherAdapter{quota: rt.quota},
 		hostClient,
 		rt.cfg,
 	)
 	rt.scheduler.SetRefreshErrorClassifier(scheduler.RefreshErrorClassifierFunc(classifyOAuthRefreshError))
+	rt.scheduler.SetCNRevocationBreaker(rt.executor.Breaker())
+	rt.scheduler.SetReloginTracker(rt.reloginTracker)
+	rt.scheduler.SetSessionLifecycleClient(sessionLifecycleAdapter{oauth: rt.oauth})
+	rt.executor.SetSessionStatusProbe(sessionStatusProbeAdapter{oauth: rt.oauth})
+	rt.oauth.SetRevocationObserver(func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int, observedAt time.Time) {
+		if cls.Kind == authstore.Auth401SessionRevoked && rt.executor != nil {
+			if b := rt.executor.Breaker(); b != nil {
+				b.RecordRevocation(cred.RegionEnum(), cred.UID)
+			}
+		}
+		if rt.scheduler == nil {
+			return
+		}
+		rt.scheduler.RecordExternalAuthFailureAsync(ctx, authID, cred, cls, httpStatus, observedAt)
+	})
+	rt.executor.SetRevocationChecker(func(cred authstore.Credential) bool {
+		if rt.oauth != nil && rt.oauth.IsSessionRevoked(cred) {
+			return true
+		}
+		if rt.scheduler != nil && rt.scheduler.IsSessionRevoked(cred) {
+			return true
+		}
+		return false
+	})
+	rt.executor.SetAuthErrorObserver(func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int, observedAt time.Time) {
+		if cls.Kind == authstore.Auth401SessionRevoked && rt.oauth != nil {
+			rt.oauth.MarkSessionRevoked(cred)
+		}
+		if rt.scheduler != nil {
+			rt.scheduler.RecordExternalAuthFailureAsync(ctx, authID, cred, cls, httpStatus, observedAt)
+		}
+	})
 	rt.executor.SetQuotaErrorObserver(func(authIndex string) {
 		rt.scheduler.MarkQuotaExhausted(authIndex)
 	})
@@ -216,6 +252,50 @@ func (r *Runtime) Config() config.Config {
 // Scheduler returns the underlying background scheduler (primarily for tests).
 func (r *Runtime) Scheduler() *scheduler.Scheduler {
 	return r.scheduler
+}
+
+func (r *Runtime) observeHostAuthDir(dir string) {
+	if r == nil || r.scheduler == nil {
+		return
+	}
+	if trimmed := strings.TrimSpace(dir); trimmed != "" {
+		r.scheduler.SetHostAuthDir(trimmed)
+	}
+}
+
+// contextWithHostCancel derives a cancelable RPC context bound to callbackID
+// and spawns a single watcher calling CPA v8.1.41's host.context.wait so client
+// disconnects propagate immediately into blocking operations such as
+// CNRateLimiter.Wait. Older hosts without host.context.wait exit cleanly.
+func (r *Runtime) contextWithHostCancel(parent context.Context, callbackID string) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	callbackID = strings.TrimSpace(callbackID)
+	base := hostclient.WithCallbackID(parent, callbackID)
+	ctx, cancel := context.WithCancel(base)
+	if callbackID == "" || r == nil || r.host == nil || r.host.ContextWaitUnsupported() {
+		return ctx, cancel
+	}
+	go func() {
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			resp, supported, err := r.host.ContextWait(ctx, callbackID, 0)
+			if !supported || err != nil {
+				return
+			}
+			if resp.Done {
+				cancel()
+				return
+			}
+			if !resp.TimedOut {
+				return
+			}
+		}
+	}()
+	return ctx, cancel
 }
 
 // HandleCall dispatches a single CPA v8 RPC method and always returns a JSON pluginabi.Envelope.
@@ -294,37 +374,42 @@ func (r *Runtime) dispatch(ctx context.Context, method string, raw []byte) (any,
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.oauth.ParseAuth(ctx, req)
 	case pluginabi.MethodAuthLoginStart:
 		var req rpcAuthLoginStartRequest
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.oauth.StartLogin(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.AuthLoginStartRequest)
 	case pluginabi.MethodAuthLoginPoll:
 		var req rpcAuthLoginPollRequest
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.oauth.PollLogin(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.AuthLoginPollRequest)
 	case pluginabi.MethodAuthRefresh:
 		var req rpcAuthRefreshRequest
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.oauth.RefreshAuth(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.AuthRefreshRequest)
-
 	case pluginabi.MethodModelStatic:
 		var req pluginapi.StaticModelRequest
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.models.StaticModels(ctx, req)
 	case pluginabi.MethodModelForAuth:
 		var req rpcAuthModelRequest
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.models.ModelsForAuth(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.AuthModelRequest)
 
 	case pluginabi.MethodExecutorIdentifier:
@@ -334,13 +419,17 @@ func (r *Runtime) dispatch(ctx context.Context, method string, raw []byte) (any,
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
-		return r.executor.Execute(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.ExecutorRequest)
+		callCtx, cancel := r.contextWithHostCancel(ctx, req.HostCallbackID)
+		defer cancel()
+		return r.executor.Execute(callCtx, req.ExecutorRequest)
 	case pluginabi.MethodExecutorExecuteStream:
 		var req rpcExecutorRequest
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
-		res, err := r.executor.ExecuteStreamWithID(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.ExecutorRequest, req.StreamID)
+		callCtx, cancel := r.contextWithHostCancel(ctx, req.HostCallbackID)
+		defer cancel()
+		res, err := r.executor.ExecuteStreamWithID(callCtx, req.ExecutorRequest, req.StreamID)
 		if err != nil {
 			return nil, err
 		}
@@ -383,12 +472,14 @@ func (r *Runtime) dispatch(ctx context.Context, method string, raw []byte) (any,
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.quota.FetchQuota(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.QuotaFetchRequest)
 	case pluginabi.MethodQuotaReset:
 		var req rpcQuotaResetRequest
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
+		r.observeHostAuthDir(req.Host.AuthDir)
 		return r.quota.ResetQuota(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.QuotaResetRequest)
 
 	case pluginabi.MethodManagementRegister:
@@ -441,6 +532,9 @@ func (r *Runtime) handleRegister(raw []byte) (rpcRegistration, error) {
 	r.cfgMu.Unlock()
 
 	r.hostSchemaVersion.Store(req.SchemaVersion)
+	if r.executor != nil {
+		r.executor.Reconfigure(cfg)
+	}
 	if r.scheduler != nil {
 		r.scheduler.Reconfigure(cfg)
 		r.scheduler.Start()
@@ -469,6 +563,9 @@ func (r *Runtime) handleReconfigure(raw []byte) (rpcRegistration, error) {
 	}
 	if r.models != nil {
 		r.models.Invalidate()
+	}
+	if r.executor != nil {
+		r.executor.Reconfigure(cfg)
 	}
 	if r.scheduler != nil {
 		r.scheduler.Reconfigure(cfg)
@@ -612,7 +709,11 @@ type modelResolverAdapter struct {
 }
 
 func (a modelResolverAdapter) ResolveForRegion(reg region.Region, requestedModel string) (executor.ModelResolution, error) {
-	resolved, err := a.catalog.ResolveForRegion(reg, requestedModel)
+	return a.ResolveForRegionAndProfile(reg, "", requestedModel)
+}
+
+func (a modelResolverAdapter) ResolveForRegionAndProfile(reg region.Region, cnProfile, requestedModel string) (executor.ModelResolution, error) {
+	resolved, err := a.catalog.ResolveForRegionAndProfile(reg, cnProfile, requestedModel)
 	if err != nil {
 		return executor.ModelResolution{}, err
 	}
@@ -625,6 +726,64 @@ func (a modelResolverAdapter) ResolveForRegion(reg region.Region, requestedModel
 		OnlyReasoning:     resolved.OnlyReasoning,
 		SupportsReasoning: resolved.SupportsReasoning,
 	}, nil
+}
+
+type schedulerRefresherAdapter struct {
+	oauth *oauth.Provider
+}
+
+func (a schedulerRefresherAdapter) RefreshCredential(ctx context.Context, cred authstore.Credential) (authstore.Credential, error) {
+	return a.oauth.RefreshCredential(oauth.WithSuppressRevocationObserver(ctx), cred)
+}
+
+func (a schedulerRefresherAdapter) ForceRefreshCredential(ctx context.Context, cred authstore.Credential) (authstore.Credential, error) {
+	return a.oauth.ForceRefreshCredential(oauth.WithSuppressRevocationObserver(ctx), cred)
+}
+
+func (a schedulerRefresherAdapter) IsSessionRevoked(cred authstore.Credential) bool {
+	return a.oauth.IsSessionRevoked(cred)
+}
+
+type sessionLifecycleAdapter struct {
+	oauth *oauth.Provider
+}
+
+func (a sessionLifecycleAdapter) ReportSession(ctx context.Context, cred authstore.Credential) (scheduler.SessionLifecycleOutcome, error) {
+	res, err := a.oauth.ReportSession(ctx, cred)
+	return scheduler.SessionLifecycleOutcome{
+		Active:         res.Active,
+		Revoked:        res.Revoked,
+		HTTPStatus:     res.HTTPStatus,
+		UpstreamCode:   res.UpstreamCode,
+		Classification: res.Classification,
+	}, err
+}
+
+func (a sessionLifecycleAdapter) HeartbeatSession(ctx context.Context, cred authstore.Credential) (scheduler.SessionLifecycleOutcome, error) {
+	res, err := a.oauth.HeartbeatSession(ctx, cred)
+	return scheduler.SessionLifecycleOutcome{
+		Active:         res.Active,
+		Revoked:        res.Revoked,
+		HTTPStatus:     res.HTTPStatus,
+		UpstreamCode:   res.UpstreamCode,
+		Classification: res.Classification,
+	}, err
+}
+
+type sessionStatusProbeAdapter struct {
+	oauth *oauth.Provider
+}
+
+func (a sessionStatusProbeAdapter) ProbeSessionStatus(ctx context.Context, cred authstore.Credential) (executor.SessionProbeResult, error) {
+	res, err := a.oauth.ProbeSessionStatus(ctx, cred)
+	return executor.SessionProbeResult{
+		Active:         res.Active,
+		Revoked:        res.Revoked,
+		TokenRejected:  res.TokenRejected,
+		HTTPStatus:     res.HTTPStatus,
+		UpstreamCode:   res.UpstreamCode,
+		Classification: res.Classification,
+	}, err
 }
 
 type balanceFetcherAdapter struct {
@@ -681,11 +840,11 @@ func classifyOAuthRefreshError(err error) scheduler.RefreshErrorKind {
 	if errors.As(err, &rl) {
 		return scheduler.RefreshErrorRateLimit
 	}
+	if errors.Is(err, oauth.ErrRefreshUncertain) || errors.Is(err, oauth.ErrAuthRejected) {
+		return scheduler.RefreshErrorOther
+	}
 	if errors.Is(err, oauth.ErrSessionDead) {
 		return scheduler.RefreshErrorSessionDead
-	}
-	if errors.Is(err, oauth.ErrAuthRejected) {
-		return scheduler.RefreshErrorAuthRejected
 	}
 	return scheduler.ClassifyRefreshError(err)
 }
@@ -696,18 +855,22 @@ type managementBackendAdapter struct {
 
 func (b *managementBackendAdapter) Status(ctx context.Context) management.StatusView {
 	cfg := b.rt.Config()
-	snap := b.rt.scheduler.Status()
 	accounts := b.rt.scheduler.Accounts(ctx)
+	snap := b.rt.scheduler.Status()
 
 	cnCount := snap.AccountCounts.CN
 	globalCount := snap.AccountCounts.Global
+	revokedCount := snap.SessionRevokedAccounts
 	if len(accounts) > 0 {
-		cnCount, globalCount = 0, 0
+		cnCount, globalCount, revokedCount = 0, 0, 0
 		for _, a := range accounts {
 			if a.Region == region.RegionGlobal {
 				globalCount++
 			} else {
 				cnCount++
+			}
+			if a.SessionRevoked {
+				revokedCount++
 			}
 		}
 	}
@@ -722,21 +885,58 @@ func (b *managementBackendAdapter) Status(ctx context.Context) management.Status
 		lastRuns[string(k)] = &item
 	}
 
+	var breakerView *management.CNBreakerStatusView
+	if b.rt.executor != nil {
+		if br := b.rt.executor.Breaker(); br != nil {
+			bs := br.Snapshot()
+			breakerView = &management.CNBreakerStatusView{
+				Open:              bs.Open,
+				TriggeredAccounts: bs.TriggeredAccounts,
+				OpenedAt:          bs.OpenedAt,
+				ResumeAt:          bs.ResumeAt,
+				RemainingSeconds:  bs.RemainingSeconds,
+			}
+		}
+	}
+
 	return management.StatusView{
-		PluginID:            b.rt.management.PluginID(),
-		Version:             Version,
-		SchedulerRunning:    snap.Running,
-		SchedulerEnabled:    cfg.SchedulerEnabled,
-		ExperimentalEnabled: cfg.ExperimentalActivityTasksEnabled,
-		CNModelPrefix:       cfg.CNModelPrefix,
-		GlobalModelPrefix:   cfg.GlobalModelPrefix,
-		RandomDelayMinutes:  cfg.RandomDelayMinutes,
-		AccountDelayMinSec:  cfg.AccountDelayMinSeconds,
-		AccountDelayMaxSec:  cfg.AccountDelayMaxSeconds,
-		AccountsCN:          cnCount,
-		AccountsGlobal:      globalCount,
-		NextRuns:            nextRuns,
-		LastRuns:            lastRuns,
+		PluginID:                b.rt.management.PluginID(),
+		Version:                 Version,
+		SchedulerRunning:        snap.Running,
+		SchedulerEnabled:        cfg.SchedulerEnabled,
+		ExperimentalEnabled:     cfg.ExperimentalActivityTasksEnabled,
+		CNProfile:               cfg.CNProfile,
+		KeepaliveEnabled:        cfg.KeepaliveEnabled,
+		ProactiveRefreshEnabled: cfg.ProactiveRefreshEnabled,
+		CNModelPrefix:           cfg.CNModelPrefix,
+		GlobalModelPrefix:       cfg.GlobalModelPrefix,
+		RandomDelayMinutes:      cfg.RandomDelayMinutes,
+		AccountDelayMinSec:      cfg.AccountDelayMinSeconds,
+		AccountDelayMaxSec:      cfg.AccountDelayMaxSeconds,
+		AccountsCN:              cnCount,
+		AccountsGlobal:          globalCount,
+		SessionRevokedAccounts:  revokedCount,
+		CNRevocationBreaker:     breakerView,
+		NextRuns:                nextRuns,
+		LastRuns:                lastRuns,
+	}
+}
+
+func (b *managementBackendAdapter) ResetCNBreaker(_ context.Context) management.CNBreakerStatusView {
+	if b.rt.executor == nil {
+		return management.CNBreakerStatusView{}
+	}
+	br := b.rt.executor.Breaker()
+	if br == nil {
+		return management.CNBreakerStatusView{}
+	}
+	bs := br.Reset()
+	return management.CNBreakerStatusView{
+		Open:              bs.Open,
+		TriggeredAccounts: bs.TriggeredAccounts,
+		OpenedAt:          bs.OpenedAt,
+		ResumeAt:          bs.ResumeAt,
+		RemainingSeconds:  bs.RemainingSeconds,
 	}
 }
 
@@ -802,6 +1002,8 @@ func toManagementAccountView(s scheduler.AccountSnapshot) management.AccountView
 		DisabledReason:          s.DisabledReason,
 		DisabledBy:              s.DisabledBy,
 		IsEnterprise:            s.IsEnterprise,
+		CNProfile:               s.CNProfile,
+		SessionRevoked:          s.SessionRevoked,
 		SkipTasks:               s.SkipTasks,
 		ExpiresAt:               s.ExpiresAt,
 		LastRefreshAt:           s.LastRefreshAt,

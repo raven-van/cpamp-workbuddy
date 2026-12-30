@@ -245,7 +245,7 @@ func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 
 	// 1. plugin.register
 	regEnv := callLoadedPlugin(t, loaded, pluginabi.MethodPluginRegister, map[string]any{
-		"config_yaml":          []byte("enabled: true\nscheduler_enabled: false\n"),
+		"config_yaml":          []byte("enabled: true\nscheduler_enabled: false\ncn_max_rpm: 0\n"),
 		"schema_version":       pluginabi.SchemaVersion,
 		"multi_auth_providers": true,
 	})
@@ -341,17 +341,23 @@ func TestSharedLibraryCABIHandshakeAndRPC(t *testing.T) {
 	if err := json.Unmarshal(mRegEnv.Result, &mgmtReg); err != nil {
 		t.Fatalf("decode management.register: %v", err)
 	}
-	if len(mgmtReg.Routes) != 13 || len(mgmtReg.Resources) != 2 {
+	if len(mgmtReg.Routes) != 15 || len(mgmtReg.Resources) != 2 {
 		t.Fatalf("unexpected management.register: routes=%d resources=%d", len(mgmtReg.Routes), len(mgmtReg.Resources))
 	}
-	var hasGrowthRefresh bool
+	var hasGrowthRefresh, hasScopedBreakerReset bool
 	for _, r := range mgmtReg.Routes {
 		if r.Method == http.MethodPost && r.Path == "/cpamp-workbuddy/account/growth/refresh" {
 			hasGrowthRefresh = true
 		}
+		if r.Method == http.MethodPost && r.Path == "/v0/management/plugins/cpamp-workbuddy/breaker/reset" {
+			hasScopedBreakerReset = true
+		}
 	}
 	if !hasGrowthRefresh {
 		t.Fatalf("management.register missing growth refresh route: %+v", mgmtReg.Routes)
+	}
+	if !hasScopedBreakerReset {
+		t.Fatalf("management.register missing scoped breaker reset route: %+v", mgmtReg.Routes)
 	}
 	htmlEnv := callLoadedPlugin(t, loaded, pluginabi.MethodManagementHandle, map[string]any{
 		"Method": http.MethodGet,

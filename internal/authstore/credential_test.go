@@ -465,27 +465,35 @@ func TestRefreshFlightClonesExtraMap(t *testing.T) {
 	release := make(chan struct{})
 	var wg sync.WaitGroup
 	results := make([]Credential, 2)
-	for i := range 2 {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			cred, err := flight.Do("workbuddy-cn:uid-extra", func() (Credential, error) {
-				if idx == 0 {
-					close(started)
-					<-release
-				}
-				return Credential{
-					AccessToken: "fresh",
-					Extra:       map[string]any{"note": "original"},
-				}, nil
-			})
-			if err != nil {
-				t.Errorf("goroutine %d error: %v", idx, err)
-			}
-			results[idx] = cred
-		}(i)
-	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		cred, err := flight.Do("workbuddy-cn:uid-extra", func() (Credential, error) {
+			close(started)
+			<-release
+			return Credential{
+				AccessToken: "fresh",
+				Extra:       map[string]any{"note": "original"},
+			}, nil
+		})
+		if err != nil {
+			t.Errorf("goroutine 0 error: %v", err)
+		}
+		results[0] = cred
+	}()
 	<-started
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		cred, err := flight.Do("workbuddy-cn:uid-extra", func() (Credential, error) {
+			t.Errorf("second waiter should share in-flight refresh")
+			return Credential{}, nil
+		})
+		if err != nil {
+			t.Errorf("goroutine 1 error: %v", err)
+		}
+		results[1] = cred
+	}()
 	time.Sleep(20 * time.Millisecond)
 	close(release)
 	wg.Wait()
@@ -547,8 +555,8 @@ func TestMaskedUIDAndLabel(t *testing.T) {
 	if got := long.MaskedUID(); got != "123***890" {
 		t.Errorf("MaskedUID = %q", got)
 	}
-	if got := (Credential{UID: "short"}).MaskedUID(); got != "short" {
-		t.Errorf("short MaskedUID = %q", got)
+	if got := (Credential{UID: "short"}).MaskedUID(); got != "s***t" {
+		t.Fatalf("short MaskedUID = %q, want s***t", got)
 	}
 	if got := long.Label(); got != "Alice" {
 		t.Errorf("Label = %q", got)

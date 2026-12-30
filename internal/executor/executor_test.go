@@ -1052,7 +1052,7 @@ func TestClassifyHTTPErrorMatrix(t *testing.T) {
 			name:           "12153 offline session",
 			status:         400,
 			body:           `{"code":12153,"msg":"Offline user session not found"}`,
-			wantCode:       "authentication_error",
+			wantCode:       ErrorCodeTerminalUnauthorized,
 			wantStatus:     401,
 			wantCredScoped: true,
 		},
@@ -1266,7 +1266,9 @@ func TestExecuteStreamConcurrentShutdownAndDrain(t *testing.T) {
 			return s, nil
 		},
 	}
-	ex := New(httpFake, &fakeBridge{}, &fakeResolver{}, nopLogger{}, testCfg)
+	cfg := testCfg()
+	cfg.CNMaxRPM = 0
+	ex := New(httpFake, &fakeBridge{}, &fakeResolver{}, nopLogger{}, func() config.Config { return cfg })
 	req := pluginapi.ExecutorRequest{
 		AuthProvider: region.ProviderCN,
 		Model:        "glm-5",

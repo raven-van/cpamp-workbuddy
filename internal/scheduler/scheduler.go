@@ -20,7 +20,10 @@ import (
 )
 
 const (
-	maxHistoryRecords = 200
+	maxHistoryRecords          = 200
+	memAuthStateMaxAccounts    = 256
+	memAuthStateMaxGenerations = 8
+	memAuthStateTTL            = 24 * time.Hour
 )
 
 // AccountCounts summarizes discovered WorkBuddy accounts by region and enabled status.
@@ -33,19 +36,57 @@ type AccountCounts struct {
 
 // StatusSnapshot reports current scheduler state, upcoming fire slots, and recent per-task runs.
 type StatusSnapshot struct {
-	Running             bool                   `json:"running"`
-	SchedulerEnabled    bool                   `json:"scheduler_enabled"`
-	ExperimentalEnabled bool                   `json:"experimental_enabled"`
-	RunningTasks        []TaskKind             `json:"running_tasks,omitempty"`
-	NextRuns            map[TaskKind]time.Time `json:"next_runs"`
-	LastRuns            map[TaskKind]RunRecord `json:"last_runs"`
-	AccountCounts       AccountCounts          `json:"account_counts"`
+	Running                bool                   `json:"running"`
+	SchedulerEnabled       bool                   `json:"scheduler_enabled"`
+	ExperimentalEnabled    bool                   `json:"experimental_enabled"`
+	RunningTasks           []TaskKind             `json:"running_tasks,omitempty"`
+	NextRuns               map[TaskKind]time.Time `json:"next_runs"`
+	LastRuns               map[TaskKind]RunRecord `json:"last_runs"`
+	AccountCounts          AccountCounts          `json:"account_counts"`
+	SessionRevokedAccounts int                    `json:"session_revoked_accounts"`
 }
 
 type accountRuntimeMeta struct {
 	lastTaskAt     map[TaskKind]time.Time
 	lastTaskStatus map[TaskKind]string
 	growth         *AccountGrowthSnapshot
+}
+
+type accountMemAuthGen struct {
+	consecutiveAuthFailures int
+	revoked                 bool
+	sessionRevokedAt        int64
+	updatedAt               time.Time
+}
+
+type accountMemAuthBucket struct {
+	gens      map[string]accountMemAuthGen
+	updatedAt time.Time
+}
+type revocationChecker interface {
+	IsSessionRevoked(cred authstore.Credential) bool
+}
+
+// CNRevocationBreaker abstracts the CN cascading revocation circuit breaker
+// without coupling internal/scheduler to internal/executor.
+type CNRevocationBreaker interface {
+	IsOpen(reg region.Region) bool
+	RecordRevocation(reg region.Region, uid string) bool
+}
+
+type cnBreakerRemainingProvider interface {
+	RemainingPause(reg region.Region) time.Duration
+}
+
+type cnBreakerTimestampedRecorder interface {
+	RecordRevocationAt(reg region.Region, uid string, observedAt time.Time) bool
+}
+
+type cachedAccountMeta struct {
+	provider     string
+	uid          string
+	fileName     string
+	runtimeEntry pluginapi.HostAuthFileEntry
 }
 
 // Scheduler orchestrates periodic and manual background tasks for WorkBuddy CN and Global accounts.
@@ -66,19 +107,21 @@ type Scheduler struct {
 	errClassifier      RefreshErrorClassifier
 
 	// Lifecycle coordination (zero-goroutine-leak drain).
-	started        bool
-	quiesced       bool
-	shutDown       bool
-	taskBaseCtx    context.Context
-	taskBaseCancel context.CancelFunc
-	loopRunning    bool
-	loopStopping   bool
-	loopCancel     context.CancelFunc
-	loopDone       chan struct{}
-	reconfigCh     chan struct{}
-	activeTasks    int
-	tasksIdleCh    chan struct{}
-	runningTasks   map[TaskKind]bool
+	started            bool
+	quiesced           bool
+	shutDown           bool
+	deferredStopCh     chan struct{}
+	deferredStopClosed bool
+	taskBaseCtx        context.Context
+	taskBaseCancel     context.CancelFunc
+	loopRunning        bool
+	loopStopping       bool
+	loopCancel         context.CancelFunc
+	loopDone           chan struct{}
+	reconfigCh         chan struct{}
+	activeTasks        int
+	tasksIdleCh        chan struct{}
+	runningTasks       map[TaskKind]bool
 	// runningAccountTasks tracks per-account single-account runs keyed by
 	// accountKey + ":" + taskKind, so a manual account run does not overlap
 	// with another run of the same kind on the same account.
@@ -135,8 +178,39 @@ type Scheduler struct {
 	// host.routing.reset_cooldown. ExecutorRequest.AuthID is auth.ID, not
 	// auth.Index, so 14018 markers must be translated through this map.
 	authIDToIndex map[string]string
-	// unsupportedResetLogged guards the one-time "older host" warning.
+	// authMetaByIndex caches lightweight file/runtime metadata learned during
+	// enumerateAccounts so external auth failure persistence can resolve a
+	// loadedAccount without repeating AuthList on the hot path.
+	authMetaByIndex map[string]cachedAccountMeta
+	// memAuthState tracks bounded per-(accountKey, generationFP) auth failure
+	// counts and confirmed session revocations in memory so default mode
+	// (AutoDisableOnAuthRejected=false) never writes physical auth JSON.
+	memAuthState map[string]*accountMemAuthBucket
+	// sessionRevokedAccounts caches the last observed count of accounts with
+	// confirmed session revocation (disk, memory, or refresher).
+	sessionRevokedAccounts int
+	// hostAuthDir records the CPA host AuthDir when observed via RPC so opt-in
+	// host.auth.save paths can refuse blind writes to subdirectory auth files.
+	hostAuthDir            string
 	unsupportedResetLogged bool
+	cnBreaker              CNRevocationBreaker
+	reloginTracker         *authstore.ReloginTracker
+	// inflightExternalAuth deduplicates concurrent RecordExternalAuthFailureAsync
+	// dispatches keyed by accountKey + ":" + authErrorKind + ":" + generationKey.
+	inflightExternalAuth map[string]struct{}
+
+	// Independent CN desktop 5.13.x online session lifecycle loop state.
+	sessionClient            SessionLifecycleClient
+	sessionLoopRunning       bool
+	sessionLoopStopping      bool
+	sessionLoopCancel        context.CancelFunc
+	sessionLoopDone          chan struct{}
+	sessionReconfigCh        chan struct{}
+	sessionHeartbeatInterval time.Duration
+	sessionStartupDelay      time.Duration
+	sessionStartupStagger    time.Duration
+	sessionPollInterval      time.Duration
+	sessionStates            map[string]*sessionAccountState
 }
 
 // New constructs a Scheduler with the given narrow host/domain dependencies and config.
@@ -153,41 +227,552 @@ func New(
 	copy(delays, defaultCheckinRetryDelays)
 
 	return &Scheduler{
-		authHost:            authHost,
-		httpClient:          httpClient,
-		refresher:           refresher,
-		balances:            balances,
-		logger:              logger,
-		cfg:                 cloneConfig(cfg),
-		clock:               time.Now,
-		sleepFn:             SleepWithContext,
-		checkinRetryDelays:  delays,
-		accountBaseGap:      0,
-		randIntn:            cryptoRandIntn,
-		errClassifier:       RefreshErrorClassifierFunc(ClassifyRefreshError),
-		taskBaseCtx:         taskCtx,
-		taskBaseCancel:      taskCancel,
-		reconfigCh:          make(chan struct{}, 1),
-		runningTasks:        make(map[TaskKind]bool),
-		runningAccountTasks: make(map[string]bool),
-		lastFired:           make(map[TaskKind]map[string]struct{}),
-		lastRuns:            make(map[TaskKind]RunRecord),
-		history:             make([]RunRecord, 0, 32),
-		balanceCache:        make(map[string]BalanceSnapshot),
-		balanceAttemptAt:    make(map[string]time.Time),
-		accountMeta:         make(map[string]*accountRuntimeMeta),
-		acctLocks:           make(map[string]*sync.Mutex),
-		rewardClaimed:       make(map[string]string),
-		adoptTriedToday:     make(map[string]string),
-		autoDisabledProbeAt: make(map[string]time.Time),
-		quotaExhausted:      make(map[string]time.Time),
-		quotaExhaustedByKey: make(map[string]time.Time),
-		quotaResetAttempt:   make(map[string]int),
-		quotaResetLastAt:    make(map[string]time.Time),
-		keyToAuthIndex:      make(map[string]string),
-		keyDisabled:         make(map[string]bool),
-		authIDToIndex:       make(map[string]string),
+		authHost:                 authHost,
+		httpClient:               httpClient,
+		refresher:                refresher,
+		balances:                 balances,
+		logger:                   logger,
+		cfg:                      cloneConfig(cfg),
+		clock:                    time.Now,
+		sleepFn:                  SleepWithContext,
+		checkinRetryDelays:       delays,
+		accountBaseGap:           0,
+		randIntn:                 cryptoRandIntn,
+		errClassifier:            RefreshErrorClassifierFunc(ClassifyRefreshError),
+		deferredStopCh:           make(chan struct{}),
+		taskBaseCtx:              taskCtx,
+		taskBaseCancel:           taskCancel,
+		reconfigCh:               make(chan struct{}, 1),
+		runningTasks:             make(map[TaskKind]bool),
+		runningAccountTasks:      make(map[string]bool),
+		lastFired:                make(map[TaskKind]map[string]struct{}),
+		lastRuns:                 make(map[TaskKind]RunRecord),
+		history:                  make([]RunRecord, 0, 32),
+		balanceCache:             make(map[string]BalanceSnapshot),
+		balanceAttemptAt:         make(map[string]time.Time),
+		accountMeta:              make(map[string]*accountRuntimeMeta),
+		acctLocks:                make(map[string]*sync.Mutex),
+		rewardClaimed:            make(map[string]string),
+		adoptTriedToday:          make(map[string]string),
+		autoDisabledProbeAt:      make(map[string]time.Time),
+		quotaExhausted:           make(map[string]time.Time),
+		quotaExhaustedByKey:      make(map[string]time.Time),
+		quotaResetAttempt:        make(map[string]int),
+		quotaResetLastAt:         make(map[string]time.Time),
+		keyToAuthIndex:           make(map[string]string),
+		keyDisabled:              make(map[string]bool),
+		authIDToIndex:            make(map[string]string),
+		authMetaByIndex:          make(map[string]cachedAccountMeta),
+		memAuthState:             make(map[string]*accountMemAuthBucket),
+		inflightExternalAuth:     make(map[string]struct{}),
+		sessionReconfigCh:        make(chan struct{}, 1),
+		sessionHeartbeatInterval: defaultSessionHeartbeatInterval,
+		sessionStartupDelay:      defaultSessionStartupDelay,
+		sessionStartupStagger:    defaultSessionStartupStagger,
+		sessionPollInterval:      defaultSessionPollInterval,
+		sessionStates:            make(map[string]*sessionAccountState),
 	}
+}
+
+// SetCNRevocationBreaker attaches the shared CN cascading revocation circuit breaker.
+func (s *Scheduler) SetCNRevocationBreaker(b CNRevocationBreaker) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cnBreaker = b
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) isCNBreakerOpen() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	b := s.cnBreaker
+	s.mu.Unlock()
+	return b != nil && b.IsOpen(region.RegionCN)
+}
+
+func (s *Scheduler) cnBreakerRemaining() time.Duration {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	b := s.cnBreaker
+	s.mu.Unlock()
+	if rp, ok := b.(cnBreakerRemainingProvider); ok && rp != nil {
+		return rp.RemainingPause(region.RegionCN)
+	}
+	return 0
+}
+
+func (s *Scheduler) recordCNBreakerRevocationAt(reg region.Region, uid string, observedAt time.Time) {
+	if s == nil || reg != region.RegionCN {
+		return
+	}
+	s.mu.Lock()
+	b := s.cnBreaker
+	s.mu.Unlock()
+	if b == nil {
+		return
+	}
+	if tr, ok := b.(cnBreakerTimestampedRecorder); ok && tr != nil {
+		tr.RecordRevocationAt(reg, uid, observedAt)
+		return
+	}
+	b.RecordRevocation(reg, uid)
+}
+
+// SetReloginTracker attaches a shared tracker recording completed OAuth
+// re-logins so delayed revocation persistence never overwrites newer tokens.
+func (s *Scheduler) SetReloginTracker(t *authstore.ReloginTracker) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.reloginTracker = t
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) getReloginTracker() *authstore.ReloginTracker {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	t := s.reloginTracker
+	s.mu.Unlock()
+	return t
+}
+
+func (s *Scheduler) lockReloginAccount(reg region.Region, uid string) func() {
+	t := s.getReloginTracker()
+	if t == nil || !reg.Valid() || strings.TrimSpace(uid) == "" {
+		return func() {}
+	}
+	return t.LockAccount(reg, uid)
+}
+
+func (s *Scheduler) hasNewerRelogin(reg region.Region, uid, staleGenKey string, observedAt time.Time) bool {
+	t := s.getReloginTracker()
+	return t != nil && t.HasNewerRelogin(reg, uid, staleGenKey, observedAt)
+}
+
+func (s *Scheduler) supersededWindowRemaining(reg region.Region, uid, staleGenKey string, at time.Time) (time.Duration, bool) {
+	t := s.getReloginTracker()
+	if t == nil {
+		return 0, false
+	}
+	return t.SupersededRemaining(reg, uid, staleGenKey, at)
+}
+
+func (s *Scheduler) supersededWindow() time.Duration {
+	t := s.getReloginTracker()
+	if t == nil {
+		return 0
+	}
+	return t.SupersededWindow()
+}
+
+func (s *Scheduler) ensureDeferredStopChLocked() <-chan struct{} {
+	if s.deferredStopCh == nil {
+		s.deferredStopCh = make(chan struct{})
+		if s.quiesced || s.shutDown {
+			close(s.deferredStopCh)
+			s.deferredStopClosed = true
+		}
+	}
+	return s.deferredStopCh
+}
+
+func (s *Scheduler) closeDeferredStopLocked() {
+	if s.deferredStopCh == nil {
+		s.deferredStopCh = make(chan struct{})
+	}
+	if !s.deferredStopClosed {
+		close(s.deferredStopCh)
+		s.deferredStopClosed = true
+	}
+}
+
+// SetHostAuthDir records the resolved CPA AuthDir for opt-in write-path validation.
+func (s *Scheduler) SetHostAuthDir(dir string) {
+	if s == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return
+	}
+	s.mu.Lock()
+	s.hostAuthDir = trimmed
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) getHostAuthDir() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	dir := s.hostAuthDir
+	s.mu.Unlock()
+	return dir
+}
+
+// authGenerationFingerprint returns the canonical generation key isolating
+// in-memory auth failure and revocation state (bare "<sha256>" when RefreshToken
+// is present, otherwise "at:<sha256>" for AT-only credentials).
+func authGenerationFingerprint(cred authstore.Credential) string {
+	return cred.SessionRevocationFingerprint()
+}
+
+func (s *Scheduler) nowLocked() time.Time {
+	if s != nil && s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
+}
+
+func (s *Scheduler) pruneMemoryAuthStateLocked(now time.Time) {
+	if len(s.memAuthState) == 0 {
+		return
+	}
+	if now.IsZero() {
+		now = s.nowLocked()
+	}
+	for acctKey, bucket := range s.memAuthState {
+		if bucket == nil || len(bucket.gens) == 0 {
+			delete(s.memAuthState, acctKey)
+			continue
+		}
+		var latest time.Time
+		for genFP, entry := range bucket.gens {
+			if !entry.updatedAt.IsZero() && now.Sub(entry.updatedAt) >= memAuthStateTTL {
+				delete(bucket.gens, genFP)
+				continue
+			}
+			if entry.updatedAt.After(latest) {
+				latest = entry.updatedAt
+			}
+		}
+		if len(bucket.gens) == 0 {
+			delete(s.memAuthState, acctKey)
+			continue
+		}
+		if !latest.IsZero() {
+			bucket.updatedAt = latest
+		}
+	}
+	for len(s.memAuthState) > memAuthStateMaxAccounts {
+		s.evictOldestMemAuthAccountLocked()
+	}
+}
+
+func (s *Scheduler) evictOldestMemAuthAccountLocked() {
+	var oldestKey string
+	var oldestTime time.Time
+	first := true
+	for k, b := range s.memAuthState {
+		var ts time.Time
+		if b != nil {
+			ts = b.updatedAt
+		}
+		if first || ts.Before(oldestTime) || (ts.Equal(oldestTime) && k < oldestKey) {
+			first = false
+			oldestKey = k
+			oldestTime = ts
+		}
+	}
+	if !first {
+		delete(s.memAuthState, oldestKey)
+	}
+}
+
+func evictOldestMemAuthGenLocked(bucket *accountMemAuthBucket) {
+	if bucket == nil || len(bucket.gens) == 0 {
+		return
+	}
+	var oldestFP string
+	var oldestTime time.Time
+	first := true
+	for fp, entry := range bucket.gens {
+		if first || entry.updatedAt.Before(oldestTime) || (entry.updatedAt.Equal(oldestTime) && fp < oldestFP) {
+			first = false
+			oldestFP = fp
+			oldestTime = entry.updatedAt
+		}
+	}
+	if !first {
+		delete(bucket.gens, oldestFP)
+	}
+}
+
+func (s *Scheduler) recordMemoryAuthFailure(acctKey, genFP string, baseDiskFailures int, kind RefreshErrorKind, now time.Time) accountMemAuthGen {
+	acctKey = strings.TrimSpace(acctKey)
+	genFP = strings.ToLower(strings.TrimSpace(genFP))
+	if s == nil || acctKey == "" || genFP == "" {
+		return accountMemAuthGen{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now.IsZero() {
+		now = s.nowLocked()
+	}
+	if s.memAuthState == nil {
+		s.memAuthState = make(map[string]*accountMemAuthBucket)
+	}
+	s.pruneMemoryAuthStateLocked(now)
+
+	bucket, exists := s.memAuthState[acctKey]
+	if !exists || bucket == nil {
+		for len(s.memAuthState) >= memAuthStateMaxAccounts {
+			s.evictOldestMemAuthAccountLocked()
+		}
+		bucket = &accountMemAuthBucket{
+			gens:      make(map[string]accountMemAuthGen),
+			updatedAt: now,
+		}
+		s.memAuthState[acctKey] = bucket
+	}
+
+	st, genExists := bucket.gens[genFP]
+	if !genExists {
+		for len(bucket.gens) >= memAuthStateMaxGenerations {
+			evictOldestMemAuthGenLocked(bucket)
+		}
+	}
+	if st.consecutiveAuthFailures < baseDiskFailures {
+		st.consecutiveAuthFailures = baseDiskFailures
+	}
+	st.consecutiveAuthFailures++
+	if kind == RefreshErrorSessionDead {
+		st.revoked = true
+		st.sessionRevokedAt = now.Unix()
+	}
+	st.updatedAt = now
+	bucket.gens[genFP] = st
+	bucket.updatedAt = now
+	return st
+}
+
+func (s *Scheduler) clearMemoryAuthState(acctKey string) {
+	if s == nil || strings.TrimSpace(acctKey) == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.memAuthState, acctKey)
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) lookupMemoryAuthStateLocked(acctKey, genFP string, now time.Time) (accountMemAuthGen, bool) {
+	acctKey = strings.TrimSpace(acctKey)
+	genFP = strings.ToLower(strings.TrimSpace(genFP))
+	if s == nil || acctKey == "" || genFP == "" {
+		return accountMemAuthGen{}, false
+	}
+	bucket := s.memAuthState[acctKey]
+	if bucket == nil {
+		return accountMemAuthGen{}, false
+	}
+	st, ok := bucket.gens[genFP]
+	if !ok {
+		return accountMemAuthGen{}, false
+	}
+	if now.IsZero() {
+		now = s.nowLocked()
+	}
+	if !st.updatedAt.IsZero() && now.Sub(st.updatedAt) >= memAuthStateTTL {
+		delete(bucket.gens, genFP)
+		if len(bucket.gens) == 0 {
+			delete(s.memAuthState, acctKey)
+		}
+		return accountMemAuthGen{}, false
+	}
+	return st, true
+}
+
+func (s *Scheduler) isRevokedInMemoryLocked(acctKey string, cred authstore.Credential, now time.Time) bool {
+	genFP := authGenerationFingerprint(cred)
+	st, ok := s.lookupMemoryAuthStateLocked(acctKey, genFP, now)
+	return ok && st.revoked
+}
+
+func (s *Scheduler) isRevokedInMemory(acctKey string, cred authstore.Credential) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	revoked := s.isRevokedInMemoryLocked(acctKey, cred, s.nowLocked())
+	s.mu.Unlock()
+	return revoked
+}
+
+func (s *Scheduler) isSessionRevoked(acctKey string, cred authstore.Credential) bool {
+	if cred.IsRevokedForCurrentRT() {
+		return true
+	}
+	if s == nil {
+		return false
+	}
+	if s.isRevokedInMemory(acctKey, cred) {
+		return true
+	}
+	if rc, ok := s.refresher.(revocationChecker); ok && rc != nil && rc.IsSessionRevoked(cred) {
+		return true
+	}
+	return false
+}
+
+// IsSessionRevoked reports whether cred is confirmed session-revoked on disk,
+// in scheduler memory, or in the attached token refresher.
+func (s *Scheduler) IsSessionRevoked(cred authstore.Credential) bool {
+	if cred.IsRevokedForCurrentRT() {
+		return true
+	}
+	if s == nil {
+		return false
+	}
+	return s.isSessionRevoked(accountKey(cred, ""), cred)
+}
+
+// RecordExternalAuthFailureAsync persists an external executor/oauth auth
+// failure asynchronously under scheduler lifecycle tracking with a 3-second
+// detached timeout so request error responses are never blocked.
+// observedAt is captured synchronously at failure observation time so delayed
+// persistence still detects any re-login completed after observation.
+func (s *Scheduler) RecordExternalAuthFailureAsync(
+	ctx context.Context,
+	authID string,
+	cred authstore.Credential,
+	cls authstore.Auth401Classification,
+	httpStatus int,
+	observedAt time.Time,
+) {
+	if s == nil {
+		return
+	}
+	if cls.Kind != authstore.Auth401SessionRevoked && cls.Kind != authstore.Auth401TokenRejected {
+		return
+	}
+	if observedAt.IsZero() {
+		observedAt = s.now()
+	}
+	dedupKey := accountKey(cred, authID) + ":" + string(cls.Kind) + ":" + cred.GenerationKey()
+	s.mu.Lock()
+	if s.shutDown {
+		s.mu.Unlock()
+		return
+	}
+	if s.inflightExternalAuth == nil {
+		s.inflightExternalAuth = make(map[string]struct{})
+	}
+	if _, active := s.inflightExternalAuth[dedupKey]; active {
+		s.mu.Unlock()
+		return
+	}
+	s.inflightExternalAuth[dedupKey] = struct{}{}
+	baseCtx := s.taskBaseCtx
+	deferredStopCh := s.ensureDeferredStopChLocked()
+	s.beginActiveTaskLocked()
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			delete(s.inflightExternalAuth, dedupKey)
+			s.endActiveTaskLocked()
+			s.mu.Unlock()
+		}()
+		parent := ctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		detached := context.WithoutCancel(parent)
+
+		runOnce := func(obsAt time.Time) bool {
+			runCtx, cancel := context.WithTimeout(detached, 3*time.Second)
+			defer cancel()
+			if baseCtx != nil {
+				stop := context.AfterFunc(baseCtx, cancel)
+				defer stop()
+			}
+			return s.recordExternalAuthFailureInternal(runCtx, authID, cred, cls, httpStatus, obsAt)
+		}
+
+		persisted := runOnce(observedAt)
+		if persisted || cls.Kind != authstore.Auth401SessionRevoked {
+			return
+		}
+
+		// Confirmed revocation did not persist for cred on attempt 1 (either
+		// deferred by errAbortedByNewerRelogin or skipped because a cold-cache
+		// read observed a transient newer generation that CPA may still roll
+		// back, e.g. object-store/DB upload failure). Whenever cred itself is
+		// still inside an active PollLogin superseded commit window, hold
+		// dedupKey across a single bounded wait until window expiry, then
+		// re-verify disk state once with a fresh AT/RT guard.
+		rem, pending := s.supersededWindowRemaining(cred.RegionEnum(), cred.UID, cred.GenerationKey(), observedAt)
+		if !pending {
+			return
+		}
+
+		margin := 50 * time.Millisecond
+		if win := s.supersededWindow(); win > 0 && win < 200*time.Millisecond {
+			margin = 10 * time.Millisecond
+		}
+
+		expAt := observedAt.Add(rem)
+		wait := rem + margin
+		if now := s.now(); now.After(observedAt) {
+			if now.After(expAt) {
+				wait = 0
+			} else {
+				wait = expAt.Sub(now) + margin
+			}
+		}
+
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			var baseDone <-chan struct{}
+			if baseCtx != nil {
+				baseDone = baseCtx.Done()
+			}
+			select {
+			case <-timer.C:
+			case <-deferredStopCh:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return
+			case <-baseDone:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return
+			}
+		}
+
+		select {
+		case <-deferredStopCh:
+			return
+		default:
+		}
+		if baseCtx != nil && baseCtx.Err() != nil {
+			return
+		}
+
+		retryObservedAt := s.now()
+		if minRetryAt := expAt.Add(margin); retryObservedAt.Before(minRetryAt) {
+			retryObservedAt = minRetryAt
+		}
+		_ = runOnce(retryObservedAt)
+	}()
 }
 
 // quotaResetMaxAttemptsPerDay bounds how many host.routing.reset_cooldown
@@ -586,7 +1171,8 @@ func (s *Scheduler) SetRefreshErrorClassifier(c RefreshErrorClassifier) {
 
 // --- Lifecycle ---
 
-// Start activates the background scheduler loop if SchedulerEnabled is true.
+// Start activates the background scheduler loop (if SchedulerEnabled is true)
+// and the independent CN desktop session lifecycle loop (if configured).
 // Calling Start multiple times is idempotent.
 func (s *Scheduler) Start() {
 	for {
@@ -596,22 +1182,21 @@ func (s *Scheduler) Start() {
 			return
 		}
 		s.started = true
-		if !s.cfg.SchedulerEnabled {
-			s.mu.Unlock()
-			return
-		}
-		if s.loopRunning && s.loopStopping {
-			done := s.loopDone
-			s.mu.Unlock()
-			<-done
-			continue
-		}
-		if !s.loopRunning {
-			s.startLoopLocked()
+		if s.cfg.SchedulerEnabled {
+			if s.loopRunning && s.loopStopping {
+				done := s.loopDone
+				s.mu.Unlock()
+				<-done
+				continue
+			}
+			if !s.loopRunning {
+				s.startLoopLocked()
+			}
 		}
 		s.mu.Unlock()
-		return
+		break
 	}
+	s.syncSessionLoop()
 }
 
 // Reconfigure atomically applies a new configuration.
@@ -637,13 +1222,14 @@ func (s *Scheduler) Reconfigure(cfg config.Config) {
 		if done != nil {
 			<-done
 		}
+		s.syncSessionLoop()
 		return
 	}
 
 	for {
 		if s.shutDown || s.quiesced || !s.cfg.SchedulerEnabled {
 			s.mu.Unlock()
-			return
+			break
 		}
 		if s.loopRunning && s.loopStopping {
 			done := s.loopDone
@@ -655,14 +1241,15 @@ func (s *Scheduler) Reconfigure(cfg config.Config) {
 		if s.started && !s.loopRunning {
 			s.startLoopLocked()
 			s.mu.Unlock()
-			return
+			break
 		}
 		if s.loopRunning {
 			s.signalReconfigLocked()
 		}
 		s.mu.Unlock()
-		return
+		break
 	}
+	s.syncSessionLoop()
 }
 
 // Quiesce stops scheduling new task runs and waits for the loop and all currently
@@ -670,15 +1257,24 @@ func (s *Scheduler) Reconfigure(cfg config.Config) {
 func (s *Scheduler) Quiesce(ctx context.Context) error {
 	s.mu.Lock()
 	s.quiesced = true
-	var loopDone chan struct{}
+	s.closeDeferredStopLocked()
+	var loopDone, sessDone chan struct{}
 	if s.loopRunning {
 		s.loopStopping = true
 		s.loopCancel()
 		loopDone = s.loopDone
 	}
+	if s.sessionLoopRunning {
+		s.sessionLoopStopping = true
+		s.sessionLoopCancel()
+		sessDone = s.sessionLoopDone
+	}
 	s.mu.Unlock()
 
 	if err := waitChannel(ctx, loopDone); err != nil {
+		return err
+	}
+	if err := waitChannel(ctx, sessDone); err != nil {
 		return err
 	}
 	return s.waitTasksIdle(ctx)
@@ -690,11 +1286,17 @@ func (s *Scheduler) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.shutDown = true
 	s.quiesced = true
-	var loopDone chan struct{}
+	s.closeDeferredStopLocked()
+	var loopDone, sessDone chan struct{}
 	if s.loopRunning {
 		s.loopStopping = true
 		s.loopCancel()
 		loopDone = s.loopDone
+	}
+	if s.sessionLoopRunning {
+		s.sessionLoopStopping = true
+		s.sessionLoopCancel()
+		sessDone = s.sessionLoopDone
 	}
 	cancelTasks := s.taskBaseCancel
 	s.mu.Unlock()
@@ -704,6 +1306,9 @@ func (s *Scheduler) Shutdown(ctx context.Context) error {
 	}
 
 	if err := waitChannel(ctx, loopDone); err != nil {
+		return err
+	}
+	if err := waitChannel(ctx, sessDone); err != nil {
 		return err
 	}
 	return s.waitTasksIdle(ctx)
@@ -1086,6 +1691,10 @@ func (s *Scheduler) SetAccountSkipTasks(ctx context.Context, authIndex string, s
 		unlock()
 		return AccountSnapshot{}, ErrAccountReadOnly
 	}
+	if s.isSubdirectoryAuthFile(acct, resp) {
+		unlock()
+		return AccountSnapshot{}, ErrAccountReadOnly
+	}
 	// Never fall back to cred.FileName(): that would synthesize a new physical
 	// auth file for a credential that had no backing file name.
 	fileName := firstNonEmpty(resp.Name, acct.FileName)
@@ -1123,10 +1732,10 @@ func findAccountByAuthIndex(accounts []loadedAccount, authIndex string) (loadedA
 // AccountSnapshot.Growth. It only issues HTTP GET requests: it never mutates
 // check-in, buddy adoption, travel depart/claim, lottery, or task claims.
 //
-// Global and CN enterprise accounts make zero upstream growth calls and simply
-// return their current snapshot. Disabled accounts return their current
-// snapshot without calling upstream. An unknown auth_index yields
-// ErrAccountNotFound; a quiesced or shut down scheduler yields
+// Global, CN enterprise, and CN desktop accounts make zero upstream growth
+// calls and simply return their current snapshot. Disabled accounts return
+// their current snapshot without calling upstream. An unknown auth_index
+// yields ErrAccountNotFound; a quiesced or shut down scheduler yields
 // ErrSchedulerStopped.
 func (s *Scheduler) RefreshAccountGrowth(ctx context.Context, authIndex string) (AccountSnapshot, error) {
 	authIndex = strings.TrimSpace(authIndex)
@@ -1161,9 +1770,11 @@ func (s *Scheduler) RefreshAccountGrowth(ctx context.Context, authIndex string) 
 		return AccountSnapshot{}, ErrAccountNotFound
 	}
 
-	// Global and CN enterprise accounts have no personal growth surface:
-	// zero upstream calls, just the current snapshot.
-	if acct.Region != region.RegionCN || strings.TrimSpace(acct.Cred.EnterpriseID) != "" {
+	// Global, CN enterprise, and CN desktop accounts have no verified personal
+	// growth surface: zero upstream calls, just the current snapshot.
+	if acct.Region != region.RegionCN ||
+		strings.TrimSpace(acct.Cred.EnterpriseID) != "" ||
+		acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
 		return s.buildAccountSnapshot(acct), nil
 	}
 	if s.httpClient == nil {
@@ -1174,9 +1785,8 @@ func (s *Scheduler) RefreshAccountGrowth(ctx context.Context, authIndex string) 
 	defer unlock()
 
 	cfg := s.snapshotConfig()
-	ep := cfg.Endpoints(acct.Region)
+	ep := cfg.EndpointsForProfile(acct.Region, acct.Cred.EffectiveCNProfile())
 	headers := region.BillingHeaders(acct.Region, ep, cfg.HeaderOptions(), acct.Cred.AccountContext())
-
 	probed := 0
 	lastErr := ""
 	get := func(url string) (pluginapi.HTTPResponse, bool) {
@@ -1195,9 +1805,9 @@ func (s *Scheduler) RefreshAccountGrowth(ctx context.Context, authIndex string) 
 		}
 		// Never auto-disable or mutate credentials on a read-only probe:
 		// 401/403 just counts as a failed probe.
-		code, msg := parseAPICodeMessage(resp.Body)
+		code, _ := parseAPICodeMessage(resp.Body)
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 || code != 0 {
-			lastErr = fmt.Sprintf("status=%d code=%d msg=%s", resp.StatusCode, code, msg)
+			lastErr = fmt.Sprintf("status=%d code=%d", resp.StatusCode, code)
 			return pluginapi.HTTPResponse{}, false
 		}
 		return resp, true
@@ -1486,6 +2096,12 @@ func (s *Scheduler) runAccountTask(
 	pacer *AccountPacer,
 	manual bool,
 ) AccountTaskResult {
+	if acct.Region == region.RegionCN && s.isCNBreakerOpen() {
+		acctRes := newAccountResult(acct)
+		acctRes.Status = "skipped_circuit_open"
+		acctRes.Message = "CN revocation circuit breaker is open"
+		return acctRes
+	}
 	switch kind {
 	case TaskCheckin:
 		return s.runCheckinAccount(ctx, cfg, acct, pacer)
@@ -1688,13 +2304,14 @@ func (s *Scheduler) Status() StatusSnapshot {
 	sort.Slice(runningTasks, func(i, j int) bool { return runningTasks[i] < runningTasks[j] })
 
 	return StatusSnapshot{
-		Running:             s.loopRunning,
-		SchedulerEnabled:    cfg.SchedulerEnabled,
-		ExperimentalEnabled: cfg.ExperimentalActivityTasksEnabled,
-		RunningTasks:        runningTasks,
-		NextRuns:            nextRuns,
-		LastRuns:            lastRuns,
-		AccountCounts:       s.accountCounts,
+		Running:                s.loopRunning,
+		SchedulerEnabled:       cfg.SchedulerEnabled,
+		ExperimentalEnabled:    cfg.ExperimentalActivityTasksEnabled,
+		RunningTasks:           runningTasks,
+		NextRuns:               nextRuns,
+		LastRuns:               lastRuns,
+		AccountCounts:          s.accountCounts,
+		SessionRevokedAccounts: s.sessionRevokedAccounts,
 	}
 }
 
@@ -1743,9 +2360,25 @@ func (s *Scheduler) Accounts(ctx context.Context) []AccountSnapshot {
 // buildAccountSnapshot overlays cached runtime metadata (balance, last task
 // outcomes, growth) onto an enumerated account without exposing secrets.
 func (s *Scheduler) buildAccountSnapshot(acct loadedAccount) AccountSnapshot {
+	refresherRevoked := false
+	if rc, ok := s.refresher.(revocationChecker); ok && rc != nil {
+		refresherRevoked = rc.IsSessionRevoked(acct.Cred)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := s.nowLocked()
+	consecutiveFailures := acct.Cred.ConsecutiveAuthFailures
+	genFP := authGenerationFingerprint(acct.Cred)
+	if mem, ok := s.lookupMemoryAuthStateLocked(acct.Key, genFP, now); ok {
+		if mem.consecutiveAuthFailures > consecutiveFailures {
+			consecutiveFailures = mem.consecutiveAuthFailures
+		}
+	}
+	sessionRevoked := acct.Cred.IsRevokedForCurrentRT() ||
+		s.isRevokedInMemoryLocked(acct.Key, acct.Cred, now) ||
+		refresherRevoked
 	snap := AccountSnapshot{
 		AccountKey:              acct.Key,
 		AuthIndex:               acct.AuthIndex,
@@ -1761,8 +2394,10 @@ func (s *Scheduler) buildAccountSnapshot(acct loadedAccount) AccountSnapshot {
 		DisabledReason:          acct.Cred.DisabledReason,
 		DisabledBy:              acct.Cred.DisabledBy,
 		IsEnterprise:            strings.TrimSpace(acct.Cred.EnterpriseID) != "",
+		CNProfile:               acct.Cred.EffectiveCNProfile(),
+		SessionRevoked:          sessionRevoked,
 		SkipTasks:               acct.Cred.SkipTasks,
-		ConsecutiveAuthFailures: acct.Cred.ConsecutiveAuthFailures,
+		ConsecutiveAuthFailures: consecutiveFailures,
 	}
 	if bal, ok := s.balanceCache[acct.Key]; ok {
 		balCopy := bal
@@ -2281,6 +2916,7 @@ func (s *Scheduler) recordAccountTaskOutcome(key string, kind TaskKind, at time.
 
 func (s *Scheduler) updateAccountCounts(accounts []loadedAccount) {
 	counts := AccountCounts{Total: len(accounts)}
+	revokedCount := 0
 	for _, a := range accounts {
 		switch a.Region {
 		case region.RegionCN:
@@ -2291,9 +2927,13 @@ func (s *Scheduler) updateAccountCounts(accounts []loadedAccount) {
 		if a.Disabled {
 			counts.Disabled++
 		}
+		if s.isSessionRevoked(a.Key, a.Cred) {
+			revokedCount++
+		}
 	}
 	s.mu.Lock()
 	s.accountCounts = counts
+	s.sessionRevokedAccounts = revokedCount
 	s.mu.Unlock()
 }
 

@@ -1,15 +1,19 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,8 +46,10 @@ var (
 	ErrSchedulerStopped = errors.New("scheduler is stopped")
 	// ErrAccountNotFound is returned when a single-account operation names an unknown auth_index.
 	ErrAccountNotFound = errors.New("scheduler: account not found")
-	// ErrAccountReadOnly is returned when a single-account mutation targets a runtime-only credential.
+	// ErrAccountReadOnly is returned when a single-account mutation targets a runtime-only or subdirectory credential.
 	ErrAccountReadOnly = errors.New("scheduler: account is runtime-only")
+	// ErrSubdirectoryAuthReadOnly is returned when opt-in host.auth.save refuses to blind-write a subdirectory auth file.
+	ErrSubdirectoryAuthReadOnly = errors.New("scheduler: cannot safely save subdirectory auth file via host.auth.save")
 )
 
 var defaultCheckinRetryDelays = []time.Duration{
@@ -76,6 +82,10 @@ type BalanceSnapshot struct {
 // TokenRefresher decouples scheduler refresh calls from internal/oauth.
 type TokenRefresher interface {
 	RefreshCredential(ctx context.Context, cred authstore.Credential) (authstore.Credential, error)
+}
+
+type forceTokenRefresher interface {
+	ForceRefreshCredential(ctx context.Context, cred authstore.Credential) (authstore.Credential, error)
 }
 
 // BalanceFetcher decouples scheduler balance queries from internal/quota.
@@ -153,6 +163,9 @@ func ClassifyRefreshError(err error) RefreshErrorKind {
 			pe.Code == pluginabi.ErrorCodeTransientRateLimit ||
 			pe.Code == pluginabi.ErrorCodeCredentialQuota {
 			return RefreshErrorRateLimit
+		}
+		if strings.EqualFold(pe.Code, "upstream_temporary") || pe.HTTPStatus == http.StatusServiceUnavailable {
+			return RefreshErrorOther
 		}
 		if containsSessionDeadMarker(pe.Code) || containsSessionDeadMarker(pe.Message) {
 			return RefreshErrorSessionDead
@@ -351,6 +364,8 @@ type AccountSnapshot struct {
 	DisabledReason          string                 `json:"disabled_reason,omitempty"`
 	DisabledBy              string                 `json:"disabled_by,omitempty"`
 	IsEnterprise            bool                   `json:"is_enterprise,omitempty"`
+	CNProfile               string                 `json:"cn_profile,omitempty"`
+	SessionRevoked          bool                   `json:"session_revoked,omitempty"`
 	SkipTasks               bool                   `json:"skip_tasks"`
 	ConsecutiveAuthFailures int                    `json:"consecutive_auth_failures"`
 	Balance                 *BalanceSnapshot       `json:"balance,omitempty"`
@@ -468,6 +483,15 @@ func (s *Scheduler) enumerateAccounts(ctx context.Context) ([]loadedAccount, err
 			if id = strings.TrimSpace(id); id != "" {
 				s.authIDToIndex[id] = authIndex
 			}
+		}
+		if s.authMetaByIndex == nil {
+			s.authMetaByIndex = make(map[string]cachedAccountMeta)
+		}
+		s.authMetaByIndex[authIndex] = cachedAccountMeta{
+			provider:     cred.ProviderID(),
+			uid:          strings.TrimSpace(cred.UID),
+			fileName:     fileName,
+			runtimeEntry: runtimeEntry,
 		}
 		s.keyDisabled[key] = disabled
 		if !disabled {
@@ -618,24 +642,84 @@ func (s *Scheduler) lockAccount(key string) func() {
 }
 
 func cloneCredential(cred authstore.Credential) authstore.Credential {
-	cp := cred
-	if cred.Extra != nil {
-		cp.Extra = make(map[string]any, len(cred.Extra))
-		for k, v := range cred.Extra {
-			cp.Extra[k] = v
+	return cred.Clone()
+}
+
+// isSubdirectoryAuthFile reports whether acct/resp points to a credential stored
+// inside a subdirectory of AuthDir (which CPA's host.auth.save cannot target
+// safely because host.auth.save always writes to AuthDir/<basename>).
+func (s *Scheduler) isSubdirectoryAuthFile(acct loadedAccount, resp pluginapi.HostAuthGetResponse) bool {
+	for _, candidate := range []string{acct.RuntimeEntry.ID, resp.Name, acct.FileName} {
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed != "" && strings.ContainsAny(trimmed, "/\\") {
+			return true
 		}
 	}
-	return cp
+	filePath := strings.TrimSpace(firstNonEmpty(resp.Path, acct.RuntimeEntry.Path))
+	if filePath == "" {
+		return false
+	}
+	cleanPath := filepath.Clean(filePath)
+	if !filepath.IsAbs(cleanPath) {
+		return filepath.Dir(cleanPath) != "."
+	}
+	authDir := s.getHostAuthDir()
+	if authDir == "" {
+		// Conservative refusal: an absolute path without an observed host
+		// AuthDir cannot be proven to live in AuthDir root.
+		return true
+	}
+	cleanDir := filepath.Clean(authDir)
+	if !filepath.IsAbs(cleanDir) {
+		if absDir, err := filepath.Abs(cleanDir); err == nil {
+			cleanDir = absDir
+		}
+	}
+	return filepath.Clean(filepath.Dir(cleanPath)) != cleanDir
 }
+
+// canSafelyPersistAccount checks via AuthGet + isSubdirectoryAuthFile whether
+// acct can be safely written through host.auth.save before consuming a one-shot
+// refresh token upstream.
+func (s *Scheduler) canSafelyPersistAccount(ctx context.Context, acct loadedAccount) bool {
+	if s == nil || s.authHost == nil {
+		return false
+	}
+	if s.isSubdirectoryAuthFile(acct, pluginapi.HostAuthGetResponse{}) {
+		return false
+	}
+	if strings.TrimSpace(acct.AuthIndex) == "" {
+		return false
+	}
+	resp, err := s.authHost.AuthGet(ctx, acct.AuthIndex)
+	if err != nil {
+		return false
+	}
+	return !s.isSubdirectoryAuthFile(acct, resp)
+}
+
+var errAbortedByNewerRelogin = errors.New("credential save aborted: newer re-login recorded")
 
 // mutateCredential serializes credential read-modify-write updates per account.
 // It reloads the latest persisted credential JSON, applies mutate to that copy,
-// and persists the result so concurrent token rotation or user Extra edits are
-// never clobbered by a stale in-memory snapshot.
+// and persists the result ONLY when mutate returns changed=true, so concurrent
+// token rotation or user Extra edits are never clobbered by a stale in-memory
+// snapshot. If AuthGet or authstore.Parse fails, or if the credential lives in
+// a subdirectory that host.auth.save cannot safely address, it returns an error
+// immediately and aborts saving.
 func (s *Scheduler) mutateCredential(
 	ctx context.Context,
 	acct loadedAccount,
-	mutate func(latest *authstore.Credential),
+	mutate func(latest *authstore.Credential) bool,
+) (authstore.Credential, error) {
+	return s.mutateCredentialWithReloginGuard(ctx, acct, time.Time{}, mutate)
+}
+
+func (s *Scheduler) mutateCredentialWithReloginGuard(
+	ctx context.Context,
+	acct loadedAccount,
+	reloginGuardObservedAt time.Time,
+	mutate func(latest *authstore.Credential) bool,
 ) (authstore.Credential, error) {
 	if s.authHost == nil {
 		return authstore.Credential{}, errors.New("auth host unavailable")
@@ -643,52 +727,134 @@ func (s *Scheduler) mutateCredential(
 	unlock := s.lockAccount(firstNonEmpty(acct.AuthIndex, acct.FileName, acct.Key))
 	defer unlock()
 
-	latest := cloneCredential(acct.Cred)
-	if resp, err := s.authHost.AuthGet(ctx, acct.AuthIndex); err != nil {
-		s.log(ctx, "warn", "scheduler failed to reload latest credential before save; using snapshot", map[string]any{
+	reloginReg := acct.Region
+	if !reloginReg.Valid() {
+		reloginReg = acct.Cred.RegionEnum()
+	}
+	reloginUID := strings.TrimSpace(acct.Cred.UID)
+	var unlockRelogin func()
+	if reloginReg.Valid() && reloginUID != "" {
+		unlockRelogin = s.lockReloginAccount(reloginReg, reloginUID)
+		defer func() {
+			if unlockRelogin != nil {
+				unlockRelogin()
+			}
+		}()
+	}
+
+	if !reloginGuardObservedAt.IsZero() && reloginReg.Valid() && reloginUID != "" {
+		if genKey := acct.Cred.GenerationKey(); genKey != "" && s.hasNewerRelogin(reloginReg, reloginUID, genKey, reloginGuardObservedAt) {
+			s.log(ctx, "info", "scheduler aborted stale revocation save: newer re-login recorded", map[string]any{
+				"account":    acct.Key,
+				"uid_masked": acct.Cred.MaskedUID(),
+			})
+			return acct.Cred, errAbortedByNewerRelogin
+		}
+	}
+
+	resp, err := s.authHost.AuthGet(ctx, acct.AuthIndex)
+	if err != nil {
+		s.log(ctx, "error", "scheduler failed to reload latest credential before save; aborting save", map[string]any{
 			"account":    acct.Key,
 			"auth_index": acct.AuthIndex,
 			"error":      err.Error(),
 		})
-	} else if parsed, handled, parseErr := authstore.Parse(resp.JSON, acct.Provider); parseErr != nil || !handled {
-		s.log(ctx, "warn", "scheduler failed to parse latest credential before save; using snapshot", map[string]any{
+		return authstore.Credential{}, fmt.Errorf("reload credential %s before save: %w", acct.AuthIndex, err)
+	}
+	latest, handled, parseErr := authstore.Parse(resp.JSON, acct.Provider)
+	if parseErr != nil || !handled {
+		s.log(ctx, "error", "scheduler failed to parse latest credential before save; aborting save", map[string]any{
 			"account":    acct.Key,
 			"auth_index": acct.AuthIndex,
 		})
-	} else {
-		latest = parsed
+		if parseErr != nil {
+			return authstore.Credential{}, fmt.Errorf("parse latest credential %s before save: %w", acct.AuthIndex, parseErr)
+		}
+		return authstore.Credential{}, fmt.Errorf("parse latest credential %s before save: unrecognized payload", acct.AuthIndex)
+	}
+	if s.isSubdirectoryAuthFile(acct, resp) {
+		s.log(ctx, "warn", "scheduler refused blind host.auth.save for subdirectory auth file", map[string]any{
+			"account":    acct.Key,
+			"auth_index": acct.AuthIndex,
+		})
+		return latest, ErrSubdirectoryAuthReadOnly
 	}
 
-	if mutate != nil {
-		mutate(&latest)
+	if unlockRelogin == nil && latest.RegionEnum().Valid() && strings.TrimSpace(latest.UID) != "" {
+		unlockRelogin = s.lockReloginAccount(latest.RegionEnum(), latest.UID)
+		defer func() {
+			if unlockRelogin != nil {
+				unlockRelogin()
+			}
+		}()
 	}
-	if err := s.persistCredential(ctx, acct.FileName, latest); err != nil {
+
+	changed := true
+	if mutate != nil {
+		changed = mutate(&latest)
+	}
+	if !changed {
+		return latest, nil
+	}
+	// Note: CPA's host.auth.save is a non-CAS full-file write. Holding the
+	// shared ReloginTracker per-account lock across AuthGet + HasNewerRelogin +
+	// host.auth.save serializes delayed revocation persistence against PollLogin
+	// completion in this process; out-of-process edits remain bounded by the
+	// host's non-CAS save API.
+	if !reloginGuardObservedAt.IsZero() || latest.IsRevokedForCurrentRT() {
+		obsAt := reloginGuardObservedAt
+		if obsAt.IsZero() && latest.SessionRevokedAt > 0 {
+			obsAt = time.Unix(latest.SessionRevokedAt, 0)
+		}
+		if s.hasNewerRelogin(latest.RegionEnum(), latest.UID, latest.GenerationKey(), obsAt) {
+			s.log(ctx, "info", "scheduler aborted stale revocation save: newer re-login recorded", map[string]any{
+				"account":    acct.Key,
+				"uid_masked": latest.MaskedUID(),
+			})
+			return latest, errAbortedByNewerRelogin
+		}
+	}
+	saveName := firstNonEmpty(resp.Name, acct.FileName)
+	if err := s.persistCredential(ctx, saveName, latest); err != nil {
 		return latest, err
 	}
 	return latest, nil
 }
 
+// reloadAccountCredential reloads the latest persisted credential for acct
+// without mutating it. Returns (latest, true) on success, or (acct.Cred, false)
+// when AuthGet/Parse fails or authHost is unavailable.
+func (s *Scheduler) reloadAccountCredential(ctx context.Context, acct loadedAccount) (authstore.Credential, bool) {
+	if s.authHost == nil || strings.TrimSpace(acct.AuthIndex) == "" {
+		return acct.Cred, false
+	}
+	resp, err := s.authHost.AuthGet(ctx, acct.AuthIndex)
+	if err != nil {
+		return acct.Cred, false
+	}
+	latest, handled, parseErr := authstore.Parse(resp.JSON, acct.Provider)
+	if parseErr != nil || !handled {
+		return acct.Cred, false
+	}
+	return latest, true
+}
+
 // applyRefreshedToken merges a refreshed token delta onto the latest on-disk credential,
-// preserving concurrent user edits to Extra and newer token rotations. It never
-// clears a manual user disable; only auto-disables set by the scheduler are
-// cleared on a successful refresh.
-func applyRefreshedToken(latest *authstore.Credential, acctCred, refreshed authstore.Credential, now int64) {
-	if latest.LastRefreshAt > acctCred.LastRefreshAt &&
-		latest.AccessToken != acctCred.AccessToken &&
-		refreshed.LastRefreshAt <= latest.LastRefreshAt {
-		// A newer token was already persisted by another writer; do not regress it,
-		// but still clear stale failure state from this successful refresh.
-		latest.ConsecutiveAuthFailures = 0
-		if latest.IsAutoDisabled() {
-			latest.Disabled = false
-			latest.DisabledReason = ""
-			latest.DisabledBy = ""
-		}
-		return
+// preserving concurrent user edits to Extra and newer token rotations (including
+// same-second rotations). It never clears a manual user disable; only auto-disables
+// set by the scheduler are cleared on a successful refresh.
+func applyRefreshedToken(latest *authstore.Credential, acctCred, refreshed authstore.Credential, now int64) bool {
+	if strings.TrimSpace(latest.RefreshToken) != strings.TrimSpace(acctCred.RefreshToken) ||
+		strings.TrimSpace(latest.AccessToken) != strings.TrimSpace(acctCred.AccessToken) {
+		// Another writer updated the credential since acctCred was loaded;
+		// do not overwrite tokens and never clear the newer generation's
+		// failure/revocation/disable state.
+		return false
 	}
 	latest.AccessToken = refreshed.AccessToken
 	latest.RefreshToken = refreshed.RefreshToken
 	latest.ExpiresAt = refreshed.ExpiresAt
+	latest.RefreshExpiresAt = refreshed.RefreshExpiresAt
 	if refreshed.Domain != "" {
 		latest.Domain = refreshed.Domain
 	}
@@ -697,11 +863,13 @@ func applyRefreshedToken(latest *authstore.Credential, acctCred, refreshed auths
 		latest.LastRefreshAt = now
 	}
 	latest.ConsecutiveAuthFailures = 0
+	latest.ClearSessionRevoked()
 	if latest.IsAutoDisabled() {
 		latest.Disabled = false
 		latest.DisabledReason = ""
 		latest.DisabledBy = ""
 	}
+	return true
 }
 
 func (s *Scheduler) handleAuthFailure(
@@ -712,6 +880,226 @@ func (s *Scheduler) handleAuthFailure(
 	kind RefreshErrorKind,
 	cause error,
 ) (authstore.Credential, bool, error) {
+	code, status := extractSafeAuthMeta(kind, cause)
+	return s.handleAuthFailureMeta(ctx, cfg, acct, cred, kind, code, status, true, s.now())
+}
+
+func extractSafeAuthMeta(kind RefreshErrorKind, cause error) (upstreamCode string, httpStatus int) {
+	if kind == RefreshErrorSessionDead {
+		upstreamCode = "12153"
+		httpStatus = http.StatusUnauthorized
+	} else if kind == RefreshErrorAuthRejected {
+		httpStatus = http.StatusUnauthorized
+	}
+	var pe *pluginabi.Error
+	if errors.As(cause, &pe) && pe != nil {
+		if pe.HTTPStatus > 0 {
+			httpStatus = pe.HTTPStatus
+		}
+	}
+	return upstreamCode, httpStatus
+}
+
+// RecordExternalAuthFailure records an auth 401 or confirmed session revocation
+// reported by the executor or oauth provider, resolving authID/cred to a
+// loadedAccount via cached metadata or a bounded enumerateAccounts fallback.
+func (s *Scheduler) RecordExternalAuthFailure(
+	ctx context.Context,
+	authID string,
+	cred authstore.Credential,
+	cls authstore.Auth401Classification,
+	httpStatus int,
+	observedAt time.Time,
+) {
+	_ = s.recordExternalAuthFailureInternal(ctx, authID, cred, cls, httpStatus, observedAt)
+}
+
+func (s *Scheduler) recordExternalAuthFailureInternal(
+	ctx context.Context,
+	authID string,
+	cred authstore.Credential,
+	cls authstore.Auth401Classification,
+	httpStatus int,
+	observedAt time.Time,
+) (persisted bool) {
+	if s == nil {
+		return false
+	}
+	var kind RefreshErrorKind
+	switch cls.Kind {
+	case authstore.Auth401SessionRevoked:
+		kind = RefreshErrorSessionDead
+	case authstore.Auth401TokenRejected:
+		kind = RefreshErrorAuthRejected
+	default:
+		return false
+	}
+	if observedAt.IsZero() {
+		observedAt = s.now()
+	}
+
+	cfg := s.snapshotConfig()
+	acct, found := s.resolveExternalAccount(ctx, authID, cred)
+	if !found {
+		// External revocations from Executor / OAuth already recorded into the CN
+		// breaker synchronously; do not record a second time here.
+		s.recordMemoryAuthFailure(
+			accountKey(cred, authID),
+			authGenerationFingerprint(cred),
+			cred.ConsecutiveAuthFailures,
+			kind,
+			observedAt,
+		)
+		return false
+	}
+	_, _, matchedAndSaved, _ := s.handleAuthFailureMetaInternal(ctx, cfg, acct, cred, kind, cls.UpstreamCode, httpStatus, false, observedAt)
+	return matchedAndSaved
+}
+
+func (s *Scheduler) resolveExternalAccount(ctx context.Context, authID string, cred authstore.Credential) (loadedAccount, bool) {
+	trimmedID := strings.TrimSpace(authID)
+	credProvider := cred.ProviderID()
+	credUID := strings.TrimSpace(cred.UID)
+	keyHint := accountKey(cred, trimmedID)
+
+	s.mu.Lock()
+	var authIndex string
+	if trimmedID != "" {
+		if idx, ok := s.authIDToIndex[trimmedID]; ok && idx != "" {
+			authIndex = idx
+		} else if _, ok := s.authMetaByIndex[trimmedID]; ok {
+			authIndex = trimmedID
+		}
+	}
+	if authIndex == "" && keyHint != "" {
+		authIndex = s.keyToAuthIndex[keyHint]
+	}
+	if authIndex == "" && credUID != "" {
+		authIndex = s.keyToAuthIndex[credProvider+":"+credUID]
+	}
+	if authIndex != "" {
+		if meta, ok := s.authMetaByIndex[authIndex]; ok {
+			providerMatch := meta.provider == "" || meta.provider == credProvider
+			uidMatch := credUID == "" || meta.uid == "" || meta.uid == credUID
+			if providerMatch && uidMatch {
+				key := accountKey(cred, meta.fileName)
+				disabled := s.keyDisabled[key]
+				s.mu.Unlock()
+				return loadedAccount{
+					Key:          key,
+					AuthIndex:    authIndex,
+					FileName:     meta.fileName,
+					Region:       cred.RegionEnum(),
+					Provider:     credProvider,
+					Cred:         cred,
+					RuntimeEntry: meta.runtimeEntry,
+					Disabled:     disabled,
+				}, true
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	if s.authHost == nil {
+		return loadedAccount{}, false
+	}
+	accounts, err := s.enumerateAccounts(ctx)
+	if err != nil {
+		s.log(ctx, "warn", "scheduler failed to enumerate accounts for external auth failure", map[string]any{
+			"auth_id": trimmedID,
+			"error":   err.Error(),
+		})
+		return loadedAccount{}, false
+	}
+
+	// Pass 1: exact identifier match within the same provider.
+	if trimmedID != "" {
+		trimmedBase := filepath.Base(trimmedID)
+		for _, a := range accounts {
+			if a.Provider != credProvider {
+				continue
+			}
+			if a.AuthIndex == trimmedID ||
+				strings.TrimSpace(a.RuntimeEntry.ID) == trimmedID ||
+				strings.TrimSpace(a.FileName) == trimmedID ||
+				(trimmedBase != "" && trimmedBase != "." && filepath.Base(a.FileName) == trimmedBase) {
+				return a, true
+			}
+		}
+	}
+	// Pass 2: credential identity fallback (UID, key, or token generation fingerprint).
+	genFP := cred.SessionRevocationFingerprint()
+	for _, a := range accounts {
+		if a.Provider != credProvider {
+			continue
+		}
+		if credUID != "" && strings.TrimSpace(a.Cred.UID) == credUID {
+			return a, true
+		}
+		if a.Key == keyHint {
+			return a, true
+		}
+		if genFP != "" && a.Cred.SessionRevocationFingerprint() == genFP {
+			return a, true
+		}
+	}
+	return loadedAccount{}, false
+}
+
+func (s *Scheduler) handleAuthFailureMeta(
+	ctx context.Context,
+	cfg config.Config,
+	acct loadedAccount,
+	cred authstore.Credential,
+	kind RefreshErrorKind,
+	upstreamCode string,
+	httpStatus int,
+	recordBreaker bool,
+	observedAt time.Time,
+) (authstore.Credential, bool, error) {
+	updated, autoDisabled, _, err := s.handleAuthFailureMetaInternal(ctx, cfg, acct, cred, kind, upstreamCode, httpStatus, recordBreaker, observedAt)
+	return updated, autoDisabled, err
+}
+
+func (s *Scheduler) handleAuthFailureMetaInternal(
+	ctx context.Context,
+	cfg config.Config,
+	acct loadedAccount,
+	cred authstore.Credential,
+	kind RefreshErrorKind,
+	upstreamCode string,
+	httpStatus int,
+	recordBreaker bool,
+	observedAt time.Time,
+) (authstore.Credential, bool, bool, error) {
+	now := observedAt
+	if now.IsZero() {
+		now = s.now()
+	}
+	isConfirmedRevocation := kind == RefreshErrorSessionDead
+
+	// Default Option A contract for non-confirmed auth rejections: when
+	// AutoDisableOnAuthRejected is false and this is NOT a confirmed session
+	// revocation, the scheduler MUST NEVER write physical auth JSON via
+	// host.auth.save. Track consecutive auth failures strictly in bounded
+	// per-(account, rtFP) in-memory state instead.
+	if !isConfirmedRevocation && !cfg.AutoDisableOnAuthRejected {
+		latest := cred.Clone()
+		if reloaded, ok := s.reloadAccountCredential(ctx, acct); ok {
+			if strings.TrimSpace(reloaded.AccessToken) != strings.TrimSpace(cred.AccessToken) ||
+				strings.TrimSpace(reloaded.RefreshToken) != strings.TrimSpace(cred.RefreshToken) {
+				return reloaded, false, false, nil
+			}
+			latest = reloaded
+		}
+		genFP := authGenerationFingerprint(latest)
+		mem := s.recordMemoryAuthFailure(acct.Key, genFP, latest.ConsecutiveAuthFailures, kind, now)
+		if mem.consecutiveAuthFailures > latest.ConsecutiveAuthFailures {
+			latest.ConsecutiveAuthFailures = mem.consecutiveAuthFailures
+		}
+		return latest, false, false, nil
+	}
+
 	threshold := cfg.AuthFailureDisableThreshold
 	if threshold <= 0 {
 		threshold = 3
@@ -722,31 +1110,58 @@ func (s *Scheduler) handleAuthFailure(
 	s.disableMu.Lock()
 	defer s.disableMu.Unlock()
 
-	// Evaluate the pool-empty guard BEFORE taking the per-account lock and
-	// entering mutateCredential, so host I/O stays out of the
-	// disableMu → acctLocks lock chain. The guard decision only depends on
-	// acct + cfg; whether the threshold is actually reached is decided inside
-	// mutateCredential from the freshly reloaded failure count. Skip the
-	// enumeration entirely when auto-disable is off (nothing could disable).
-	guardStatus, guardOK := poolGuardSafe, true
-	if cfg.AutoDisableOnAuthRejected {
+	autoDisableRevoked := isConfirmedRevocation && cfg.AutoDisableOnSessionRevoked
+	needThresholdDisable := !autoDisableRevoked && cfg.AutoDisableOnAuthRejected
+	var guardStatus poolGuardStatus
+	guardOK := false
+	if needThresholdDisable {
 		guardStatus, guardOK = s.poolEmptyGuard(ctx, acct)
 	}
 
 	autoDisabled := false
 	poolEmptyProtected := false
-	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) {
+	sameGeneration := false
+	reloginGuardAt := now
+	updated, saveErr := s.mutateCredentialWithReloginGuard(ctx, acct, reloginGuardAt, func(latest *authstore.Credential) bool {
+		// Strict generation isolation: if another writer (e.g. CPA host or re-login)
+		// already replaced AT or RT, never penalize, revoke, disable, or save over it.
+		if strings.TrimSpace(latest.AccessToken) != strings.TrimSpace(cred.AccessToken) ||
+			strings.TrimSpace(latest.RefreshToken) != strings.TrimSpace(cred.RefreshToken) {
+			return false
+		}
+		sameGeneration = true
+		// Skip redundant disk writes when this generation is already persisted as
+		// confirmed revoked and no additional disable transition is required.
+		if isConfirmedRevocation && latest.IsRevokedForCurrentRT() && (!autoDisableRevoked || latest.Disabled) {
+			return false
+		}
 		latest.ConsecutiveAuthFailures++
+		if isConfirmedRevocation {
+			// Always persist confirmed revocation metadata bound to the current generation.
+			latest.MarkSessionRevoked(now)
+		}
 		// Never overwrite a manual user disable with scheduler auto-disable provenance,
-		// otherwise a later keepalive recovery would unexpectedly re-enable it.
+		// otherwise a later keepalive recovery or re-login would unexpectedly re-enable it.
 		if latest.Disabled && !latest.IsAutoDisabled() {
-			return
+			return true
 		}
-		if !cfg.AutoDisableOnAuthRejected || latest.ConsecutiveAuthFailures < threshold {
-			return
+		if autoDisableRevoked {
+			// Confirmed session revocation with auto_disable_on_session_revoked=true:
+			// exempt from single-account poolEmptyGuard and failure threshold.
+			latest.Disabled = true
+			latest.DisabledBy = authstore.DisabledBySchedulerAuth
+			latest.DisabledReason = authstore.SafeAuthDisabledReason(
+				latest.ConsecutiveAuthFailures,
+				string(kind),
+				upstreamCode,
+				httpStatus,
+			)
+			autoDisabled = true
+			return true
 		}
-		// provider/region pool. When it trips, persist the incremented failure
-		// counter and keep the credential enabled so the region stays routable.
+		if !needThresholdDisable || latest.ConsecutiveAuthFailures < threshold {
+			return true
+		}
 		if !guardOK {
 			poolEmptyProtected = true
 			if guardStatus == poolGuardProtected {
@@ -755,24 +1170,50 @@ func (s *Scheduler) handleAuthFailure(
 					"region":  string(acct.Region),
 				})
 			}
-			return
+			return true
 		}
 		latest.Disabled = true
 		latest.DisabledBy = authstore.DisabledBySchedulerAuth
-		latest.DisabledReason = fmt.Sprintf(
-			"auto-disabled after %d consecutive auth failures (%s): %s",
+		latest.DisabledReason = authstore.SafeAuthDisabledReason(
 			latest.ConsecutiveAuthFailures,
 			string(kind),
-			truncateText(cause.Error(), 160),
+			upstreamCode,
+			httpStatus,
 		)
 		autoDisabled = true
+		return true
 	})
+	if errors.Is(saveErr, errAbortedByNewerRelogin) {
+		return updated, false, false, nil
+	}
+	if errors.Is(saveErr, ErrSubdirectoryAuthReadOnly) {
+		if strings.TrimSpace(updated.AccessToken) == strings.TrimSpace(cred.AccessToken) &&
+			strings.TrimSpace(updated.RefreshToken) == strings.TrimSpace(cred.RefreshToken) {
+			sameGeneration = true
+		}
+	}
+	if sameGeneration {
+		if recordBreaker && isConfirmedRevocation {
+			s.recordCNBreakerRevocationAt(acct.Region, cred.UID, now)
+		}
+		baseDisk := max(0, updated.ConsecutiveAuthFailures-1)
+		if errors.Is(saveErr, ErrSubdirectoryAuthReadOnly) {
+			baseDisk = updated.ConsecutiveAuthFailures
+		}
+		s.recordMemoryAuthFailure(acct.Key, authGenerationFingerprint(updated), baseDisk, kind, now)
+	} else if recordBreaker && isConfirmedRevocation && saveErr != nil {
+		// Even if persistence failed due to a host I/O error (not a newer token generation),
+		// upstream confirmed revocation for this CN UID.
+		s.recordCNBreakerRevocationAt(acct.Region, cred.UID, now)
+	}
 	if saveErr != nil {
+		autoDisabled = false
 		s.log(ctx, "error", "scheduler failed to persist auth failure state", map[string]any{
 			"account":       acct.Key,
-			"auto_disabled": autoDisabled,
+			"auto_disabled": false,
 			"error":         saveErr.Error(),
 		})
+		return updated, false, false, saveErr
 	}
 	if poolEmptyProtected {
 		s.log(ctx, "info", "scheduler pool-empty guard kept account enabled", map[string]any{
@@ -788,7 +1229,60 @@ func (s *Scheduler) handleAuthFailure(
 		}
 		s.mu.Unlock()
 	}
-	return updated, autoDisabled, saveErr
+	return updated, autoDisabled, sameGeneration, nil
+}
+
+func (s *Scheduler) classifyTaskAuthResponse(
+	ctx context.Context,
+	cfg config.Config,
+	acct loadedAccount,
+	label string,
+	reqURL string,
+	resp pluginapi.HTTPResponse,
+) (status string, errMsg string, matched bool) {
+	codeStr := ""
+	if strictCode, ok := authstore.ParseStrictJSONCode(resp.Body); ok && strictCode != 0 {
+		codeStr = strconv.Itoa(strictCode)
+	}
+	cls := authstore.ClassifyAuth401(resp.StatusCode, resp.Headers, resp.Body, codeStr)
+	if cls.Kind == authstore.Auth401None {
+		return "", "", false
+	}
+	s.log(ctx, "warn", "scheduler upstream auth rejected", authstore.Auth401DiagnosticFields(
+		resp.StatusCode,
+		cls,
+		len(resp.Body),
+		reqURL,
+		acct.Region,
+		acct.Cred.EffectiveCNProfile(),
+		acct.Cred.UID,
+		acct.Cred.RefreshToken,
+		acct.Cred.AccessToken,
+	))
+	codeLabel := firstNonEmpty(cls.UpstreamCode, "none")
+	switch cls.Kind {
+	case authstore.Auth401GatewayHTML:
+		// Bare edge HTML 401 without revocation evidence: do not penalize or auto-disable.
+		return "failed", fmt.Sprintf("%s upstream edge gateway rejected request (status=%d)", label, resp.StatusCode), true
+	case authstore.Auth401SessionRevoked:
+		_, autoDisabled, saveErr := s.handleAuthFailureMeta(ctx, cfg, acct, acct.Cred, RefreshErrorSessionDead, cls.UpstreamCode, resp.StatusCode, true, s.now())
+		if saveErr != nil {
+			return "failed", fmt.Sprintf("%s session revoked (code=%s status=%d; persist failed)", label, codeLabel, resp.StatusCode), true
+		}
+		if autoDisabled {
+			return "auto_disabled", fmt.Sprintf("%s session revoked (code=%s status=%d)", label, codeLabel, resp.StatusCode), true
+		}
+		return "auth_failed", fmt.Sprintf("%s session revoked (code=%s status=%d)", label, codeLabel, resp.StatusCode), true
+	default:
+		_, autoDisabled, saveErr := s.handleAuthFailureMeta(ctx, cfg, acct, acct.Cred, RefreshErrorAuthRejected, cls.UpstreamCode, resp.StatusCode, true, s.now())
+		if saveErr != nil {
+			return "failed", fmt.Sprintf("%s auth rejected (code=%s status=%d; persist failed)", label, codeLabel, resp.StatusCode), true
+		}
+		if autoDisabled {
+			return "auto_disabled", fmt.Sprintf("%s auth rejected (code=%s status=%d)", label, codeLabel, resp.StatusCode), true
+		}
+		return "auth_failed", fmt.Sprintf("%s auth rejected (code=%s status=%d)", label, codeLabel, resp.StatusCode), true
+	}
 }
 
 type poolGuardStatus int
@@ -822,7 +1316,7 @@ func (s *Scheduler) poolEmptyGuard(ctx context.Context, acct loadedAccount) (poo
 			(acct.FileName != "" && other.FileName == acct.FileName) {
 			continue
 		}
-		if other.Disabled {
+		if other.Disabled || s.isSessionRevoked(other.Key, other.Cred) {
 			continue
 		}
 		if other.Provider == acct.Provider && other.Region == acct.Region {
@@ -836,19 +1330,46 @@ func (s *Scheduler) poolEmptyGuard(ctx context.Context, acct loadedAccount) (poo
 }
 
 // ensureFreshCredential proactively refreshes a near-expiry or expired credential
-// before running an upstream maintenance task. On failure it populates res and
-// returns ok=false unless the token is still valid and the error is transient.
+// before running an upstream maintenance task, ONLY when cfg.ProactiveRefreshEnabled
+// is explicitly enabled. By default (Option A), CPA host owns automatic refresh so
+// maintenance tasks never race with the host for one-shot refresh tokens.
 func (s *Scheduler) ensureFreshCredential(
 	ctx context.Context,
 	cfg config.Config,
 	acct loadedAccount,
 	taskLabel string,
+	skipDesktop bool,
 	res *AccountTaskResult,
 ) (loadedAccount, bool) {
+	if latest, ok := s.reloadAccountCredential(ctx, acct); ok {
+		acct.Cred = latest
+	}
 	cred := acct.Cred
-	now := s.now()
-	if !cred.NeedsRefresh(now, checkinProactiveRefreshSkew) || s.refresher == nil {
+	if skipDesktop && acct.Region == region.RegionCN && cred.EffectiveCNProfile() == region.CNProfileDesktop {
+		res.Status = "skipped_unsupported_profile"
+		res.Message = taskLabel + " task is unsupported on cn desktop profile"
+		return acct, false
+	}
+	if s.isSessionRevoked(acct.Key, cred) {
+		res.Status = "skipped_session_revoked"
+		res.Message = "session revoked for current refresh token; re-login required"
+		return acct, false
+	}
+	if !cfg.ProactiveRefreshEnabled || s.refresher == nil {
 		return acct, true
+	}
+	now := s.now()
+	if !cred.NeedsRefresh(now, checkinProactiveRefreshSkew) {
+		return acct, true
+	}
+	if !s.canSafelyPersistAccount(ctx, acct) {
+		s.log(ctx, "warn", "proactive pre-"+taskLabel+" refresh skipped: credential cannot be safely persisted", map[string]any{
+			"account":    acct.Key,
+			"auth_index": acct.AuthIndex,
+		})
+		res.Status = "skipped_readonly_subdir"
+		res.Message = "subdirectory auth file cannot be saved safely via host.auth.save; skipping proactive refresh"
+		return acct, false
 	}
 	refreshed, err := s.refresher.RefreshCredential(ctx, cred)
 	if err != nil {
@@ -856,16 +1377,21 @@ func (s *Scheduler) ensureFreshCredential(
 		switch kind {
 		case RefreshErrorRateLimit:
 			res.Status = "skipped_rate_limited"
-			res.Error = err.Error()
+			res.Error = "refresh rate limited"
 			return acct, false
 		case RefreshErrorSessionDead, RefreshErrorAuthRejected:
-			_, autoDisabled, _ := s.handleAuthFailure(ctx, cfg, acct, cred, kind, err)
+			_, autoDisabled, saveErr := s.handleAuthFailure(ctx, cfg, acct, cred, kind, err)
+			if saveErr != nil {
+				res.Status = "failed"
+				res.Error = fmt.Sprintf("proactive refresh %s (persist failed)", string(kind))
+				return acct, false
+			}
 			if autoDisabled {
 				res.Status = "auto_disabled"
 			} else {
 				res.Status = "auth_failed"
 			}
-			res.Error = err.Error()
+			res.Error = fmt.Sprintf("proactive refresh %s", string(kind))
 			return acct, false
 		default:
 			if cred.NeedsRefresh(now, 0) {
@@ -880,8 +1406,8 @@ func (s *Scheduler) ensureFreshCredential(
 			return acct, true
 		}
 	}
-	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) {
-		applyRefreshedToken(latest, acct.Cred, refreshed, now.Unix())
+	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) bool {
+		return applyRefreshedToken(latest, acct.Cred, refreshed, now.Unix())
 	})
 	if saveErr != nil {
 		s.log(ctx, "warn", "failed to persist proactively refreshed credential", map[string]any{
@@ -889,6 +1415,7 @@ func (s *Scheduler) ensureFreshCredential(
 			"error":   saveErr.Error(),
 		})
 	}
+	s.clearMemoryAuthState(acct.Key)
 	if updated.AccessToken != "" {
 		acct.Cred = updated
 	} else {
@@ -922,33 +1449,8 @@ func (s *Scheduler) runCheckinAccount(
 		return res
 	}
 
-	// Global accounts explicitly skip daily check-in and only perform 1 read-only balance fetch.
-	if acct.Region == region.RegionGlobal {
-		res.Status = "skipped_global"
-		res.Message = "daily check-in not supported on global region; fetched read-only balance"
-		if s.balances != nil {
-			if err := pacer.WaitNext(ctx); err != nil {
-				res.Status = "cancelled"
-				res.Error = err.Error()
-				return res
-			}
-			snap, err := s.balances.FetchBalance(ctx, acct.Cred)
-			if err != nil {
-				res.Error = err.Error()
-				return res
-			}
-			if snap.FetchedAt.IsZero() {
-				snap.FetchedAt = s.now()
-			}
-			s.storeBalance(acct.Key, snap)
-			s.observeBalanceForRecovery(ctx, acct.Key, acct.AuthIndex, acct.Disabled, snap)
-			snapCopy := snap
-			res.Balance = &snapCopy
-		}
-		return res
-	}
-
-	// CN account: requires upstream requests.
+	// Both CN and Global accounts perform daily check-in followed by read-only
+	// balance refresh. Global keeps zero CN growth/travel calls.
 	if err := pacer.WaitNext(ctx); err != nil {
 		res.Status = "cancelled"
 		res.Error = err.Error()
@@ -956,7 +1458,7 @@ func (s *Scheduler) runCheckinAccount(
 	}
 
 	var ok bool
-	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "checkin", &res)
+	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "checkin", false, &res)
 	if !ok {
 		return res
 	}
@@ -968,122 +1470,124 @@ func (s *Scheduler) runCheckinAccount(
 		return res
 	}
 
-	ep := cfg.Endpoints(acct.Region)
-	checkinURL := ep.BillingBase + "/v2/billing/meter/daily-checkin"
+	ep := cfg.EndpointsForProfile(acct.Region, cred.EffectiveCNProfile())
+	paths := region.DailyCheckinPaths(acct.Region)
 	headers := region.BillingHeaders(acct.Region, ep, cfg.HeaderOptions(), cred.AccountContext())
 	retryDelays := s.getCheckinRetryDelays()
 
 	var lastErr error
 	checkedIn := false
-	for attempt := 0; attempt <= len(retryDelays); attempt++ {
-		if attempt > 0 {
-			if err := s.sleep(ctx, retryDelays[attempt-1]); err != nil {
-				res.Status = "cancelled"
-				res.Error = err.Error()
-				return res
+pathLoop:
+	for pathIdx, path := range paths {
+		checkinURL := ep.BillingBase + path
+		lastErr = nil
+		for attempt := 0; attempt <= len(retryDelays); attempt++ {
+			if attempt > 0 {
+				if err := s.sleep(ctx, retryDelays[attempt-1]); err != nil {
+					res.Status = "cancelled"
+					res.Error = err.Error()
+					return res
+				}
 			}
-		}
 
-		resp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
-			Method:  http.MethodPost,
-			URL:     checkinURL,
-			Headers: headers,
-			Body:    []byte("{}"),
-		})
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				res.Status = "cancelled"
-				res.Error = err.Error()
-				return res
-			}
-			lastErr = err
-			if attempt < len(retryDelays) {
-				continue
-			}
-			break
-		}
-
-		code, msg := parseAPICodeMessage(resp.Body)
-
-		// Detect auth rejection / dead session first.
-		if isHTTPAuthFailure(resp.StatusCode, code, msg, resp.Body) {
-			errKind := RefreshErrorAuthRejected
-			if code == 12153 || containsSessionDeadMarker(msg) || containsSessionDeadMarker(string(resp.Body)) {
-				errKind = RefreshErrorSessionDead
-			}
-			authErr := fmt.Errorf("checkin auth rejected: status=%d code=%d msg=%s", resp.StatusCode, code, msg)
-			_, autoDisabled, _ := s.handleAuthFailure(ctx, cfg, acct, cred, errKind, authErr)
-			if autoDisabled {
-				res.Status = "auto_disabled"
-			} else {
-				res.Status = "auth_failed"
-			}
-			res.Error = authErr.Error()
-			return res
-		}
-
-		// HTTP 2xx business code interpretation.
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			if code == 0 {
-				res.Status = "checked_in"
-				res.Message = msg
-				checkedIn = true
-				break
-			}
-			if containsAlreadyCheckedInMarker(msg) || containsAlreadyCheckedInMarker(string(resp.Body)) {
-				res.Status = "already_checked_in"
-				res.Message = firstNonEmpty(msg, truncateText(string(resp.Body), 120))
-				checkedIn = true
-				break
-			}
-			if code == 10001 {
-				lastErr = fmt.Errorf("checkin transient code 10001: %s", msg)
+			resp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
+				Method:  http.MethodPost,
+				URL:     checkinURL,
+				Headers: headers,
+				Body:    []byte("{}"),
+			})
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					res.Status = "cancelled"
+					res.Error = err.Error()
+					return res
+				}
+				lastErr = err
 				if attempt < len(retryDelays) {
 					continue
 				}
-				break
+				break pathLoop
 			}
+
+			// 404 fallback across ordered DailyCheckinPaths (e.g. Global /v2 -> legacy).
+			if resp.StatusCode == http.StatusNotFound && pathIdx < len(paths)-1 {
+				lastErr = fmt.Errorf("checkin endpoint not found (status=404)")
+				continue pathLoop
+			}
+
+			code, msg := parseAPICodeMessage(resp.Body)
+
+			// Detect auth rejection / dead session first via shared 3-state classifier.
+			if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "checkin", checkinURL, resp); matched {
+				res.Status = authStatus
+				res.Error = authErrMsg
+				return res
+			}
+			// HTTP 2xx business code interpretation.
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				if code == 0 {
+					res.Status = "checked_in"
+					res.Message = "checked in"
+					checkedIn = true
+					break pathLoop
+				}
+				if containsAlreadyCheckedInMarker(msg) || containsAlreadyCheckedInMarker(string(resp.Body)) {
+					res.Status = "already_checked_in"
+					res.Message = "already checked in today"
+					checkedIn = true
+					break pathLoop
+				}
+				if code == 10001 {
+					lastErr = fmt.Errorf("checkin transient upstream error (code=10001)")
+					if attempt < len(retryDelays) {
+						continue
+					}
+					break pathLoop
+				}
+				res.Status = "failed"
+				res.Error = fmt.Sprintf("checkin failed (status=%d code=%d)", resp.StatusCode, code)
+				break pathLoop
+			}
+
+			// Upstream daily-checkin can return HTTP 400 or 409 when already checked in
+			// (e.g. HTTP 400 "今天已签到，请明天再来"); treat as idempotent success.
+			if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict) &&
+				(containsAlreadyCheckedInMarker(msg) || containsAlreadyCheckedInMarker(string(resp.Body))) {
+				res.Status = "already_checked_in"
+				res.Message = "already checked in today"
+				checkedIn = true
+				break pathLoop
+			}
+
+			// Retryable HTTP 5xx only. HTTP 429 is treated as a non-retryable business
+			// failure (no 5s/15s/60s retry storm); the read-only balance refresh below
+			// still runs so balance cache / reset_cooldown recovery stay current.
+			if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
+				lastErr = fmt.Errorf("checkin retryable upstream error (status=%d code=%d)", resp.StatusCode, code)
+				if attempt < len(retryDelays) {
+					continue
+				}
+				break pathLoop
+			}
+
 			res.Status = "failed"
-			res.Error = fmt.Sprintf("checkin failed: code=%d msg=%s", code, msg)
-			break
+			res.Error = fmt.Sprintf("checkin failed (status=%d code=%d)", resp.StatusCode, code)
+			break pathLoop
 		}
-
-		// Upstream daily-checkin can return HTTP 400 or 409 when already checked in
-		// (e.g. HTTP 400 "今天已签到，请明天再来"); treat as idempotent success.
-		if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict) &&
-			(containsAlreadyCheckedInMarker(msg) || containsAlreadyCheckedInMarker(string(resp.Body))) {
-			res.Status = "already_checked_in"
-			res.Message = firstNonEmpty(msg, truncateText(string(resp.Body), 120))
-			checkedIn = true
-			break
-		}
-
-		// Retryable HTTP 5xx only. HTTP 429 is treated as a non-retryable business
-		// failure (no 5s/15s/60s retry storm); the read-only balance refresh below
-		// still runs so balance cache / reset_cooldown recovery stay current.
-		if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
-			lastErr = fmt.Errorf("checkin retryable status %d: %s", resp.StatusCode, firstNonEmpty(msg, truncateText(string(resp.Body), 120)))
-			if attempt < len(retryDelays) {
-				continue
-			}
-			break
-		}
-
-		res.Status = "failed"
-		res.Error = fmt.Sprintf("checkin http %d: %s", resp.StatusCode, firstNonEmpty(msg, truncateText(string(resp.Body), 120)))
-		break
 	}
 
 	if !checkedIn {
 		res.Status = "failed"
-		if lastErr != nil {
-			res.Error = lastErr.Error()
-		} else if res.Error == "" {
-			res.Error = "checkin failed after retries"
+		if res.Error == "" {
+			if lastErr != nil {
+				res.Error = lastErr.Error()
+			} else {
+				res.Error = "checkin failed after retries"
+			}
 		}
 	}
 
-	// Best-effort read-only balance fetch after CN check-in (also on business
+	// Best-effort read-only balance fetch after daily check-in (also on business
 	// failures so cached balances and reset_cooldown recovery stay up to date).
 	if s.balances != nil {
 		snap, err := s.balances.FetchBalance(ctx, cred)
@@ -1123,6 +1627,21 @@ func (s *Scheduler) runKeepaliveAccount(
 		}
 	}()
 
+	if !cfg.KeepaliveEnabled {
+		res.Status = "skipped_keepalive_disabled"
+		res.Message = "keepalive is disabled; enable keepalive_enabled to allow plugin-managed refresh"
+		return res
+	}
+
+	// Confirmed session-revoked guard: scheduled keepalive never probes a known
+	// dead RT repeatedly (even if auto-disabled or kept enabled by pool-empty guard).
+	// Only a manual single-account trigger or a new RT (re-login) lifts this skip.
+	if !manual && s.isSessionRevoked(acct.Key, acct.Cred) {
+		res.Status = "skipped_session_revoked"
+		res.Message = "session revoked for current refresh token; re-login required"
+		return res
+	}
+
 	if acct.Cred.IsAutoDisabled() {
 		// Scheduler auto-disabled: scheduled runs probe at most once per hour to
 		// see whether the credential recovered; manual single-account triggers
@@ -1148,6 +1667,24 @@ func (s *Scheduler) runKeepaliveAccount(
 			res.Error = err.Error()
 			return res
 		}
+		// Reload latest credential after pacer wait so we never replay a stale RT.
+		if latest, ok := s.reloadAccountCredential(ctx, acct); ok {
+			acct.Cred = latest
+			if !manual && s.isSessionRevoked(acct.Key, acct.Cred) {
+				res.Status = "skipped_session_revoked"
+				res.Message = "session revoked for current refresh token; re-login required"
+				return res
+			}
+		}
+		if !s.canSafelyPersistAccount(ctx, acct) {
+			s.log(ctx, "warn", "keepalive auto-disabled probe skipped: credential cannot be safely persisted", map[string]any{
+				"account":    acct.Key,
+				"auth_index": acct.AuthIndex,
+			})
+			res.Status = "skipped_readonly_subdir"
+			res.Message = "subdirectory auth file cannot be saved safely via host.auth.save; skipping refresh"
+			return res
+		}
 		// Stamp the probe cooldown only once the pacer wait succeeded and the
 		// probe is actually about to run (a cancelled wait must not burn 1h).
 		s.mu.Lock()
@@ -1156,15 +1693,45 @@ func (s *Scheduler) runKeepaliveAccount(
 		}
 		s.autoDisabledProbeAt[acct.Key] = start
 		s.mu.Unlock()
-		refreshed, refreshErr := s.refresher.RefreshCredential(ctx, acct.Cred)
+		var (
+			refreshed  authstore.Credential
+			refreshErr error
+		)
+		if manual {
+			if fr, ok := s.refresher.(forceTokenRefresher); ok {
+				refreshed, refreshErr = fr.ForceRefreshCredential(ctx, acct.Cred)
+			} else {
+				refreshed, refreshErr = s.refresher.RefreshCredential(ctx, acct.Cred)
+			}
+		} else {
+			refreshed, refreshErr = s.refresher.RefreshCredential(ctx, acct.Cred)
+		}
 		if refreshErr != nil {
+			if s.classifyRefreshError(refreshErr) == RefreshErrorSessionDead {
+				now := s.now()
+				s.recordMemoryAuthFailure(acct.Key, authGenerationFingerprint(acct.Cred), acct.Cred.ConsecutiveAuthFailures, RefreshErrorSessionDead, now)
+				_, saveErr := s.mutateCredentialWithReloginGuard(ctx, acct, now, func(latest *authstore.Credential) bool {
+					if strings.TrimSpace(latest.AccessToken) != strings.TrimSpace(acct.Cred.AccessToken) ||
+						strings.TrimSpace(latest.RefreshToken) != strings.TrimSpace(acct.Cred.RefreshToken) {
+						return false
+					}
+					if latest.IsRevokedForCurrentRT() {
+						return false
+					}
+					latest.MarkSessionRevoked(now)
+					return true
+				})
+				if !errors.Is(saveErr, errAbortedByNewerRelogin) {
+					s.recordCNBreakerRevocationAt(acct.Region, acct.Cred.UID, now)
+				}
+			}
 			res.Status = "skipped_disabled_probe_failed"
 			res.Message = "auto-disabled recovery probe failed"
 			res.Error = refreshErr.Error()
 			return res
 		}
-		updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) {
-			applyRefreshedToken(latest, acct.Cred, refreshed, s.now().Unix())
+		updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) bool {
+			return applyRefreshedToken(latest, acct.Cred, refreshed, s.now().Unix())
 		})
 		if saveErr != nil {
 			res.Status = "failed"
@@ -1178,6 +1745,7 @@ func (s *Scheduler) runKeepaliveAccount(
 			res.Message = "credential was disabled externally during recovery probe"
 			return res
 		}
+		s.clearMemoryAuthState(acct.Key)
 		s.mu.Lock()
 		delete(s.autoDisabledProbeAt, acct.Key)
 		if s.keyDisabled != nil {
@@ -1211,7 +1779,45 @@ func (s *Scheduler) runKeepaliveAccount(
 		return res
 	}
 
-	refreshed, err := s.refresher.RefreshCredential(ctx, acct.Cred)
+	// Reload latest credential after pacer wait and re-evaluate due/revoked state
+	// so a concurrent host refresh never causes stale RT replay.
+	if latest, ok := s.reloadAccountCredential(ctx, acct); ok {
+		acct.Cred = latest
+		if !manual && s.isSessionRevoked(acct.Key, acct.Cred) {
+			res.Status = "skipped_session_revoked"
+			res.Message = "session revoked for current refresh token; re-login required"
+			return res
+		}
+		if dueNow, reasonNow := KeepaliveRefreshDue(acct.Cred, acct.RuntimeEntry, s.now()); !dueNow {
+			res.Status = "skipped_not_due"
+			return res
+		} else {
+			reason = reasonNow
+		}
+	}
+	if !s.canSafelyPersistAccount(ctx, acct) {
+		s.log(ctx, "warn", "keepalive refresh skipped: credential cannot be safely persisted", map[string]any{
+			"account":    acct.Key,
+			"auth_index": acct.AuthIndex,
+		})
+		res.Status = "skipped_readonly_subdir"
+		res.Message = "subdirectory auth file cannot be saved safely via host.auth.save; skipping refresh"
+		return res
+	}
+
+	var (
+		refreshed authstore.Credential
+		err       error
+	)
+	if manual {
+		if fr, ok := s.refresher.(forceTokenRefresher); ok {
+			refreshed, err = fr.ForceRefreshCredential(ctx, acct.Cred)
+		} else {
+			refreshed, err = s.refresher.RefreshCredential(ctx, acct.Cred)
+		}
+	} else {
+		refreshed, err = s.refresher.RefreshCredential(ctx, acct.Cred)
+	}
 	if err != nil {
 		kind := s.classifyRefreshError(err)
 		switch kind {
@@ -1221,7 +1827,17 @@ func (s *Scheduler) runKeepaliveAccount(
 			res.Error = err.Error()
 			return res
 		case RefreshErrorSessionDead, RefreshErrorAuthRejected:
-			updated, autoDisabled, _ := s.handleAuthFailure(ctx, cfg, acct, acct.Cred, kind, err)
+			updated, autoDisabled, saveErr := s.handleAuthFailure(ctx, cfg, acct, acct.Cred, kind, err)
+			if saveErr != nil {
+				res.Status = "failed"
+				res.Error = saveErr.Error()
+				res.Details = map[string]any{
+					"reason":        reason,
+					"error_kind":    string(kind),
+					"auto_disabled": false,
+				}
+				return res
+			}
 			if autoDisabled {
 				res.Status = "auto_disabled"
 			} else {
@@ -1243,14 +1859,15 @@ func (s *Scheduler) runKeepaliveAccount(
 		}
 	}
 
-	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) {
-		applyRefreshedToken(latest, acct.Cred, refreshed, s.now().Unix())
+	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) bool {
+		return applyRefreshedToken(latest, acct.Cred, refreshed, s.now().Unix())
 	})
 	if saveErr != nil {
 		res.Status = "failed"
 		res.Error = saveErr.Error()
 		return res
 	}
+	s.clearMemoryAuthState(acct.Key)
 
 	res.Status = "refreshed"
 	res.Message = reason
@@ -1438,6 +2055,13 @@ func (s *Scheduler) runActivityAccount(
 		res.Status = "skipped_tasks_disabled"
 		return res
 	}
+	// Explicit skip on CN desktop profile: /v2/report and legacy growth endpoints
+	// are unverified on www.workbuddy.cn and must never fall back to codebuddy.cn/copilot.tencent.com.
+	if acct.Region == region.RegionCN && acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
+		res.Status = "skipped_unsupported_profile"
+		res.Message = "activity task is unsupported on cn desktop profile"
+		return res
+	}
 	if s.httpClient == nil {
 		res.Status = "failed"
 		res.Error = "http client unavailable"
@@ -1450,16 +2074,29 @@ func (s *Scheduler) runActivityAccount(
 		return res
 	}
 
+	if latest, reloaded := s.reloadAccountCredential(ctx, acct); reloaded {
+		acct.Cred = latest
+		if acct.Region == region.RegionCN && acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
+			res.Status = "skipped_unsupported_profile"
+			res.Message = "activity task is unsupported on cn desktop profile"
+			return res
+		}
+	}
+
 	var ok bool
-	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "activity", &res)
+	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "activity", true, &res)
 	if !ok {
 		return res
 	}
+	if acct.Region == region.RegionCN && acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
+		res.Status = "skipped_unsupported_profile"
+		res.Message = "activity task is unsupported on cn desktop profile"
+		return res
+	}
 
-	ep := cfg.Endpoints(acct.Region)
+	ep := cfg.EndpointsForProfile(acct.Region, acct.Cred.EffectiveCNProfile())
 	headers := region.BillingHeaders(acct.Region, ep, cfg.HeaderOptions(), acct.Cred.AccountContext())
 	reportURL := ep.BillingBase + region.ReportPath
-
 	reportCount := cfg.ActivityReportCount
 	if reportCount <= 0 {
 		reportCount = 5
@@ -1502,32 +2139,21 @@ func (s *Scheduler) runActivityAccount(
 			lastErr = err
 			break
 		}
-		code, msg := parseAPICodeMessage(resp.Body)
-		if isHTTPAuthFailure(resp.StatusCode, code, msg, resp.Body) {
-			errKind := RefreshErrorAuthRejected
-			if code == 12153 || containsSessionDeadMarker(msg) || containsSessionDeadMarker(string(resp.Body)) {
-				errKind = RefreshErrorSessionDead
-			}
-			authErr := fmt.Errorf("activity report auth rejected: status=%d code=%d msg=%s", resp.StatusCode, code, msg)
-			_, autoDisabled, _ := s.handleAuthFailure(ctx, cfg, acct, acct.Cred, errKind, authErr)
-			if autoDisabled {
-				res.Status = "auto_disabled"
-			} else {
-				res.Status = "auth_failed"
-			}
-			res.Error = authErr.Error()
+		code, _ := parseAPICodeMessage(resp.Body)
+		if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "activity report", reportURL, resp); matched {
+			res.Status = authStatus
+			res.Error = authErrMsg
 			return res
 		}
-		// Strict success: HTTP 2xx AND explicit envelope code == 0.
 		// code == -1 (empty/non-JSON body) is never treated as success.
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 && code == 0 {
 			succeededReports++
 			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			lastErr = fmt.Errorf("activity report business failure: code=%d msg=%s", code, msg)
+			lastErr = fmt.Errorf("activity report business failure (code=%d)", code)
 		} else {
-			lastErr = fmt.Errorf("activity report status %d: %s", resp.StatusCode, firstNonEmpty(msg, truncateText(string(resp.Body), 120)))
+			lastErr = fmt.Errorf("activity report failed (status=%d code=%d)", resp.StatusCode, code)
 		}
 		// Stop on failure: streak/adopt/reward chain is skipped when ok < count.
 		break
@@ -1618,25 +2244,24 @@ func (s *Scheduler) checkActivityStreak(
 		})
 		return nil, ""
 	}
-	code, msg := parseAPICodeMessage(streakResp.Body)
-	if isHTTPAuthFailure(streakResp.StatusCode, code, msg, streakResp.Body) {
-		res := s.failActivityAuth(ctx, cfg, acct, newAccountResult(acct), "activity streak", streakResp.StatusCode, code, msg, streakResp.Body)
-		details["auth_error"] = res.Error
-		return nil, res.Status
+	code, _ := parseAPICodeMessage(streakResp.Body)
+	if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "activity streak", ep.ChatBase+"/activity/growth/streak", streakResp); matched {
+		details["auth_error"] = authErrMsg
+		return nil, authStatus
 	}
 	if streakResp.StatusCode < 200 || streakResp.StatusCode >= 300 {
 		s.log(ctx, "warn", "activity streak check non-2xx (report OK)", map[string]any{
 			"account": acct.Key,
 			"status":  streakResp.StatusCode,
-			"msg":     msg,
+			"code":    code,
 		})
 		return nil, ""
 	}
 	if code != 0 {
 		s.log(ctx, "warn", "activity streak check business failure (report OK)", map[string]any{
 			"account": acct.Key,
+			"status":  streakResp.StatusCode,
 			"code":    code,
-			"msg":     msg,
 		})
 		return nil, ""
 	}
@@ -1858,8 +2483,12 @@ func (s *Scheduler) fetchRewardState(
 		Headers: headers,
 	})
 	if err == nil {
-		code, msg := parseAPICodeMessage(resp.Body)
-		if isHTTPAuthFailure(resp.StatusCode, code, msg, resp.Body) {
+		code, _ := parseAPICodeMessage(resp.Body)
+		codeStr := ""
+		if code > 0 {
+			codeStr = strconv.Itoa(code)
+		}
+		if authstore.ClassifyAuth401(resp.StatusCode, resp.Headers, resp.Body, codeStr).Kind != authstore.Auth401None {
 			// Do not auto-disable here; treat as unavailable state fallback.
 		} else if resp.StatusCode >= 200 && resp.StatusCode < 300 && code == 0 {
 			st := parseStreakRewardState(resp.Body)
@@ -1905,7 +2534,7 @@ func (s *Scheduler) redeemTier(
 		details["redeem_ok"] = true
 		return
 	}
-	details["redeem_error"] = fmt.Sprintf("http=%d code=%d msg=%s", resp.StatusCode, code, msg)
+	details["redeem_error"] = fmt.Sprintf("http=%d code=%d", resp.StatusCode, code)
 }
 
 func (s *Scheduler) makeupYesterday(
@@ -2075,31 +2704,6 @@ func randomHexToken(nBytes int) string {
 	return hex.EncodeToString(b)
 }
 
-func (s *Scheduler) failActivityAuth(
-	ctx context.Context,
-	cfg config.Config,
-	acct loadedAccount,
-	res AccountTaskResult,
-	label string,
-	statusCode, code int,
-	msg string,
-	body []byte,
-) AccountTaskResult {
-	errKind := RefreshErrorAuthRejected
-	if code == 12153 || containsSessionDeadMarker(msg) || containsSessionDeadMarker(string(body)) {
-		errKind = RefreshErrorSessionDead
-	}
-	authErr := fmt.Errorf("%s auth rejected: status=%d code=%d msg=%s", label, statusCode, code, msg)
-	_, autoDisabled, _ := s.handleAuthFailure(ctx, cfg, acct, acct.Cred, errKind, authErr)
-	if autoDisabled {
-		res.Status = "auto_disabled"
-	} else {
-		res.Status = "auth_failed"
-	}
-	res.Error = authErr.Error()
-	return res
-}
-
 // runTravelAccount executes TaskTravel for one account (strictly CN-only).
 func (s *Scheduler) runTravelAccount(
 	ctx context.Context,
@@ -2130,6 +2734,11 @@ func (s *Scheduler) runTravelAccount(
 		res.Message = "buddy travel is CN-only"
 		return res
 	}
+	if acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
+		res.Status = "skipped_unsupported_profile"
+		res.Message = "travel task is unsupported on cn desktop profile"
+		return res
+	}
 	if s.httpClient == nil {
 		res.Status = "failed"
 		res.Error = "http client unavailable"
@@ -2142,16 +2751,28 @@ func (s *Scheduler) runTravelAccount(
 		return res
 	}
 
+	if latest, reloaded := s.reloadAccountCredential(ctx, acct); reloaded {
+		acct.Cred = latest
+		if acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
+			res.Status = "skipped_unsupported_profile"
+			res.Message = "travel task is unsupported on cn desktop profile"
+			return res
+		}
+	}
+
 	var ok bool
-	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "travel", &res)
+	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "travel", true, &res)
 	if !ok {
 		return res
 	}
+	if acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
+		res.Status = "skipped_unsupported_profile"
+		res.Message = "travel task is unsupported on cn desktop profile"
+		return res
+	}
 
-	ep := cfg.Endpoints(acct.Region)
+	ep := cfg.EndpointsForProfile(acct.Region, acct.Cred.EffectiveCNProfile())
 	headers := region.BillingHeaders(acct.Region, ep, cfg.HeaderOptions(), acct.Cred.AccountContext())
-
-	// A single execution never calls /buddy/first more than once.
 	adoptAttempted := false
 	adoptOnce := func(force bool) (string, error) {
 		if adoptAttempted {
@@ -2177,23 +2798,12 @@ func (s *Scheduler) runTravelAccount(
 		return res
 	}
 
-	code, msg := parseAPICodeMessage(statusResp.Body)
-	if isHTTPAuthFailure(statusResp.StatusCode, code, msg, statusResp.Body) {
-		errKind := RefreshErrorAuthRejected
-		if code == 12153 || containsSessionDeadMarker(msg) || containsSessionDeadMarker(string(statusResp.Body)) {
-			errKind = RefreshErrorSessionDead
-		}
-		authErr := fmt.Errorf("travel status auth rejected: status=%d code=%d msg=%s", statusResp.StatusCode, code, msg)
-		_, autoDisabled, _ := s.handleAuthFailure(ctx, cfg, acct, acct.Cred, errKind, authErr)
-		if autoDisabled {
-			res.Status = "auto_disabled"
-		} else {
-			res.Status = "auth_failed"
-		}
-		res.Error = authErr.Error()
+	code, _ := parseAPICodeMessage(statusResp.Body)
+	if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "travel status", ep.ChatBase+"/activity/growth/buddy/travel/status", statusResp); matched {
+		res.Status = authStatus
+		res.Error = authErrMsg
 		return res
 	}
-
 	travelState := parseTravelStatus(statusResp.Body)
 
 	// If no buddy appears to exist (or status response indicates missing buddy), check /buddy/info and adopt if null.
@@ -2228,14 +2838,14 @@ func (s *Scheduler) runTravelAccount(
 		}
 		if statusResp.StatusCode < 200 || statusResp.StatusCode >= 300 || code != 0 {
 			res.Status = "failed"
-			res.Error = fmt.Sprintf("travel status failed: http=%d code=%d msg=%s", statusResp.StatusCode, code, msg)
+			res.Error = fmt.Sprintf("travel status failed (http=%d code=%d)", statusResp.StatusCode, code)
 			return res
 		}
 	}
 
 	if statusResp.StatusCode < 200 || statusResp.StatusCode >= 300 {
 		res.Status = "failed"
-		res.Error = fmt.Sprintf("travel status http %d: %s", statusResp.StatusCode, firstNonEmpty(msg, truncateText(string(statusResp.Body), 120)))
+		res.Error = fmt.Sprintf("travel status failed (http=%d code=%d)", statusResp.StatusCode, code)
 		return res
 	}
 
@@ -2253,25 +2863,15 @@ func (s *Scheduler) runTravelAccount(
 			res.Error = err.Error()
 			return res
 		}
-		claimCode, claimMsg := parseAPICodeMessage(claimResp.Body)
-		if isHTTPAuthFailure(claimResp.StatusCode, claimCode, claimMsg, claimResp.Body) {
-			errKind := RefreshErrorAuthRejected
-			if claimCode == 12153 || containsSessionDeadMarker(claimMsg) || containsSessionDeadMarker(string(claimResp.Body)) {
-				errKind = RefreshErrorSessionDead
-			}
-			authErr := fmt.Errorf("travel claim auth rejected: status=%d code=%d msg=%s", claimResp.StatusCode, claimCode, claimMsg)
-			_, autoDisabled, _ := s.handleAuthFailure(ctx, cfg, acct, acct.Cred, errKind, authErr)
-			if autoDisabled {
-				res.Status = "auto_disabled"
-			} else {
-				res.Status = "auth_failed"
-			}
-			res.Error = authErr.Error()
+		claimCode, _ := parseAPICodeMessage(claimResp.Body)
+		if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "travel claim", ep.ChatBase+"/activity/growth/buddy/travel/claim", claimResp); matched {
+			res.Status = authStatus
+			res.Error = authErrMsg
 			return res
 		}
 		if claimResp.StatusCode < 200 || claimResp.StatusCode >= 300 || claimCode != 0 {
 			res.Status = "failed"
-			res.Error = fmt.Sprintf("travel claim failed: http=%d code=%d msg=%s", claimResp.StatusCode, claimCode, claimMsg)
+			res.Error = fmt.Sprintf("travel claim failed (http=%d code=%d)", claimResp.StatusCode, claimCode)
 			return res
 		}
 		details := map[string]any{"record_id": travelState.RecordID}
@@ -2300,19 +2900,9 @@ func (s *Scheduler) runTravelAccount(
 			return res
 		}
 		departCode, departMsg := parseAPICodeMessage(departResp.Body)
-		if isHTTPAuthFailure(departResp.StatusCode, departCode, departMsg, departResp.Body) {
-			errKind := RefreshErrorAuthRejected
-			if departCode == 12153 || containsSessionDeadMarker(departMsg) || containsSessionDeadMarker(string(departResp.Body)) {
-				errKind = RefreshErrorSessionDead
-			}
-			authErr := fmt.Errorf("travel depart auth rejected: status=%d code=%d msg=%s", departResp.StatusCode, departCode, departMsg)
-			_, autoDisabled, _ := s.handleAuthFailure(ctx, cfg, acct, acct.Cred, errKind, authErr)
-			if autoDisabled {
-				res.Status = "auto_disabled"
-			} else {
-				res.Status = "auth_failed"
-			}
-			res.Error = authErr.Error()
+		if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "travel depart", ep.ChatBase+"/activity/growth/buddy/travel/depart", departResp); matched {
+			res.Status = authStatus
+			res.Error = authErrMsg
 			return res
 		}
 		if departResp.StatusCode == http.StatusForbidden ||
@@ -2323,7 +2913,7 @@ func (s *Scheduler) runTravelAccount(
 		}
 		if departResp.StatusCode < 200 || departResp.StatusCode >= 300 || departCode != 0 {
 			res.Status = "failed"
-			res.Error = fmt.Sprintf("travel depart failed: http=%d code=%d msg=%s", departResp.StatusCode, departCode, departMsg)
+			res.Error = fmt.Sprintf("travel depart failed (http=%d code=%d)", departResp.StatusCode, departCode)
 			return res
 		}
 		res.Status = "departed"
@@ -2422,17 +3012,8 @@ func (s *Scheduler) tryAdoptFirstBuddy(
 		return "", err
 	}
 	code, msg := parseAPICodeMessage(firstResp.Body)
-	if isHTTPAuthFailure(firstResp.StatusCode, code, msg, firstResp.Body) {
-		errKind := RefreshErrorAuthRejected
-		if code == 12153 || containsSessionDeadMarker(msg) || containsSessionDeadMarker(string(firstResp.Body)) {
-			errKind = RefreshErrorSessionDead
-		}
-		authErr := fmt.Errorf("buddy first auth rejected: status=%d code=%d msg=%s", firstResp.StatusCode, code, msg)
-		_, autoDisabled, _ := s.handleAuthFailure(ctx, cfg, acct, acct.Cred, errKind, authErr)
-		if autoDisabled {
-			return "auto_disabled", authErr
-		}
-		return "auth_failed", authErr
+	if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "buddy first", ep.ChatBase+"/activity/growth/buddy/first", firstResp); matched {
+		return authStatus, errors.New(authErrMsg)
 	}
 	if firstResp.StatusCode == http.StatusBadRequest && containsAnyMarker(msg, "first_buddy task not completed yet") {
 		s.markAdoptTriedToday(acct.Cred.UID)
@@ -2443,9 +3024,9 @@ func (s *Scheduler) tryAdoptFirstBuddy(
 		return "adopted", nil
 	}
 	if firstResp.StatusCode >= 200 && firstResp.StatusCode < 300 {
-		return "", fmt.Errorf("buddy first failed: code=%d msg=%s", code, msg)
+		return "", fmt.Errorf("buddy first failed (code=%d)", code)
 	}
-	return "", fmt.Errorf("buddy first http %d: %s", firstResp.StatusCode, firstNonEmpty(msg, truncateText(string(firstResp.Body), 120)))
+	return "", fmt.Errorf("buddy first failed (http=%d code=%d)", firstResp.StatusCode, code)
 }
 
 // runExperimentalAccount executes TaskExperimental for one account (strictly opt-in & CN-only).
@@ -2477,6 +3058,11 @@ func (s *Scheduler) runExperimentalAccount(
 		res.Message = "experimental seasonal tasks are CN-only"
 		return res
 	}
+	if acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
+		res.Status = "skipped_unsupported_profile"
+		res.Message = "experimental task is unsupported on cn desktop profile"
+		return res
+	}
 	if s.httpClient == nil {
 		res.Status = "failed"
 		res.Error = "http client unavailable"
@@ -2489,13 +3075,27 @@ func (s *Scheduler) runExperimentalAccount(
 		return res
 	}
 
+	if latest, reloaded := s.reloadAccountCredential(ctx, acct); reloaded {
+		acct.Cred = latest
+		if acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
+			res.Status = "skipped_unsupported_profile"
+			res.Message = "experimental task is unsupported on cn desktop profile"
+			return res
+		}
+	}
+
 	var ok bool
-	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "experimental", &res)
+	acct, ok = s.ensureFreshCredential(ctx, cfg, acct, "experimental", true, &res)
 	if !ok {
 		return res
 	}
+	if acct.Cred.EffectiveCNProfile() == region.CNProfileDesktop {
+		res.Status = "skipped_unsupported_profile"
+		res.Message = "experimental task is unsupported on cn desktop profile"
+		return res
+	}
 
-	ep := cfg.Endpoints(acct.Region)
+	ep := cfg.EndpointsForProfile(acct.Region, acct.Cred.EffectiveCNProfile())
 	headers := region.BillingHeaders(acct.Region, ep, cfg.HeaderOptions(), acct.Cred.AccountContext())
 	claimedGrowth := 0
 	claimedSchool := 0
@@ -2517,21 +3117,12 @@ func (s *Scheduler) runExperimentalAccount(
 		return res
 	}
 	code, msg := parseAPICodeMessage(growthResp.Body)
-	if isHTTPAuthFailure(growthResp.StatusCode, code, msg, growthResp.Body) {
-		errKind := RefreshErrorAuthRejected
-		if code == 12153 || containsSessionDeadMarker(msg) || containsSessionDeadMarker(string(growthResp.Body)) {
-			errKind = RefreshErrorSessionDead
-		}
-		authErr := fmt.Errorf("experimental tasks auth rejected: status=%d code=%d msg=%s", growthResp.StatusCode, code, msg)
-		_, autoDisabled, _ := s.handleAuthFailure(ctx, cfg, acct, acct.Cred, errKind, authErr)
-		if autoDisabled {
-			res.Status = "auto_disabled"
-		} else {
-			res.Status = "auth_failed"
-		}
-		res.Error = authErr.Error()
+	if authStatus, authErrMsg, matched := s.classifyTaskAuthResponse(ctx, cfg, acct, "experimental tasks", ep.ChatBase+"/v2/activity/growth/tasks", growthResp); matched {
+		res.Status = authStatus
+		res.Error = authErrMsg
 		return res
 	}
+	_ = msg
 	growthObserved := false
 	growthTotal, growthClaimable := 0, 0
 	growthClaimCodes := []string(nil)
@@ -2550,33 +3141,16 @@ func (s *Scheduler) runExperimentalAccount(
 			if cErr != nil {
 				continue
 			}
-			cCode, cMsg := parseAPICodeMessage(cResp.Body)
 			if cResp.StatusCode == http.StatusBadRequest {
-				// Fall back to the web domain with web headers.
-				webHeaders := webClaimHeaders(acct.Cred)
-				webResp, wErr := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
-					Method:  http.MethodPost,
-					URL:     "https://www.workbuddy.cn/activity/growth/tasks/" + url.PathEscape(taskCode) + "/claim",
-					Headers: webHeaders,
-					Body:    []byte("{}"),
-				})
-				if wErr != nil {
-					continue
-				}
-				wCode, wMsg := parseAPICodeMessage(webResp.Body)
-				if webResp.StatusCode >= 200 && webResp.StatusCode < 300 && wCode == 0 {
-					claimedGrowth++
-				}
-				_ = wMsg
+				// Skip on HTTP 400 rather than switching to Chrome Web UA on another domain.
 				continue
 			}
+			cCode, _ := parseAPICodeMessage(cResp.Body)
 			if cResp.StatusCode >= 200 && cResp.StatusCode < 300 && cCode == 0 {
 				claimedGrowth++
 			}
-			_ = cMsg
 		}
 	}
-
 	// 2. Safe claim-only probe on school seasonal tasks (only when in_period == true).
 	schoolURL := defaultSchoolTasksBaseURL + "/portal/activity/school/tasks"
 	schoolResp, err := s.httpClient.HTTPDo(ctx, pluginapi.HTTPRequest{
@@ -2616,36 +3190,26 @@ func (s *Scheduler) runExperimentalAccount(
 	return res
 }
 
-// webClaimHeaders builds the web-domain claim headers (upstream _web_claim_headers).
-func webClaimHeaders(cred authstore.Credential) http.Header {
-	h := make(http.Header)
-	h.Set("Authorization", "Bearer "+cred.AccessToken)
-	h.Set("Accept", "application/json, text/plain, */*")
-	h.Set("Content-Type", "application/json")
-	h.Set("Origin", "https://www.workbuddy.cn")
-	h.Set("Referer", "https://www.workbuddy.cn/profile/growth-center")
-	h.Set("x-client-platform", "web")
-	h.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36")
-	if cred.UID != "" {
-		h.Set("X-User-Id", cred.UID)
-	}
-	h.Set("X-Domain", "https://www.workbuddy.cn")
-	return h
-}
-
 // --- JSON & response parsing helpers ---
 
 func parseAPICodeMessage(body []byte) (int, string) {
-	if len(body) == 0 {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return -1, ""
 	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
 	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return -1, ""
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return -1, ""
 	}
 	code := -1
 	if raw, ok := obj["code"]; ok {
-		if v, ok := anyToInt(raw); ok {
+		if v, ok := strictJSONInt(raw); ok {
 			code = v
 		}
 	}
@@ -2657,23 +3221,37 @@ func parseAPICodeMessage(body []byte) (int, string) {
 	return code, msg
 }
 
-func isHTTPAuthFailure(statusCode, code int, msg string, body []byte) bool {
-	if statusCode >= 200 && statusCode < 300 && code == 0 {
-		return false
+func strictJSONInt(v any) (int, bool) {
+	switch t := v.(type) {
+	case json.Number:
+		s := strings.TrimSpace(t.String())
+		if s == "" {
+			return 0, false
+		}
+		start := 0
+		if s[0] == '-' {
+			if len(s) == 1 {
+				return 0, false
+			}
+			start = 1
+		}
+		for i := start; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return 0, false
+			}
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return 0, false
+		}
+		return n, true
+	case int:
+		return t, true
+	case int64:
+		return int(t), true
+	default:
+		return 0, false
 	}
-	if statusCode == http.StatusUnauthorized {
-		return true
-	}
-	if code == 12153 {
-		return true
-	}
-	if containsSessionDeadMarker(msg) {
-		return true
-	}
-	if len(body) > 0 && containsSessionDeadMarker(string(body)) {
-		return true
-	}
-	return false
 }
 
 type parsedTravelStatus struct {
@@ -3028,14 +3606,6 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func truncateText(s string, maxLen int) string {
-	s = strings.TrimSpace(s)
-	if maxLen <= 0 || len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen] + "..."
 }
 
 func randomConversationID() string {

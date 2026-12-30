@@ -361,7 +361,7 @@ func TestRPCIdentifiersModelsExecutorQuotaManagement(t *testing.T) {
 	defer rt.Shutdown()
 
 	_, abiErr := callRPC[map[string]any](t, rt, pluginabi.MethodPluginRegister, map[string]any{
-		"config_yaml": []byte("enabled: true\nscheduler_enabled: false\n"),
+		"config_yaml": []byte("enabled: true\nscheduler_enabled: false\ncn_max_rpm: 0\n"),
 	})
 	if abiErr != nil {
 		t.Fatalf("register failed: %+v", abiErr)
@@ -486,7 +486,7 @@ func TestRPCIdentifiersModelsExecutorQuotaManagement(t *testing.T) {
 	if abiErr != nil {
 		t.Fatalf("management.register failed: %+v", abiErr)
 	}
-	if len(mgmtReg.Routes) != 13 || len(mgmtReg.Resources) != 2 {
+	if len(mgmtReg.Routes) != 15 || len(mgmtReg.Resources) != 2 {
 		t.Fatalf("unexpected management.register: routes=%d resources=%d", len(mgmtReg.Routes), len(mgmtReg.Resources))
 	}
 	foundManifestRoute := false
@@ -505,6 +505,8 @@ func TestRPCIdentifiersModelsExecutorQuotaManagement(t *testing.T) {
 		"POST /wb-custom/account/skip-tasks",
 		"POST /wb-custom/account/task",
 		"POST /wb-custom/account/growth/refresh",
+		"POST /wb-custom/breaker/reset",
+		"POST /v0/management/plugins/wb-custom/breaker/reset",
 	} {
 		if !seenRoute[want] {
 			t.Fatalf("management.register missing route %q: %+v", want, mgmtReg.Routes)

@@ -24,11 +24,20 @@ func TestDefaultValues(t *testing.T) {
 	if def.ExperimentalActivityTasksEnabled {
 		t.Error("experimental_activity_tasks_enabled must default false")
 	}
-	if def.RandomDelayMinutes != 15 {
-		t.Errorf("random_delay_minutes = %d, want 15", def.RandomDelayMinutes)
+	if def.RandomDelayMinutes != 20 {
+		t.Errorf("random_delay_minutes = %d, want 20", def.RandomDelayMinutes)
 	}
-	if def.AccountDelayMinSeconds != 3 || def.AccountDelayMaxSeconds != 10 {
-		t.Errorf("account_delay = [%d, %d], want [3, 10]", def.AccountDelayMinSeconds, def.AccountDelayMaxSeconds)
+	if def.AccountDelayMinSeconds != 5 || def.AccountDelayMaxSeconds != 15 {
+		t.Errorf("account_delay = [%d, %d], want [5, 15]", def.AccountDelayMinSeconds, def.AccountDelayMaxSeconds)
+	}
+	if def.CNMaxRPM != 6 || def.CNRateLimitMaxWaitSeconds != 15 {
+		t.Errorf("CN rate limit defaults = [rpm=%d, max_wait=%d], want [6, 15]", def.CNMaxRPM, def.CNRateLimitMaxWaitSeconds)
+	}
+	if !def.CNRevocationBreakerEnabled || def.CNRevocationBreakerThreshold != 2 ||
+		def.CNRevocationBreakerWindowSeconds != 60 || def.CNRevocationBreakerPauseMinutes != 30 {
+		t.Errorf("CN breaker defaults mismatch: enabled=%v threshold=%d window=%d pause=%d",
+			def.CNRevocationBreakerEnabled, def.CNRevocationBreakerThreshold,
+			def.CNRevocationBreakerWindowSeconds, def.CNRevocationBreakerPauseMinutes)
 	}
 	if !reflect.DeepEqual(def.CheckinHours, []int{9, 21}) {
 		t.Errorf("checkin_hours = %v", def.CheckinHours)
@@ -45,11 +54,56 @@ func TestDefaultValues(t *testing.T) {
 	if !def.ReasoningAsContent || !def.SanitizePrompts || !def.PostLoginCheckin {
 		t.Error("inference defaults must be true")
 	}
-	if !def.SchedulerEnabled || !def.CheckinEnabled || !def.KeepaliveEnabled || !def.ActivityEnabled || !def.TravelEnabled {
+	if !def.SchedulerEnabled || !def.CheckinEnabled || !def.ActivityEnabled || !def.TravelEnabled {
 		t.Error("scheduler task defaults must be true")
 	}
-	if def.ActivityReportCount != 5 || def.AuthFailureDisableThreshold != 3 || !def.AutoDisableOnAuthRejected {
-		t.Error("activity/auth failure defaults mismatch")
+	if def.KeepaliveEnabled {
+		t.Error("KeepaliveEnabled default must be false (CPA host owns automatic refresh)")
+	}
+	if def.ProactiveRefreshEnabled {
+		t.Error("ProactiveRefreshEnabled default must be false")
+	}
+	if def.CNProfile != region.CNProfileLegacy {
+		t.Errorf("CNProfile default = %q, want %q", def.CNProfile, region.CNProfileLegacy)
+	}
+	if def.ActivityReportCount != 5 || def.AuthFailureDisableThreshold != 3 || def.AutoDisableOnAuthRejected || !def.AutoDisableOnSessionRevoked {
+		t.Error("activity/auth failure defaults mismatch (AutoDisableOnAuthRejected=false, AutoDisableOnSessionRevoked=true)")
+	}
+}
+
+func TestAutoDisableOnSessionRevokedOverrideAndSchema(t *testing.T) {
+	cfg, err := Parse([]byte("auto_disable_on_session_revoked: false\n"))
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	if cfg.AutoDisableOnSessionRevoked {
+		t.Fatal("AutoDisableOnSessionRevoked should be false when explicitly overridden")
+	}
+	if cfg.AutoDisableOnAuthRejected {
+		t.Fatal("AutoDisableOnAuthRejected should stay false by default")
+	}
+
+	fields := ConfigFields()
+	var foundRevoked, foundCheckin bool
+	for _, f := range fields {
+		switch f.Name {
+		case "auto_disable_on_session_revoked":
+			foundRevoked = true
+			if f.Default != true {
+				t.Fatalf("auto_disable_on_session_revoked schema default = %v, want true", f.Default)
+			}
+		case "checkin_enabled":
+			foundCheckin = true
+			if !strings.Contains(f.Description, "国际版") || !strings.Contains(f.Description, "每日签到") {
+				t.Fatalf("checkin_enabled description should reflect dual-region daily check-in: %q", f.Description)
+			}
+		}
+	}
+	if !foundRevoked {
+		t.Fatal("ConfigFields missing auto_disable_on_session_revoked")
+	}
+	if !foundCheckin {
+		t.Fatal("ConfigFields missing checkin_enabled")
 	}
 }
 
@@ -145,6 +199,16 @@ func TestValidationErrors(t *testing.T) {
 		{"activity report high", "activity_report_count: 21", "activity_report_count"},
 		{"auth threshold zero", "auth_failure_disable_threshold: 0", "auth_failure_disable_threshold"},
 		{"auth threshold high", "auth_failure_disable_threshold: 21", "auth_failure_disable_threshold"},
+		{"cn_max_rpm negative", "cn_max_rpm: -1", "cn_max_rpm"},
+		{"cn_max_rpm high", "cn_max_rpm: 61", "cn_max_rpm"},
+		{"cn_rate_limit_max_wait_seconds negative", "cn_rate_limit_max_wait_seconds: -1", "cn_rate_limit_max_wait_seconds"},
+		{"cn_rate_limit_max_wait_seconds high", "cn_rate_limit_max_wait_seconds: 61", "cn_rate_limit_max_wait_seconds"},
+		{"cn_revocation_breaker_threshold too low", "cn_revocation_breaker_threshold: 1", "cn_revocation_breaker_threshold"},
+		{"cn_revocation_breaker_threshold high", "cn_revocation_breaker_threshold: 21", "cn_revocation_breaker_threshold"},
+		{"cn_revocation_breaker_window_seconds too low", "cn_revocation_breaker_window_seconds: 9", "cn_revocation_breaker_window_seconds"},
+		{"cn_revocation_breaker_window_seconds high", "cn_revocation_breaker_window_seconds: 3601", "cn_revocation_breaker_window_seconds"},
+		{"cn_revocation_breaker_pause_minutes zero", "cn_revocation_breaker_pause_minutes: 0", "cn_revocation_breaker_pause_minutes"},
+		{"cn_revocation_breaker_pause_minutes high", "cn_revocation_breaker_pause_minutes: 1441", "cn_revocation_breaker_pause_minutes"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -168,7 +232,20 @@ func TestValidateAcceptsBoundaryValues(t *testing.T) {
 	cfg.AccountDelayMaxSeconds = 600
 	cfg.ActivityReportCount = 20
 	cfg.AuthFailureDisableThreshold = 20
+	cfg.CNMaxRPM = 0
+	cfg.CNRateLimitMaxWaitSeconds = 0
+	cfg.CNRevocationBreakerThreshold = 2
+	cfg.CNRevocationBreakerWindowSeconds = 10
+	cfg.CNRevocationBreakerPauseMinutes = 1
 	cfg.CheckinHours = []int{0, 23}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("lower boundary config must validate: %v", err)
+	}
+	cfg.CNMaxRPM = 60
+	cfg.CNRateLimitMaxWaitSeconds = 60
+	cfg.CNRevocationBreakerThreshold = 20
+	cfg.CNRevocationBreakerWindowSeconds = 3600
+	cfg.CNRevocationBreakerPauseMinutes = 1440
 	cfg.KeepaliveHours = []int{0}
 	cfg.ActivityHours = []int{23}
 	cfg.TravelHours = []int{12}
@@ -254,6 +331,12 @@ func TestConfigFields(t *testing.T) {
 		{"global_model_mapping", pluginapi.ConfigFieldTypeObject, map[string]string{}},
 		{"experimental_activity_tasks_enabled", pluginapi.ConfigFieldTypeBoolean, false},
 		{"ua_style", pluginapi.ConfigFieldTypeEnum, region.UAStyleDesktop},
+		{"cn_max_rpm", pluginapi.ConfigFieldTypeInteger, 6},
+		{"cn_rate_limit_max_wait_seconds", pluginapi.ConfigFieldTypeInteger, 15},
+		{"cn_revocation_breaker_enabled", pluginapi.ConfigFieldTypeBoolean, true},
+		{"cn_revocation_breaker_threshold", pluginapi.ConfigFieldTypeInteger, 2},
+		{"cn_revocation_breaker_window_seconds", pluginapi.ConfigFieldTypeInteger, 60},
+		{"cn_revocation_breaker_pause_minutes", pluginapi.ConfigFieldTypeInteger, 30},
 	}
 	for _, e := range expect {
 		f, ok := seen[e.name]
@@ -299,5 +382,22 @@ func TestConfigFieldsSecretMaskingHygiene(t *testing.T) {
 				t.Errorf("field %q name contains secret-masking token %q; CPAMP would mask this non-secret field", f.Name, token)
 			}
 		}
+	}
+}
+
+func TestParseNormalizesClientVersion(t *testing.T) {
+	cfg, err := Parse([]byte(`{"client_version":"  2.5.0-beta  "}`))
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	if cfg.ClientVersion != "2.5.0-beta" {
+		t.Fatalf("ClientVersion = %q, want 2.5.0-beta", cfg.ClientVersion)
+	}
+	cfgBlank, err := Parse([]byte(`{"client_version":"   "}`))
+	if err != nil {
+		t.Fatalf("Parse blank error: %v", err)
+	}
+	if cfgBlank.ClientVersion != region.DefaultClientVersion {
+		t.Fatalf("blank ClientVersion = %q, want %q", cfgBlank.ClientVersion, region.DefaultClientVersion)
 	}
 }

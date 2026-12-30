@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -82,6 +83,12 @@ type Client struct {
 	// resetCooldownUnsupported latches once the host reports that
 	// host.routing.reset_cooldown is not implemented (older CPA hosts).
 	resetCooldownUnsupported bool
+	// httpCancelUnsupported latches once the host reports that
+	// host.http.operation_open is not implemented (older CPA hosts).
+	httpCancelUnsupported bool
+	// contextWaitUnsupported latches once the host reports that
+	// host.context.wait is not implemented (older CPA hosts).
+	contextWaitUnsupported bool
 }
 
 // New creates a Client backed by invoker.
@@ -99,6 +106,9 @@ func NewWithLogger(invoker Invoker, logger Logger) *Client {
 func (c *Client) SetInvoker(invoker Invoker) {
 	c.mu.Lock()
 	c.invoker = invoker
+	c.resetCooldownUnsupported = false
+	c.httpCancelUnsupported = false
+	c.contextWaitUnsupported = false
 	c.mu.Unlock()
 }
 
@@ -149,11 +159,25 @@ func (c *Client) call(method string, req any) (json.RawMessage, error) {
 
 type rpcHostHTTPRequest struct {
 	HostCallbackID string                     `json:"host_callback_id,omitempty"`
+	OperationID    string                     `json:"operation_id,omitempty"`
 	Method         string                     `json:"method,omitempty"`
 	URL            string                     `json:"url,omitempty"`
 	Headers        map[string][]string        `json:"headers,omitempty"`
 	Body           []byte                     `json:"body,omitempty"`
 	WireProfile    *pluginapi.HTTPWireProfile `json:"wire_profile,omitempty"`
+}
+
+type rpcHostHTTPOperationOpenRequest struct {
+	HostCallbackID string `json:"host_callback_id,omitempty"`
+}
+
+type rpcHostHTTPOperationOpenResponse struct {
+	OperationID string `json:"operation_id"`
+}
+
+type rpcHostHTTPCancelRequest struct {
+	HostCallbackID string `json:"host_callback_id,omitempty"`
+	OperationID    string `json:"operation_id"`
 }
 
 type rpcHostHTTPResponse struct {
@@ -219,6 +243,61 @@ type rpcHostAuthListResponse struct {
 	Files []pluginapi.HostAuthFileEntry `json:"files"`
 }
 
+// openHTTPOperation best-effort requests a host HTTP operation ID so in-flight
+// host.http.do / host.http.do_stream calls can be canceled when ctx completes.
+// Unsupported hosts latch httpCancelUnsupported and fall back cleanly.
+func (c *Client) openHTTPOperation(ctx context.Context, callbackID string) string {
+	if c == nil || ctx == nil || ctx.Done() == nil {
+		return ""
+	}
+	c.mu.RLock()
+	unsupported := c.httpCancelUnsupported
+	c.mu.RUnlock()
+	if unsupported {
+		return ""
+	}
+	raw, err := c.call(pluginabi.MethodHostHTTPOperationOpen, rpcHostHTTPOperationOpenRequest{
+		HostCallbackID: callbackID,
+	})
+	if err != nil {
+		if isUnsupportedHostMethodError(err) {
+			c.mu.Lock()
+			c.httpCancelUnsupported = true
+			c.mu.Unlock()
+		}
+		return ""
+	}
+	var resp rpcHostHTTPOperationOpenResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(resp.OperationID)
+}
+
+func (c *Client) watchHTTPOperationCancel(ctx context.Context, callbackID, opID string) func() {
+	if c == nil || ctx == nil || ctx.Done() == nil || opID == "" {
+		return func() {}
+	}
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		select {
+		case <-ctx.Done():
+			_, _ = c.call(pluginabi.MethodHostHTTPCancel, rpcHostHTTPCancelRequest{
+				HostCallbackID: callbackID,
+				OperationID:    opID,
+			})
+		case <-done:
+		}
+	}()
+	return func() {
+		close(done)
+		wg.Wait()
+	}
+}
+
 // HTTPDo executes a unary HTTP request through CPA's host.http.do callback.
 func (c *Client) HTTPDo(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 	if ctx != nil {
@@ -226,14 +305,22 @@ func (c *Client) HTTPDo(ctx context.Context, req pluginapi.HTTPRequest) (plugina
 			return pluginapi.HTTPResponse{}, err
 		}
 	}
+	callbackID := CallbackIDFromContext(ctx)
+	opID := c.openHTTPOperation(ctx, callbackID)
+	stopWatch := c.watchHTTPOperationCancel(ctx, callbackID, opID)
 	raw, err := c.call(pluginabi.MethodHostHTTPDo, rpcHostHTTPRequest{
-		HostCallbackID: CallbackIDFromContext(ctx),
+		HostCallbackID: callbackID,
+		OperationID:    opID,
 		Method:         req.Method,
 		URL:            req.URL,
 		Headers:        cloneHeaders(req.Headers),
 		Body:           req.Body,
-		WireProfile:    req.WireProfile,
+		WireProfile:    CloneWireProfile(req.WireProfile),
 	})
+	stopWatch()
+	if ctx != nil && ctx.Err() != nil {
+		return pluginapi.HTTPResponse{}, ctx.Err()
+	}
 	if err != nil {
 		return pluginapi.HTTPResponse{}, err
 	}
@@ -280,20 +367,37 @@ func (c *Client) HTTPDoStream(ctx context.Context, req pluginapi.HTTPRequest) (*
 			return nil, err
 		}
 	}
+	callbackID := CallbackIDFromContext(ctx)
+	opID := c.openHTTPOperation(ctx, callbackID)
+	stopWatch := c.watchHTTPOperationCancel(ctx, callbackID, opID)
 	raw, err := c.call(pluginabi.MethodHostHTTPDoStream, rpcHostHTTPRequest{
-		HostCallbackID: CallbackIDFromContext(ctx),
+		HostCallbackID: callbackID,
+		OperationID:    opID,
 		Method:         req.Method,
 		URL:            req.URL,
 		Headers:        cloneHeaders(req.Headers),
 		Body:           req.Body,
-		WireProfile:    req.WireProfile,
+		WireProfile:    CloneWireProfile(req.WireProfile),
 	})
+	stopWatch()
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	var resp rpcHostHTTPStreamResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("decode host.http.do_stream response: %w", err)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		if sid := strings.TrimSpace(resp.StreamID); sid != "" {
+			_, _ = c.call(pluginabi.MethodHostHTTPStreamClose, rpcHostHTTPStreamCloseRequest{StreamID: sid})
+		}
+		return nil, ctx.Err()
 	}
 	var inline []pluginapi.HTTPStreamChunk
 	if len(resp.Chunks) > 0 {
@@ -625,6 +729,78 @@ func (c *Client) ResetCooldownUnsupported() bool {
 	return c.resetCooldownUnsupported
 }
 
+// HTTPCancelUnsupported reports whether a previous host.http.operation_open
+// call latched that the host does not support HTTP operation cancellation.
+func (c *Client) HTTPCancelUnsupported() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.httpCancelUnsupported
+}
+
+// ContextWaitUnsupported reports whether a previous host.context.wait call
+// latched that the host does not implement callback context waiting.
+func (c *Client) ContextWaitUnsupported() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.contextWaitUnsupported
+}
+
+// ContextWait calls CPA v8.1.41's host.context.wait callback to wait until the
+// host request context bound to callbackID is done or timeout elapses.
+// When an older host reports that host.context.wait is unsupported, the client
+// latches contextWaitUnsupported and returns (zero, false, nil).
+func (c *Client) ContextWait(ctx context.Context, callbackID string, timeout time.Duration) (pluginapi.HostContextWaitResponse, bool, error) {
+	if c == nil {
+		return pluginapi.HostContextWaitResponse{}, false, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return pluginapi.HostContextWaitResponse{}, true, err
+		}
+	}
+	callbackID = strings.TrimSpace(callbackID)
+	if callbackID == "" {
+		return pluginapi.HostContextWaitResponse{}, false, nil
+	}
+	c.mu.RLock()
+	unsupported := c.contextWaitUnsupported
+	c.mu.RUnlock()
+	if unsupported {
+		return pluginapi.HostContextWaitResponse{}, false, nil
+	}
+	var timeoutMS int64
+	if timeout > 0 {
+		timeoutMS = timeout.Milliseconds()
+		if timeoutMS == 0 {
+			timeoutMS = 1
+		}
+	}
+	raw, err := c.call(pluginabi.MethodHostContextWait, pluginapi.HostContextWaitRequest{
+		HostCallbackID: callbackID,
+		TimeoutMS:      timeoutMS,
+	})
+	if err != nil {
+		if isUnsupportedHostMethodError(err) {
+			c.mu.Lock()
+			c.contextWaitUnsupported = true
+			c.mu.Unlock()
+			return pluginapi.HostContextWaitResponse{}, false, nil
+		}
+		return pluginapi.HostContextWaitResponse{}, true, err
+	}
+	var resp pluginapi.HostContextWaitResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return pluginapi.HostContextWaitResponse{}, true, fmt.Errorf("decode host.context.wait response: %w", err)
+	}
+	return resp, true, nil
+}
+
 // SetLogger attaches a logger used for one-time compatibility warnings.
 func (c *Client) SetLogger(logger Logger) {
 	if c == nil {
@@ -688,6 +864,32 @@ func (c *Client) AuthModels(ctx context.Context, authIndex string) (pluginapi.Ho
 		return pluginapi.HostAuthModelsResponse{}, fmt.Errorf("decode host.auth.models response: %w", err)
 	}
 	return resp, nil
+}
+
+// CloneWireProfile returns a deep copy of src, or nil when src is nil or empty
+// (all flags false and no non-empty header names) so omitempty drops wire_profile
+// and keeps CPA's default Keep-Alive transport untouched.
+func CloneWireProfile(src *pluginapi.HTTPWireProfile) *pluginapi.HTTPWireProfile {
+	if src == nil {
+		return nil
+	}
+	var headers []string
+	if len(src.HeaderProfile) > 0 {
+		headers = make([]string, 0, len(src.HeaderProfile))
+		for _, h := range src.HeaderProfile {
+			if trimmed := strings.TrimSpace(h); trimmed != "" {
+				headers = append(headers, trimmed)
+			}
+		}
+	}
+	if !src.HTTP1Only && !src.DisableAutoCompression && len(headers) == 0 {
+		return nil
+	}
+	return &pluginapi.HTTPWireProfile{
+		HTTP1Only:              src.HTTP1Only,
+		DisableAutoCompression: src.DisableAutoCompression,
+		HeaderProfile:          headers,
+	}
 }
 
 func cloneHeaders(src map[string][]string) map[string][]string {

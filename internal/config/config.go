@@ -18,6 +18,7 @@ type Config struct {
 	Priority int  `yaml:"priority" json:"priority"`
 
 	// Upstream region & client header settings
+	CNProfile            string `yaml:"cn_profile" json:"cn_profile"`
 	GlobalChatBase       string `yaml:"global_chat_base" json:"global_chat_base"`
 	GlobalBillingBase    string `yaml:"global_billing_base" json:"global_billing_base"`
 	GlobalDefaultRegion  string `yaml:"global_default_region" json:"global_default_region"`
@@ -27,7 +28,6 @@ type Config struct {
 	UserAgent            string `yaml:"user_agent" json:"user_agent"`
 	DisableDeviceHeaders bool   `yaml:"disable_device_headers" json:"disable_device_headers"`
 	DeviceToken          string `yaml:"device_token" json:"device_token"`
-
 	// Optional plugin-level dual-region model isolation & mapping overrides
 	// (fully additive to CPA native oauth-model-alias, oauth-excluded-models, and per-account prefix)
 	CNModelPrefix      string            `yaml:"cn_model_prefix" json:"cn_model_prefix"`
@@ -40,12 +40,30 @@ type Config struct {
 	SanitizePrompts    bool `yaml:"sanitize_prompts" json:"sanitize_prompts"`
 	PostLoginCheckin   bool `yaml:"post_login_checkin" json:"post_login_checkin"`
 
+	// CN soft rate limiting and cascading revocation circuit breaker settings
+	CNMaxRPM                         int  `yaml:"cn_max_rpm" json:"cn_max_rpm"`
+	CNRateLimitMaxWaitSeconds        int  `yaml:"cn_rate_limit_max_wait_seconds" json:"cn_rate_limit_max_wait_seconds"`
+	CNRevocationBreakerEnabled       bool `yaml:"cn_revocation_breaker_enabled" json:"cn_revocation_breaker_enabled"`
+	CNRevocationBreakerThreshold     int  `yaml:"cn_revocation_breaker_threshold" json:"cn_revocation_breaker_threshold"`
+	CNRevocationBreakerWindowSeconds int  `yaml:"cn_revocation_breaker_window_seconds" json:"cn_revocation_breaker_window_seconds"`
+	CNRevocationBreakerPauseMinutes  int  `yaml:"cn_revocation_breaker_pause_minutes" json:"cn_revocation_breaker_pause_minutes"`
+
+	// CN desktop 5.13.x wire profile, session lifecycle, payload extensions, and conditional gzip
+	CNWireProfileEnabled      bool   `yaml:"cn_wire_profile_enabled" json:"cn_wire_profile_enabled"`
+	CNSessionLifecycleEnabled bool   `yaml:"cn_session_lifecycle_enabled" json:"cn_session_lifecycle_enabled"`
+	CNDeviceName              string `yaml:"cn_device_name" json:"cn_device_name"`
+	CNDesktopClientVersion    string `yaml:"cn_desktop_client_version" json:"cn_desktop_client_version"`
+	CNDesktopCLIVersion       string `yaml:"cn_desktop_cli_version" json:"cn_desktop_cli_version"`
+	CNDesktopBodyExtensions   bool   `yaml:"cn_desktop_body_extensions" json:"cn_desktop_body_extensions"`
+	RequestGzipThresholdBytes int    `yaml:"request_gzip_threshold_bytes" json:"request_gzip_threshold_bytes"`
+
 	// Built-in background scheduler settings
 	SchedulerEnabled                 bool   `yaml:"scheduler_enabled" json:"scheduler_enabled"`
 	CheckinEnabled                   bool   `yaml:"checkin_enabled" json:"checkin_enabled"`
 	CheckinHours                     []int  `yaml:"checkin_hours" json:"checkin_hours"`
 	KeepaliveEnabled                 bool   `yaml:"keepalive_enabled" json:"keepalive_enabled"`
 	KeepaliveHours                   []int  `yaml:"keepalive_hours" json:"keepalive_hours"`
+	ProactiveRefreshEnabled          bool   `yaml:"proactive_refresh_enabled" json:"proactive_refresh_enabled"`
 	ActivityEnabled                  bool   `yaml:"activity_enabled" json:"activity_enabled"`
 	ActivityHours                    []int  `yaml:"activity_hours" json:"activity_hours"`
 	ActivityReportCount              int    `yaml:"activity_report_count" json:"activity_report_count"`
@@ -55,6 +73,7 @@ type Config struct {
 	RandomDelaySeed                  string `yaml:"random_delay_seed" json:"random_delay_seed"`
 	AccountDelayMinSeconds           int    `yaml:"account_delay_min_seconds" json:"account_delay_min_seconds"`
 	AccountDelayMaxSeconds           int    `yaml:"account_delay_max_seconds" json:"account_delay_max_seconds"`
+	AutoDisableOnSessionRevoked      bool   `yaml:"auto_disable_on_session_revoked" json:"auto_disable_on_session_revoked"`
 	AutoDisableOnAuthRejected        bool   `yaml:"auto_disable_on_auth_rejected" json:"auto_disable_on_auth_rejected"`
 	AuthFailureDisableThreshold      int    `yaml:"auth_failure_disable_threshold" json:"auth_failure_disable_threshold"`
 	ExperimentalActivityTasksEnabled bool   `yaml:"experimental_activity_tasks_enabled" json:"experimental_activity_tasks_enabled"`
@@ -66,26 +85,42 @@ func Default() Config {
 	return Config{
 		Enabled:                          false,
 		Priority:                         0,
+		CNProfile:                        region.CNProfileLegacy,
 		UAStyle:                          region.UAStyleDesktop,
 		ClientVersion:                    region.DefaultClientVersion,
 		CLIVersion:                       region.DefaultCLIVersion,
 		ReasoningAsContent:               true,
 		SanitizePrompts:                  true,
 		PostLoginCheckin:                 true,
+		CNMaxRPM:                         6,
+		CNRateLimitMaxWaitSeconds:        15,
+		CNRevocationBreakerEnabled:       true,
+		CNRevocationBreakerThreshold:     2,
+		CNRevocationBreakerWindowSeconds: 60,
+		CNRevocationBreakerPauseMinutes:  30,
+		CNWireProfileEnabled:             false,
+		CNSessionLifecycleEnabled:        true,
+		CNDeviceName:                     region.DefaultCNDeviceName,
+		CNDesktopClientVersion:           region.DesktopClientVersion,
+		CNDesktopCLIVersion:              region.DesktopCLIVersion,
+		CNDesktopBodyExtensions:          true,
+		RequestGzipThresholdBytes:        65536,
 		SchedulerEnabled:                 true,
 		CheckinEnabled:                   true,
 		CheckinHours:                     []int{9, 21},
-		KeepaliveEnabled:                 true,
+		KeepaliveEnabled:                 false,
 		KeepaliveHours:                   []int{22},
+		ProactiveRefreshEnabled:          false,
 		ActivityEnabled:                  true,
 		ActivityHours:                    []int{10},
 		ActivityReportCount:              5,
 		TravelEnabled:                    true,
 		TravelHours:                      []int{9, 21},
-		RandomDelayMinutes:               15,
-		AccountDelayMinSeconds:           3,
-		AccountDelayMaxSeconds:           10,
-		AutoDisableOnAuthRejected:        true,
+		RandomDelayMinutes:               20,
+		AccountDelayMinSeconds:           5,
+		AccountDelayMaxSeconds:           15,
+		AutoDisableOnSessionRevoked:      true,
+		AutoDisableOnAuthRejected:        false,
 		AuthFailureDisableThreshold:      3,
 		ExperimentalActivityTasksEnabled: false,
 		ExperimentalHours:                []int{12},
@@ -118,6 +153,10 @@ func Parse(rawYAML []byte) (Config, error) {
 }
 
 func (c *Config) normalize() {
+	c.CNProfile = strings.ToLower(strings.TrimSpace(c.CNProfile))
+	if c.CNProfile == "" {
+		c.CNProfile = region.CNProfileLegacy
+	}
 	c.GlobalChatBase = strings.TrimRight(strings.TrimSpace(c.GlobalChatBase), "/")
 	c.GlobalBillingBase = strings.TrimRight(strings.TrimSpace(c.GlobalBillingBase), "/")
 	c.GlobalDefaultRegion = strings.ToUpper(strings.TrimSpace(c.GlobalDefaultRegion))
@@ -132,6 +171,18 @@ func (c *Config) normalize() {
 	c.CLIVersion = strings.TrimSpace(c.CLIVersion)
 	if c.CLIVersion == "" {
 		c.CLIVersion = region.DefaultCLIVersion
+	}
+	c.CNDeviceName = strings.TrimSpace(c.CNDeviceName)
+	if c.CNDeviceName == "" {
+		c.CNDeviceName = region.DefaultCNDeviceName
+	}
+	c.CNDesktopClientVersion = strings.TrimSpace(c.CNDesktopClientVersion)
+	if c.CNDesktopClientVersion == "" {
+		c.CNDesktopClientVersion = region.DesktopClientVersion
+	}
+	c.CNDesktopCLIVersion = strings.TrimSpace(c.CNDesktopCLIVersion)
+	if c.CNDesktopCLIVersion == "" {
+		c.CNDesktopCLIVersion = region.DesktopCLIVersion
 	}
 	c.UserAgent = strings.TrimSpace(c.UserAgent)
 	c.DeviceToken = strings.TrimSpace(c.DeviceToken)
@@ -149,6 +200,9 @@ func (c *Config) normalize() {
 
 // Validate checks bounds and formatting invariants.
 func (c Config) Validate() error {
+	if _, ok := region.ParseCNProfile(c.CNProfile); !ok {
+		return fmt.Errorf("invalid cn_profile %q: must be legacy, desktop, or cli-linux", c.CNProfile)
+	}
 	if c.GlobalChatBase != "" {
 		if err := validateHTTPURL("global_chat_base", c.GlobalChatBase); err != nil {
 			return err
@@ -191,6 +245,24 @@ func (c Config) Validate() error {
 	if c.AuthFailureDisableThreshold < 1 || c.AuthFailureDisableThreshold > 20 {
 		return fmt.Errorf("auth_failure_disable_threshold=%d out of range [1, 20]", c.AuthFailureDisableThreshold)
 	}
+	if c.CNMaxRPM < 0 || c.CNMaxRPM > 60 {
+		return fmt.Errorf("cn_max_rpm=%d out of range [0, 60]", c.CNMaxRPM)
+	}
+	if c.CNRateLimitMaxWaitSeconds < 0 || c.CNRateLimitMaxWaitSeconds > 60 {
+		return fmt.Errorf("cn_rate_limit_max_wait_seconds=%d out of range [0, 60]", c.CNRateLimitMaxWaitSeconds)
+	}
+	if c.CNRevocationBreakerThreshold < 2 || c.CNRevocationBreakerThreshold > 20 {
+		return fmt.Errorf("cn_revocation_breaker_threshold=%d out of range [2, 20]", c.CNRevocationBreakerThreshold)
+	}
+	if c.CNRevocationBreakerWindowSeconds < 10 || c.CNRevocationBreakerWindowSeconds > 3600 {
+		return fmt.Errorf("cn_revocation_breaker_window_seconds=%d out of range [10, 3600]", c.CNRevocationBreakerWindowSeconds)
+	}
+	if c.CNRevocationBreakerPauseMinutes < 1 || c.CNRevocationBreakerPauseMinutes > 1440 {
+		return fmt.Errorf("cn_revocation_breaker_pause_minutes=%d out of range [1, 1440]", c.CNRevocationBreakerPauseMinutes)
+	}
+	if c.RequestGzipThresholdBytes < 0 || c.RequestGzipThresholdBytes > 10485760 {
+		return fmt.Errorf("request_gzip_threshold_bytes=%d out of range [0, 10485760]", c.RequestGzipThresholdBytes)
+	}
 	for name, hours := range map[string][]int{
 		"checkin_hours":      c.CheckinHours,
 		"keepalive_hours":    c.KeepaliveHours,
@@ -214,6 +286,8 @@ func (c Config) HeaderOptions() region.HeaderOptions {
 		UserAgentOverride:    c.UserAgent,
 		ClientVersion:        c.ClientVersion,
 		CLIVersion:           c.CLIVersion,
+		DesktopClientVersion: c.CNDesktopClientVersion,
+		DesktopCLIVersion:    c.CNDesktopCLIVersion,
 		DisableDeviceHeaders: c.DisableDeviceHeaders,
 		DeviceToken:          c.DeviceToken,
 	}
@@ -224,10 +298,65 @@ func (c Config) Endpoints(r region.Region) region.Endpoints {
 	return region.ResolveEndpoints(r, c.GlobalChatBase, c.GlobalBillingBase)
 }
 
+// EndpointsForProfile resolves endpoints for region r under the specified CN profile.
+// Global always ignores cnProfile and uses configured global overrides.
+func (c Config) EndpointsForProfile(r region.Region, cnProfile string) region.Endpoints {
+	return region.ResolveEndpointsForProfile(r, cnProfile, c.GlobalChatBase, c.GlobalBillingBase)
+}
+
 // ConfigFields returns CPAMP v2 compatible Metadata.ConfigFields definitions.
 func ConfigFields() []pluginapi.ConfigField {
 	def := Default()
 	return []pluginapi.ConfigField{
+		{
+			Name:        "cn_profile",
+			Type:        pluginapi.ConfigFieldTypeEnum,
+			Default:     def.CNProfile,
+			EnumValues:  []string{region.CNProfileLegacy, region.CNProfileDesktop, region.CNProfileCLILinux},
+			Description: "国内版（workbuddy-cn）新登录签发的出站身份套件：legacy（默认兼容存量）、desktop（WorkBuddy 5.13.x 桌面端，走 www.workbuddy.cn）或 cli-linux（CodeBuddy CLI 2.191.3 Linux）。不影响国际版（workbuddy-global）。 / Outbound identity profile for newly logged-in CN accounts (legacy | desktop | cli-linux); Global is unaffected.",
+		},
+		{
+			Name:        "cn_wire_profile_enabled",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Default:     def.CNWireProfileEnabled,
+			Description: "默认关闭。开启后仅为国内版 desktop 套件附加 HTTP/1.1 线序与原始大小写 WireProfile（会禁用连接复用）。不影响国际版与 legacy。",
+		},
+		{
+			Name:        "cn_session_lifecycle_enabled",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Default:     def.CNSessionLifecycleEnabled,
+			Description: "默认开启。为国内版 desktop 套件启用 5.13.x 在线会话上报（sessions/report）与周期心跳（sessions/heartbeat）。不影响国际版与 legacy。",
+		},
+		{
+			Name:        "cn_device_name",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Default:     def.CNDeviceName,
+			Description: "国内版 desktop 套件登录与会话上报使用的设备名称（默认 MacBook-Pro）。",
+		},
+		{
+			Name:        "cn_desktop_client_version",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Default:     def.CNDesktopClientVersion,
+			Description: "国内版 desktop 套件客户端版本号覆盖（默认 5.13.4）。",
+		},
+		{
+			Name:        "cn_desktop_cli_version",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Default:     def.CNDesktopCLIVersion,
+			Description: "国内版 desktop 套件 CLI 版本号覆盖（默认 2.185.0）。",
+		},
+		{
+			Name:        "cn_desktop_body_extensions",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Default:     def.CNDesktopBodyExtensions,
+			Description: "默认开启。仅为国内版 desktop 套件非破坏性补齐 cache_retention、reasoning_summary 与 extra_vars.harnessMetadata。不影响国际版与 legacy。",
+		},
+		{
+			Name:        "request_gzip_threshold_bytes",
+			Type:        pluginapi.ConfigFieldTypeInteger,
+			Default:     def.RequestGzipThresholdBytes,
+			Description: "国内版 desktop 套件对话请求体 Gzip 压缩阈值字节数（0-10485760，默认 65536；0 表示关闭）。不影响国际版。",
+		},
 		{
 			Name:        "cn_model_prefix",
 			Type:        pluginapi.ConfigFieldTypeString,
@@ -317,7 +446,43 @@ func ConfigFields() []pluginapi.ConfigField {
 			Name:        "post_login_checkin",
 			Type:        pluginapi.ConfigFieldTypeBoolean,
 			Default:     def.PostLoginCheckin,
-			Description: "OAuth 登录成功后立即尝试国内版每日签到或国际版试用额度领取（失败不影响登录）。",
+			Description: "OAuth 登录成功后立即尝试每日签到及国际版试用额度领取（失败不影响登录）。",
+		},
+		{
+			Name:        "cn_max_rpm",
+			Type:        pluginapi.ConfigFieldTypeInteger,
+			Default:     def.CNMaxRPM,
+			Description: "国内版（workbuddy-cn）单账号每分钟最大软限流请求数（0-60，默认 6；0 表示关闭）。不影响国际版。",
+		},
+		{
+			Name:        "cn_rate_limit_max_wait_seconds",
+			Type:        pluginapi.ConfigFieldTypeInteger,
+			Default:     def.CNRateLimitMaxWaitSeconds,
+			Description: "国内版单账号软限流触发时允许平滑排队等待的最大秒数（0-60，默认 15；0 表示不等待直接返回 429）。",
+		},
+		{
+			Name:        "cn_revocation_breaker_enabled",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Default:     def.CNRevocationBreakerEnabled,
+			Description: "默认开启。启用国内版级联会话吊销（12153）池级熔断器，不影响国际版。",
+		},
+		{
+			Name:        "cn_revocation_breaker_threshold",
+			Type:        pluginapi.ConfigFieldTypeInteger,
+			Default:     def.CNRevocationBreakerThreshold,
+			Description: "时间窗口内触发国内版池级熔断所需的不同 CN 账号确认吊销数阈值（2-20，默认 2；单账号池不会误熔断）。",
+		},
+		{
+			Name:        "cn_revocation_breaker_window_seconds",
+			Type:        pluginapi.ConfigFieldTypeInteger,
+			Default:     def.CNRevocationBreakerWindowSeconds,
+			Description: "国内版级联吊销熔断统计时间窗口秒数（10-3600，默认 60）。",
+		},
+		{
+			Name:        "cn_revocation_breaker_pause_minutes",
+			Type:        pluginapi.ConfigFieldTypeInteger,
+			Default:     def.CNRevocationBreakerPauseMinutes,
+			Description: "国内版级联吊销熔断开启后暂停派发 CN 请求与后台任务的分钟数（1-1440，默认 30）。",
 		},
 		{
 			Name:        "scheduler_enabled",
@@ -329,25 +494,31 @@ func ConfigFields() []pluginapi.ConfigField {
 			Name:        "checkin_enabled",
 			Type:        pluginapi.ConfigFieldTypeBoolean,
 			Default:     def.CheckinEnabled,
-			Description: "启用国内版每日签到与国际版只读余额同步任务。",
+			Description: "启用双区（国内版与国际版）每日签到及余额同步任务。",
 		},
 		{
 			Name:        "checkin_hours",
 			Type:        pluginapi.ConfigFieldTypeArray,
 			Default:     def.CheckinHours,
-			Description: "执行每日签到与国际版余额同步的本地小时列表（0-23）。",
+			Description: "执行每日签到与余额同步的本地小时列表（0-23）。",
 		},
 		{
 			Name:        "keepalive_enabled",
 			Type:        pluginapi.ConfigFieldTypeBoolean,
 			Default:     def.KeepaliveEnabled,
-			Description: "启用国内版与国际版账号的临期令牌主动续期保活。",
+			Description: "默认关闭（由 CPA 宿主独占自动刷新）。开启后启用插件侧定时令牌续期保活。 / Disabled by default so CPA host owns automatic token refresh; enable to opt in to plugin-side scheduled keepalive.",
 		},
 		{
 			Name:        "keepalive_hours",
 			Type:        pluginapi.ConfigFieldTypeArray,
 			Default:     def.KeepaliveHours,
 			Description: "执行令牌保活续期检查的本地小时列表（0-23）。",
+		},
+		{
+			Name:        "proactive_refresh_enabled",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Default:     def.ProactiveRefreshEnabled,
+			Description: "默认关闭。仅开启后，定时维护任务（签到/活跃/漫游/实验）在执行前才主动预刷新临期令牌，避免与 CPA 宿主争抢一次性 RT。 / Disabled by default; enable only if maintenance tasks should proactively refresh near-expiry tokens before running.",
 		},
 		{
 			Name:        "activity_enabled",
@@ -404,10 +575,16 @@ func ConfigFields() []pluginapi.ConfigField {
 			Description: "定时任务在相邻账号请求之间的最大随机间隔秒数（0-600，且不小于最小值）。",
 		},
 		{
+			Name:        "auto_disable_on_session_revoked",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Default:     def.AutoDisableOnSessionRevoked,
+			Description: "默认开启。当上游明确确认会话已吊销（如 12153 / Session has been revoked / invalid_grant）时，持久化吊销元数据并通过 host.auth.save 自动写入 disabled=true（标记为 scheduler_auth，重登录后自动恢复启用）。",
+		},
+		{
 			Name:        "auto_disable_on_auth_rejected",
 			Type:        pluginapi.ConfigFieldTypeBoolean,
 			Default:     def.AutoDisableOnAuthRejected,
-			Description: "账号连续触发 401/12153 鉴权拒绝达到阈值后，自动持久化写入 disabled=true 停用凭据。",
+			Description: "默认关闭（遵循选项 A，非确认吊销的普通 401 不写物理 auth JSON）。显式开启后，账号连续触发普通 401 鉴权拒绝达到阈值时才会通过 host.auth.save 持久化写入 disabled=true 停用根目录凭据。",
 		},
 		{
 			Name:        "auth_failure_disable_threshold",

@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
@@ -36,6 +38,27 @@ type ModelResolver interface {
 	ResolveForRegion(reg region.Region, requestedModel string) (ModelResolution, error)
 }
 
+// profileModelResolver optionally narrows model resolution to a specific CN profile.
+type profileModelResolver interface {
+	ResolveForRegionAndProfile(reg region.Region, cnProfile, requestedModel string) (ModelResolution, error)
+}
+
+// SessionProbeResult summarizes the read-only GET /v2/plugin/auth/sessions/status
+// probe outcome used to disambiguate large-payload TCP resets from revocations.
+type SessionProbeResult struct {
+	Active         bool
+	Revoked        bool
+	TokenRejected  bool
+	HTTPStatus     int
+	UpstreamCode   string
+	Classification authstore.Auth401Classification
+}
+
+// SessionStatusProbe performs a read-only CN desktop session status check.
+type SessionStatusProbe interface {
+	ProbeSessionStatus(ctx context.Context, cred authstore.Credential) (SessionProbeResult, error)
+}
+
 // StreamStartResult is the synchronous result returned by ExecuteStream when
 // the upstream accepted the stream (or immediately on pre-stream failure).
 type StreamStartResult struct {
@@ -61,8 +84,15 @@ type Executor struct {
 	lifecycleEnd    context.CancelFunc
 	shutdownOnce    sync.Once
 
-	observerMu   sync.RWMutex
-	quotaErrFunc func(authIndex string)
+	observerMu      sync.RWMutex
+	quotaErrFunc    func(authIndex string)
+	authErrFunc     func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int, observedAt time.Time)
+	revocationCheck func(cred authstore.Credential) bool
+	sessionProbe    SessionStatusProbe
+
+	guardMu     sync.RWMutex
+	rateLimiter *CNRateLimiter
+	breaker     *CNRevocationBreaker
 }
 
 // SetQuotaErrorObserver registers a callback invoked whenever an upstream call
@@ -74,6 +104,63 @@ func (e *Executor) SetQuotaErrorObserver(fn func(authIndex string)) {
 	e.observerMu.Lock()
 	e.quotaErrFunc = fn
 	e.observerMu.Unlock()
+}
+
+// SetAuthErrorObserver registers a callback invoked whenever an upstream HTTP 401
+// classifies as Auth401SessionRevoked or Auth401TokenRejected. Bare gateway HTML
+// 401s (Auth401GatewayHTML) never trigger this observer.
+func (e *Executor) SetAuthErrorObserver(fn func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int, observedAt time.Time)) {
+	if e == nil {
+		return
+	}
+	e.observerMu.Lock()
+	e.authErrFunc = fn
+	e.observerMu.Unlock()
+}
+
+// SetRevocationChecker registers a fast read-only check used before any upstream
+// HTTP call to short-circuit credentials whose session is already confirmed revoked.
+func (e *Executor) SetRevocationChecker(fn func(cred authstore.Credential) bool) {
+	if e == nil {
+		return
+	}
+	e.observerMu.Lock()
+	e.revocationCheck = fn
+	e.observerMu.Unlock()
+}
+
+// SetSessionStatusProbe registers a read-only CN desktop session status probe
+// used when a large payload triggers an upstream TCP RST/EOF.
+func (e *Executor) SetSessionStatusProbe(p SessionStatusProbe) {
+	if e == nil {
+		return
+	}
+	e.observerMu.Lock()
+	e.sessionProbe = p
+	e.observerMu.Unlock()
+}
+
+func (e *Executor) getSessionStatusProbe() SessionStatusProbe {
+	if e == nil {
+		return nil
+	}
+	e.observerMu.RLock()
+	p := e.sessionProbe
+	e.observerMu.RUnlock()
+	return p
+}
+
+func (e *Executor) isSessionRevoked(cred authstore.Credential) bool {
+	if cred.IsRevokedForCurrentRT() {
+		return true
+	}
+	if e == nil {
+		return false
+	}
+	e.observerMu.RLock()
+	fn := e.revocationCheck
+	e.observerMu.RUnlock()
+	return fn != nil && fn(cred)
 }
 
 func (e *Executor) observeQuotaError(authIndex string) {
@@ -88,6 +175,47 @@ func (e *Executor) observeQuotaError(authIndex string) {
 	}
 }
 
+func (e *Executor) observeAuth401Classified(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, status int) {
+	if e == nil {
+		return
+	}
+	if cls.Kind != authstore.Auth401SessionRevoked && cls.Kind != authstore.Auth401TokenRejected {
+		return
+	}
+	observedAt := nowFn()
+	if cls.Kind == authstore.Auth401SessionRevoked {
+		if b := e.Breaker(); b != nil {
+			b.RecordRevocation(cred.RegionEnum(), cred.UID)
+		}
+	}
+	e.observerMu.RLock()
+	fn := e.authErrFunc
+	e.observerMu.RUnlock()
+	if fn != nil {
+		fn(ctx, authID, cred, cls, status, observedAt)
+	}
+}
+
+func (e *Executor) observeAuth401(ctx context.Context, authID string, cred authstore.Credential, status int, headers http.Header, body []byte, eErr *pluginabi.Error) {
+	if e == nil || eErr == nil || eErr.HTTPStatus != http.StatusUnauthorized {
+		return
+	}
+	cls := authstore.ClassifyAuth401(status, headers, body, "")
+	e.observeAuth401Classified(ctx, authID, cred, cls, status)
+}
+
+func (e *Executor) observeStreamTerminalAuth(ctx context.Context, authID string, cred authstore.Credential, abiErr *pluginabi.Error) {
+	if e == nil || abiErr == nil || abiErr.Code != ErrorCodeTerminalUnauthorized {
+		return
+	}
+	cls := authstore.Auth401Classification{
+		Kind:         authstore.Auth401SessionRevoked,
+		Challenge:    authstore.ChallengeNone,
+		UpstreamCode: "12153",
+	}
+	e.observeAuth401Classified(ctx, authID, cred, cls, http.StatusUnauthorized)
+}
+
 // Pre-first-byte transport retry policy (package vars so tests can shrink them).
 var (
 	transportRetryMaxAttempts = 3
@@ -96,11 +224,21 @@ var (
 	transportRetryJitter      = 50 * time.Millisecond
 )
 
+const (
+	largePayloadWireThreshold = 1572864 // 1.5 MiB compressed/wire payload
+	largePayloadRawThreshold  = 2097152 // 2 MiB uncompressed prepared payload
+	largePayloadProbeTimeout  = 5 * time.Second
+)
+
+func isLargePayload(preparedLen, wireLen int) bool {
+	return wireLen >= largePayloadWireThreshold || preparedLen >= largePayloadRawThreshold
+}
+
 // retryTransport runs fn with a bounded retry strictly on transport errors
 // before any HTTP response is received. Once fn returns a response (nil error)
-// it is never retried. It reuses the same request (including prepared body
-// bytes) across attempts without copying.
-func retryTransport[T any](ctx context.Context, fn func(context.Context) (T, error)) (T, error) {
+// it is never retried. When stopRetry returns true for an error (for example
+// large-payload TCP RST), retries stop immediately after the first attempt.
+func retryTransport[T any](ctx context.Context, stopRetry func(error) bool, fn func(context.Context) (T, error)) (T, error) {
 	var zero T
 	if ctx == nil {
 		ctx = context.Background()
@@ -120,6 +258,9 @@ func retryTransport[T any](ctx context.Context, fn func(context.Context) (T, err
 			return resp, nil
 		}
 		lastErr = err
+		if stopRetry != nil && stopRetry(err) {
+			break
+		}
 		if attempt == maxAttempts-1 || ctx.Err() != nil {
 			break
 		}
@@ -148,18 +289,101 @@ func retryTransport[T any](ctx context.Context, fn func(context.Context) (T, err
 	return zero, lastErr
 }
 
-// doHTTPWithRetry executes HTTPDo with pre-first-byte transport retries.
-func (e *Executor) doHTTPWithRetry(ctx context.Context, hreq pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
-	return retryTransport(ctx, func(c context.Context) (pluginapi.HTTPResponse, error) {
+// doHTTPWithRetry executes HTTPDo with pre-first-byte transport retries, stopping
+// immediately after attempt 1 when a large payload hits a TCP RST / EOF.
+func (e *Executor) doHTTPWithRetry(ctx context.Context, hreq pluginapi.HTTPRequest, preparedLen int) (pluginapi.HTTPResponse, error) {
+	large := isLargePayload(preparedLen, len(hreq.Body))
+	stop := func(err error) bool {
+		return large && isLargePayloadResetError(err)
+	}
+	return retryTransport(ctx, stop, func(c context.Context) (pluginapi.HTTPResponse, error) {
 		return e.httpClient.HTTPDo(c, hreq)
 	})
 }
 
-// doStreamWithRetry executes HTTPDoStream with pre-first-byte transport retries.
-func (e *Executor) doStreamWithRetry(ctx context.Context, hreq pluginapi.HTTPRequest) (*hostclient.HTTPStream, error) {
-	return retryTransport(ctx, func(c context.Context) (*hostclient.HTTPStream, error) {
+// doStreamWithRetry executes HTTPDoStream with pre-first-byte transport retries,
+// stopping immediately after attempt 1 when a large payload hits a TCP RST / EOF.
+func (e *Executor) doStreamWithRetry(ctx context.Context, hreq pluginapi.HTTPRequest, preparedLen int) (*hostclient.HTTPStream, error) {
+	large := isLargePayload(preparedLen, len(hreq.Body))
+	stop := func(err error) bool {
+		return large && isLargePayloadResetError(err)
+	}
+	return retryTransport(ctx, stop, func(c context.Context) (*hostclient.HTTPStream, error) {
 		return e.httpClient.HTTPDoStream(c, hreq)
 	})
+}
+
+func (e *Executor) handleTransportError(
+	ctx context.Context,
+	authID string,
+	reg region.Region,
+	cred authstore.Credential,
+	preparedLen int,
+	wireLen int,
+	err error,
+) *pluginabi.Error {
+	if ctx != nil && ctx.Err() != nil {
+		return TransportError(ctx.Err())
+	}
+	if !isLargePayload(preparedLen, wireLen) || !isLargePayloadResetError(err) {
+		return TransportError(err)
+	}
+	if reg == region.RegionCN && cred.EffectiveCNProfile() == region.CNProfileDesktop {
+		if probe := e.getSessionStatusProbe(); probe != nil {
+			baseCtx := ctx
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			probeCtx, cancel := context.WithTimeout(baseCtx, largePayloadProbeTimeout)
+			defer cancel()
+			res, probeErr := probe.ProbeSessionStatus(probeCtx, cred)
+			// 1. Confirmed session revocation (e.g. 12153).
+			if res.Revoked || res.Classification.Kind == authstore.Auth401SessionRevoked {
+				cls := res.Classification
+				cls.Kind = authstore.Auth401SessionRevoked
+				if cls.UpstreamCode == "" {
+					cls.UpstreamCode = res.UpstreamCode
+				}
+				if cls.UpstreamCode == "" {
+					cls.UpstreamCode = "12153"
+				}
+				status := res.HTTPStatus
+				if status == 0 {
+					status = http.StatusUnauthorized
+				}
+				e.observeAuth401Classified(baseCtx, authID, cred, cls, status)
+				return &pluginabi.Error{
+					Code:             ErrorCodeTerminalUnauthorized,
+					Message:          "workbuddy session revoked; re-login required",
+					HTTPStatus:       http.StatusUnauthorized,
+					CredentialScoped: true,
+				}
+			}
+			// 2. Confirmed active session -> definite 413 payload limit reset.
+			if probeErr == nil && res.Active {
+				return LargePayloadResetError()
+			}
+			// 3. Non-confirmed 401 (e.g. expired AT) -> credential-scoped 401 so host can refresh.
+			if res.TokenRejected || res.Classification.Kind == authstore.Auth401TokenRejected {
+				return &pluginabi.Error{
+					Code:             "authentication_error",
+					Message:          "workbuddy access token rejected",
+					HTTPStatus:       http.StatusUnauthorized,
+					CredentialScoped: true,
+				}
+			}
+		}
+	}
+	// 4. Unknown / probe error (404, 5xx, timeout, non-desktop, or nil prober):
+	// return request_scoped with HTTP 502 so CPA does not failover/replay the
+	// large payload onto another credential and we do not falsely claim a definite 413.
+	return &pluginabi.Error{
+		Code:             pluginabi.ErrorCodeRequestScoped,
+		Message:          "upstream connection reset on large request (session status unknown)",
+		HTTPStatus:       http.StatusBadGateway,
+		Retryable:        false,
+		CredentialScoped: false,
+	}
 }
 
 // observeQuotaClassified notifies the quota observer when an upstream
@@ -178,6 +402,7 @@ func New(httpClient hostclient.HTTPClient, streamBridge hostclient.StreamBridge,
 	if cfgFn == nil {
 		cfgFn = config.Default
 	}
+	initialCfg := cfgFn()
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Executor{
 		httpClient:      httpClient,
@@ -188,7 +413,92 @@ func New(httpClient hostclient.HTTPClient, streamBridge hostclient.StreamBridge,
 		activeUpstreams: make(map[*hostclient.HTTPStream]struct{}),
 		lifecycleCtx:    ctx,
 		lifecycleEnd:    cancel,
+		rateLimiter:     NewCNRateLimiter(initialCfg.CNMaxRPM, initialCfg.CNRateLimitMaxWaitSeconds),
+		breaker:         NewCNRevocationBreaker(CNBreakerConfigFromConfig(initialCfg)),
 	}
+}
+
+// Reconfigure applies updated runtime config to the CN rate limiter and circuit breaker.
+func (e *Executor) Reconfigure(cfg config.Config) {
+	if e == nil {
+		return
+	}
+	if rl := e.RateLimiter(); rl != nil {
+		rl.Reconfigure(cfg.CNMaxRPM, cfg.CNRateLimitMaxWaitSeconds)
+	}
+	if b := e.Breaker(); b != nil {
+		b.Reconfigure(CNBreakerConfigFromConfig(cfg))
+	}
+}
+
+// RateLimiter returns the executor's CN per-account soft rate limiter.
+func (e *Executor) RateLimiter() *CNRateLimiter {
+	if e == nil {
+		return nil
+	}
+	e.guardMu.RLock()
+	rl := e.rateLimiter
+	e.guardMu.RUnlock()
+	return rl
+}
+
+// SetRateLimiter replaces the executor's CN rate limiter (primarily for tests).
+func (e *Executor) SetRateLimiter(rl *CNRateLimiter) {
+	if e == nil {
+		return
+	}
+	e.guardMu.Lock()
+	e.rateLimiter = rl
+	e.guardMu.Unlock()
+}
+
+// Breaker returns the executor's CN cascading revocation circuit breaker.
+func (e *Executor) Breaker() *CNRevocationBreaker {
+	if e == nil {
+		return nil
+	}
+	e.guardMu.RLock()
+	b := e.breaker
+	e.guardMu.RUnlock()
+	return b
+}
+
+// SetBreaker replaces the executor's CN revocation circuit breaker.
+func (e *Executor) SetBreaker(b *CNRevocationBreaker) {
+	if e == nil {
+		return
+	}
+	e.guardMu.Lock()
+	e.breaker = b
+	e.guardMu.Unlock()
+}
+
+func (e *Executor) checkCNBreaker(reg region.Region, cfg config.Config) *pluginabi.Error {
+	if e == nil || reg != region.RegionCN {
+		return nil
+	}
+	b := e.Breaker()
+	if b == nil {
+		return nil
+	}
+	b.Reconfigure(CNBreakerConfigFromConfig(cfg))
+	return b.Check(reg)
+}
+
+func (e *Executor) waitCNRateLimit(ctx context.Context, reg region.Region, cred authstore.Credential, authID string, cfg config.Config) error {
+	if e == nil || reg != region.RegionCN {
+		return nil
+	}
+	rl := e.RateLimiter()
+	if rl == nil {
+		return nil
+	}
+	rl.Reconfigure(cfg.CNMaxRPM, cfg.CNRateLimitMaxWaitSeconds)
+	uid := strings.TrimSpace(cred.UID)
+	if uid == "" {
+		uid = strings.TrimSpace(authID)
+	}
+	return rl.Wait(ctx, reg, uid)
 }
 
 // Identifier returns the canonical executor identifier.
@@ -231,10 +541,23 @@ func (e *Executor) regionFence(req pluginapi.ExecutorRequest) (region.Region, au
 	if credRegion != provRegion {
 		return "", authstore.Credential{}, ModelResolution{}, modelNotFoundErr("credential region does not match auth provider")
 	}
+	if cred.IsRevokedForCurrentRT() || e.isSessionRevoked(cred) {
+		return "", authstore.Credential{}, ModelResolution{}, &pluginabi.Error{
+			Code:             ErrorCodeTerminalUnauthorized,
+			Message:          "workbuddy session revoked; re-login required",
+			HTTPStatus:       http.StatusUnauthorized,
+			CredentialScoped: true,
+		}
+	}
 	if e.resolver == nil {
 		return "", authstore.Credential{}, ModelResolution{}, modelNotFoundErr("model resolver unavailable")
 	}
-	resolved, err := e.resolver.ResolveForRegion(provRegion, req.Model)
+	var resolved ModelResolution
+	if pr, ok := e.resolver.(profileModelResolver); ok {
+		resolved, err = pr.ResolveForRegionAndProfile(provRegion, cred.EffectiveCNProfile(), req.Model)
+	} else {
+		resolved, err = e.resolver.ResolveForRegion(provRegion, req.Model)
+	}
 	if err != nil {
 		return "", authstore.Credential{}, ModelResolution{}, modelNotFoundErr(err.Error())
 	}
@@ -258,26 +581,118 @@ func modelNotFoundErr(msg string) *pluginabi.Error {
 	}
 }
 
+func gzipCompress(data []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(data); err != nil {
+		_ = gw.Close()
+		return nil, err
+	}
+	if err := gw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 func (e *Executor) buildRequest(reg region.Region, cred authstore.Credential, prepared []byte, conversationID string, path string) pluginapi.HTTPRequest {
 	cfg := e.cfg()
-	ep := cfg.Endpoints(reg)
+	cnProfile := cred.EffectiveCNProfile()
+	isCNDesktop := reg == region.RegionCN && cnProfile == region.CNProfileDesktop
+	if isCNDesktop {
+		cred.EnsureDeviceID(cfg.CNDeviceName)
+	}
+	ep := cfg.EndpointsForProfile(reg, cnProfile)
 	opts := cfg.HeaderOptions()
 	acct := cred.AccountContext()
 	headers := region.ChatHeaders(reg, ep, opts, acct, conversationID)
-	url := strings.TrimRight(ep.ChatBase, "/") + path
+	targetURL := strings.TrimRight(ep.ChatBase, "/") + path
+
+	wireBody := prepared
+	if isCNDesktop && cfg.RequestGzipThresholdBytes > 0 && len(prepared) >= cfg.RequestGzipThresholdBytes {
+		if compressed, err := gzipCompress(prepared); err == nil {
+			wireBody = compressed
+			headers.Set("Content-Encoding", "gzip")
+		}
+	}
+
+	var wireProfile *pluginapi.HTTPWireProfile
+	if isCNDesktop && cfg.CNWireProfileEnabled {
+		wireProfile = region.DesktopWireProfile()
+	}
+
 	return pluginapi.HTTPRequest{
-		Method:  http.MethodPost,
-		URL:     url,
-		Headers: headers,
-		Body:    prepared,
+		Method:      http.MethodPost,
+		URL:         targetURL,
+		Headers:     headers,
+		Body:        wireBody,
+		WireProfile: wireProfile,
 	}
 }
 
-func conversationIDFor(req pluginapi.ExecutorRequest, bodyConv string) string {
-	if strings.TrimSpace(bodyConv) != "" {
-		return bodyConv
+func (e *Executor) logAuth401(ctx context.Context, status int, headers http.Header, body []byte, reqURL string, reg region.Region, cred authstore.Credential, eErr *pluginabi.Error) {
+	if e == nil || e.logger == nil || eErr == nil || eErr.HTTPStatus != http.StatusUnauthorized {
+		return
 	}
-	return ExtractConversationIDFromHeaders(req.Headers)
+	cls := authstore.ClassifyAuth401(status, headers, body, "")
+	if cls.Kind == authstore.Auth401None {
+		return
+	}
+	e.logger.Log(ctx, "warn", "workbuddy executor upstream auth rejected", authstore.Auth401DiagnosticFields(
+		status,
+		cls,
+		len(body),
+		reqURL,
+		reg,
+		cred.EffectiveCNProfile(),
+		cred.UID,
+		cred.RefreshToken,
+		cred.AccessToken,
+	))
+}
+
+const (
+	convCanonicalSessionNamespace = "wb2a:conv:canonical_session:v1"
+	convMessageSeedNamespace      = "wb2a:conv:messages:v1"
+)
+
+func extractCanonicalSessionID(meta map[string]any) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	raw, ok := meta["canonical_session_id"]
+	if !ok || raw == nil {
+		return ""
+	}
+	if s, ok := raw.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func conversationIDFor(req pluginapi.ExecutorRequest, bodyConv string, msgSeed conversationMessageSeed, _ region.Region, cred authstore.Credential) string {
+	// 1. Explicit body.metadata.{conversation_id,conversationId,session_id,sessionId}
+	//    or body.{conversation_id,conversationId}.
+	if id := strings.TrimSpace(bodyConv); id != "" {
+		return id
+	}
+	// 2. Inbound request header X-Conversation-ID / X-Conversation-Id / Conversation-Id / X-Session-ID.
+	if id := ExtractConversationIDFromHeaders(req.Headers); id != "" {
+		return id
+	}
+	acctID := strings.TrimSpace(cred.UID)
+	if acctID == "" {
+		acctID = strings.TrimSpace(req.AuthID)
+	}
+	// 3. CPA host req.Metadata["canonical_session_id"] mapped via deterministic UUIDv5.
+	if canonical := extractCanonicalSessionID(req.Metadata); canonical != "" {
+		return region.DeterministicUUIDv5(convCanonicalSessionNamespace, acctID, canonical)
+	}
+	// 4. Deterministic SHA-256 UUIDv5 derived from account identity + first system text + first user text.
+	if msgSeed.HasText() {
+		return region.DeterministicUUIDv5(convMessageSeedNamespace, acctID, msgSeed.FirstSystem, msgSeed.FirstUser)
+	}
+	// 5. Random UUIDv4 fallback ONLY when messages contain no extractable text.
+	return region.NewUUIDv4()
 }
 
 // Execute performs a non-streaming completion by always streaming upstream and
@@ -291,26 +706,45 @@ func (e *Executor) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (
 		return pluginapi.ExecutorResponse{}, ferr
 	}
 	cfg := e.cfg()
-	prepared, bodyConv, perr := PrepareRequest(req.Payload, reg, resolved, cfg)
+	if berr := e.checkCNBreaker(reg, cfg); berr != nil {
+		return pluginapi.ExecutorResponse{}, berr
+	}
+	prepared, bodyConv, msgSeed, perr := prepareRequestWithSeed(req.Payload, reg, cred.EffectiveCNProfile(), resolved, cfg)
 	if perr != nil {
 		return pluginapi.ExecutorResponse{}, perr
 	}
-	conversationID := conversationIDFor(req, bodyConv)
+	conversationID := conversationIDFor(req, bodyConv, msgSeed, reg, cred)
+	if rlErr := e.waitCNRateLimit(ctx, reg, cred, req.AuthID, cfg); rlErr != nil {
+		return pluginapi.ExecutorResponse{}, rlErr
+	}
+	// Re-check breaker and revocation after rate-limit wait so a request queued
+	// in the limiter aborts without sending upstream HTTP if the breaker opened
+	// or the credential was revoked while waiting.
+	if berr := e.checkCNBreaker(reg, e.cfg()); berr != nil {
+		return pluginapi.ExecutorResponse{}, berr
+	}
+	if cred.IsRevokedForCurrentRT() || e.isSessionRevoked(cred) {
+		return pluginapi.ExecutorResponse{}, &pluginabi.Error{
+			Code:             ErrorCodeTerminalUnauthorized,
+			Message:          "workbuddy session revoked; re-login required",
+			HTTPStatus:       http.StatusUnauthorized,
+			CredentialScoped: true,
+		}
+	}
 
-	paths := region.ChatPaths(reg)
+	paths := region.ChatPathsForProfile(reg, cred.EffectiveCNProfile())
 	var (
 		status  int
 		headers http.Header
 		body    []byte
+		lastURL string
 	)
 	for i, path := range paths {
 		hreq := e.buildRequest(reg, cred, prepared, conversationID, path)
-		resp, err := e.doHTTPWithRetry(ctx, hreq)
+		lastURL = hreq.URL
+		resp, err := e.doHTTPWithRetry(ctx, hreq, len(prepared))
 		if err != nil {
-			if ctx.Err() != nil {
-				return pluginapi.ExecutorResponse{}, TransportError(ctx.Err())
-			}
-			return pluginapi.ExecutorResponse{}, TransportError(err)
+			return pluginapi.ExecutorResponse{}, e.handleTransportError(ctx, req.AuthID, reg, cred, len(prepared), len(hreq.Body), err)
 		}
 		status, headers, body = resp.StatusCode, resp.Headers, resp.Body
 		if status >= 200 && status < 300 {
@@ -320,12 +754,16 @@ func (e *Executor) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (
 		if isChannelCheck && i < len(paths)-1 {
 			continue
 		}
+		e.logAuth401(ctx, status, headers, body, hreq.URL, reg, cred, eErr)
+		e.observeAuth401(ctx, req.AuthID, cred, status, headers, body, eErr)
 		e.observeQuotaClassified(req.AuthID, eErr)
 		return pluginapi.ExecutorResponse{}, eErr
 	}
 
 	if status < 200 || status >= 300 {
 		eErr, _ := ClassifyHTTPError(status, headers, body)
+		e.logAuth401(ctx, status, headers, body, lastURL, reg, cred, eErr)
+		e.observeAuth401(ctx, req.AuthID, cred, status, headers, body, eErr)
 		e.observeQuotaClassified(req.AuthID, eErr)
 		return pluginapi.ExecutorResponse{}, eErr
 	}
@@ -337,6 +775,7 @@ func (e *Executor) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (
 	payload, measurements, err := AggregateSSE(body, externalModel, cfg.ReasoningAsContent)
 	if err != nil {
 		if abiErr, ok := err.(*pluginabi.Error); ok {
+			e.observeStreamTerminalAuth(ctx, req.AuthID, cred, abiErr)
 			// In-stream 14018 / quota error envelopes on HTTP 200 must also notify
 			// the quota observer so reset_cooldown recovery is triggered.
 			e.observeQuotaClassified(req.AuthID, abiErr)
@@ -384,22 +823,39 @@ func (e *Executor) ExecuteStreamWithID(ctx context.Context, req pluginapi.Execut
 		return StreamStartResult{}, ferr
 	}
 	cfg := e.cfg()
-	prepared, bodyConv, perr := PrepareRequest(req.Payload, reg, resolved, cfg)
+	if berr := e.checkCNBreaker(reg, cfg); berr != nil {
+		return StreamStartResult{}, berr
+	}
+	prepared, bodyConv, msgSeed, perr := prepareRequestWithSeed(req.Payload, reg, cred.EffectiveCNProfile(), resolved, cfg)
 	if perr != nil {
 		return StreamStartResult{}, perr
 	}
-	conversationID := conversationIDFor(req, bodyConv)
+	conversationID := conversationIDFor(req, bodyConv, msgSeed, reg, cred)
+	if rlErr := e.waitCNRateLimit(ctx, reg, cred, req.AuthID, cfg); rlErr != nil {
+		return StreamStartResult{}, rlErr
+	}
+	// Re-check breaker and revocation after rate-limit wait so a request queued
+	// in the limiter aborts without sending upstream HTTP if the breaker opened
+	// or the credential was revoked while waiting.
+	if berr := e.checkCNBreaker(reg, e.cfg()); berr != nil {
+		return StreamStartResult{}, berr
+	}
+	if cred.IsRevokedForCurrentRT() || e.isSessionRevoked(cred) {
+		return StreamStartResult{}, &pluginabi.Error{
+			Code:             ErrorCodeTerminalUnauthorized,
+			Message:          "workbuddy session revoked; re-login required",
+			HTTPStatus:       http.StatusUnauthorized,
+			CredentialScoped: true,
+		}
+	}
 
-	paths := region.ChatPaths(reg)
+	paths := region.ChatPathsForProfile(reg, cred.EffectiveCNProfile())
 	var upstream *hostclient.HTTPStream
 	for i, path := range paths {
 		hreq := e.buildRequest(reg, cred, prepared, conversationID, path)
-		stream, err := e.doStreamWithRetry(ctx, hreq)
+		stream, err := e.doStreamWithRetry(ctx, hreq, len(prepared))
 		if err != nil {
-			if ctx.Err() != nil {
-				return StreamStartResult{}, TransportError(ctx.Err())
-			}
-			return StreamStartResult{}, TransportError(err)
+			return StreamStartResult{}, e.handleTransportError(ctx, req.AuthID, reg, cred, len(prepared), len(hreq.Body), err)
 		}
 		if stream.StatusCode >= 200 && stream.StatusCode < 300 {
 			upstream = stream
@@ -411,6 +867,8 @@ func (e *Executor) ExecuteStreamWithID(ctx context.Context, req pluginapi.Execut
 		if isChannelCheck && i < len(paths)-1 {
 			continue
 		}
+		e.logAuth401(ctx, stream.StatusCode, stream.Headers, errBody, hreq.URL, reg, cred, eErr)
+		e.observeAuth401(ctx, req.AuthID, cred, stream.StatusCode, stream.Headers, errBody, eErr)
 		e.observeQuotaClassified(req.AuthID, eErr)
 		return StreamStartResult{}, eErr
 	}
@@ -427,6 +885,7 @@ func (e *Executor) ExecuteStreamWithID(ctx context.Context, req pluginapi.Execut
 	if streamID == "" {
 		chunks, usage, derr := e.drainStream(ctx, upstream, normalizer)
 		if derr != nil {
+			e.observeStreamTerminalAuth(ctx, req.AuthID, cred, derr)
 			e.observeQuotaClassified(req.AuthID, derr)
 			return StreamStartResult{}, derr
 		}
@@ -469,7 +928,7 @@ func (e *Executor) ExecuteStreamWithID(ctx context.Context, req pluginapi.Execut
 			}
 			e.mu.Unlock()
 		}()
-		e.pumpStream(lctx, upstream, normalizer, streamID, req.AuthID)
+		e.pumpStream(lctx, upstream, normalizer, streamID, req.AuthID, cred)
 	}()
 	return StreamStartResult{
 		Headers: http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -507,7 +966,7 @@ func (e *Executor) drainStream(ctx context.Context, upstream *hostclient.HTTPStr
 	return chunks, normalizer.Measurements(), nil
 }
 
-func (e *Executor) pumpStream(ctx context.Context, upstream *hostclient.HTTPStream, normalizer *StreamNormalizer, streamID, authID string) {
+func (e *Executor) pumpStream(ctx context.Context, upstream *hostclient.HTTPStream, normalizer *StreamNormalizer, streamID, authID string, cred authstore.Credential) {
 	defer func() { _ = upstream.Close() }()
 
 	emitFrames := func(frames [][]byte) *pluginabi.Error {
@@ -564,6 +1023,7 @@ func (e *Executor) pumpStream(ctx context.Context, upstream *hostclient.HTTPStre
 			finalErr = ferr
 		}
 	}
+	e.observeStreamTerminalAuth(ctx, authID, cred, finalErr)
 	// In-stream quota exhaustion (HTTP 200 SSE carrying a 14018 error frame)
 	// must notify the quota observer so reset_cooldown recovery is triggered.
 	e.observeQuotaClassified(authID, finalErr)
@@ -602,7 +1062,7 @@ func (e *Executor) HttpRequest(ctx context.Context, req pluginapi.ExecutorHTTPRe
 	if cred.RegionEnum() != provRegion {
 		return pluginapi.ExecutorHTTPResponse{}, modelNotFoundErr("credential region does not match auth provider")
 	}
-	ep := e.cfg().Endpoints(provRegion)
+	ep := e.cfg().EndpointsForProfile(provRegion, cred.EffectiveCNProfile())
 	if !urlAllowedForEndpoints(req.URL, ep.ChatBase, ep.BillingBase) {
 		return pluginapi.ExecutorHTTPResponse{}, &pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
