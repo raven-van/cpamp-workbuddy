@@ -835,9 +835,15 @@ func (p *Provider) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollReq
 		}
 	}
 
-	// Run network post-login hooks (ReportSession / Checkin) FIRST so that any
-	// user disable or concurrent revocation write that happens during hooks is
-	// reflected when applyReloginExistingState inspects fresh disk state below.
+	// Preserve existing CN desktop device identity from disk BEFORE post-login
+	// hooks run so ReportSession / Checkin and the persisted credential use the
+	// exact same device_id / channel_device_id / device_name.
+	p.applyReloginExistingDevice(ctx, reg, &cred)
+
+	// Run network post-login hooks (ReportSession / Checkin) BEFORE reading
+	// disable state so any user disable or concurrent revocation write that
+	// happens during hooks is reflected when applyReloginExistingDisableState
+	// inspects fresh disk state below.
 	if hookErr := p.runPostLoginHooks(ctx, reg, cfg, ep, cred); hookErr != nil {
 		p.deleteSession(req.State)
 		return pluginapi.AuthLoginPollResponse{
@@ -854,13 +860,13 @@ func (p *Provider) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollReq
 		defer unlock()
 	}
 
-	p.applyReloginExistingState(ctx, reg, cfg, &cred)
+	prevGenKey := p.applyReloginExistingDisableState(ctx, reg, &cred)
 	authData, err := cred.ToAuthData("", now)
 	if err != nil {
 		return pluginapi.AuthLoginPollResponse{}, fmt.Errorf("poll workbuddy login: build auth data: %w", err)
 	}
 	if tracker != nil {
-		tracker.Record(reg, cred.UID, cred.GenerationKey(), p.now())
+		tracker.RecordWithPrevious(reg, cred.UID, prevGenKey, cred.GenerationKey(), p.now())
 	}
 	return pluginapi.AuthLoginPollResponse{
 		Status: pluginapi.AuthLoginStatusSuccess,
@@ -1064,83 +1070,108 @@ func isAlreadyCheckedIn(code int, msg string) bool {
 	return hasAlreadyCheckedInMarker(msg)
 }
 
-// applyReloginExistingState inspects any existing persisted auth record for
-// cred via AuthHost:
-//  1. When the existing file was auto-disabled by scheduler_auth, sets
-//     cred.ClearAutoDisabled = true so CPA's MergeExistingAuthMetadata restores
-//     disabled=false while preserving manual user disables.
-//  2. For CN desktop credentials, preserves any existing device_id (and
-//     channel_device_id / device_name) across re-login so the account retains a
-//     stable device identity, falling back to deterministic derivation when unset.
-func (p *Provider) applyReloginExistingState(ctx context.Context, reg region.Region, cfg config.Config, cred *authstore.Credential) {
+// loadReloginExistingCred loads the existing persisted auth credential matching
+// cred.FileName() via AuthHost, strictly preferring exact root auth files over
+// subdirectory files.
+func (p *Provider) loadReloginExistingCred(ctx context.Context, reg region.Region, cred *authstore.Credential) (*authstore.Credential, bool) {
+	if cred == nil {
+		return nil, false
+	}
+	ah := p.getAuthHost()
+	if ah == nil {
+		return nil, false
+	}
+	entries, err := ah.AuthList(ctx)
+	if err != nil {
+		return nil, false
+	}
+	targetFile := cred.FileName()
+	provider := reg.ProviderID()
+	var rootCandidates, subdirCandidates []pluginapi.HostAuthFileEntry
+	for _, entry := range entries {
+		rawName := strings.TrimSpace(entry.Name)
+		rawID := strings.TrimSpace(entry.ID)
+		nameMatch := filepath.Base(rawName) == targetFile ||
+			filepath.Base(rawID) == targetFile
+		if !nameMatch {
+			continue
+		}
+		if pName := strings.ToLower(strings.TrimSpace(firstNonEmpty(entry.Provider, entry.Type))); pName != "" && pName != provider && pName != "workbuddy" {
+			continue
+		}
+		hasPathSep := strings.ContainsAny(rawName, `/\`) || strings.ContainsAny(rawID, `/\`)
+		if !hasPathSep && (rawName == targetFile || rawID == targetFile) {
+			rootCandidates = append(rootCandidates, entry)
+		} else {
+			subdirCandidates = append(subdirCandidates, entry)
+		}
+	}
+	ordered := append(rootCandidates, subdirCandidates...)
+	for _, entry := range ordered {
+		authIndex := firstNonEmpty(entry.AuthIndex, entry.ID, entry.Name)
+		if authIndex == "" {
+			continue
+		}
+		getResp, err := ah.AuthGet(ctx, authIndex)
+		if err != nil {
+			continue
+		}
+		existing, handled, parseErr := authstore.Parse(getResp.JSON, provider)
+		if parseErr != nil || !handled {
+			continue
+		}
+		return &existing, true
+	}
+	return nil, false
+}
+
+// applyReloginExistingDevice preserves any existing CN desktop device_id (and
+// channel_device_id / device_name) from the existing root credential before
+// post-login hooks run, falling back to deterministic derivation when unset.
+func (p *Provider) applyReloginExistingDevice(ctx context.Context, reg region.Region, cred *authstore.Credential) {
 	if cred == nil {
 		return
 	}
-	isCNDesktop := reg == region.RegionCN && cred.EffectiveCNProfile() == region.CNProfileDesktop
-	if ah := p.getAuthHost(); ah != nil {
-		if entries, err := ah.AuthList(ctx); err == nil {
-			targetFile := cred.FileName()
-			provider := reg.ProviderID()
-			var rootCandidates, subdirCandidates []pluginapi.HostAuthFileEntry
-			for _, entry := range entries {
-				rawName := strings.TrimSpace(entry.Name)
-				rawID := strings.TrimSpace(entry.ID)
-				nameMatch := filepath.Base(rawName) == targetFile ||
-					filepath.Base(rawID) == targetFile
-				if !nameMatch {
-					continue
-				}
-				if pName := strings.ToLower(strings.TrimSpace(firstNonEmpty(entry.Provider, entry.Type))); pName != "" && pName != provider && pName != "workbuddy" {
-					continue
-				}
-				hasPathSep := strings.ContainsAny(rawName, `/\`) || strings.ContainsAny(rawID, `/\`)
-				if !hasPathSep && (rawName == targetFile || rawID == targetFile) {
-					rootCandidates = append(rootCandidates, entry)
-				} else {
-					subdirCandidates = append(subdirCandidates, entry)
-				}
-			}
-			ordered := append(rootCandidates, subdirCandidates...)
-			for _, entry := range ordered {
-				authIndex := firstNonEmpty(entry.AuthIndex, entry.ID, entry.Name)
-				if authIndex == "" {
-					continue
-				}
-				getResp, err := ah.AuthGet(ctx, authIndex)
-				if err != nil {
-					continue
-				}
-				existing, handled, parseErr := authstore.Parse(getResp.JSON, provider)
-				if parseErr != nil || !handled {
-					continue
-				}
-				if existing.IsAutoDisabled() {
-					cred.ClearAutoDisabled = true
-				}
-				if isCNDesktop {
-					if strings.TrimSpace(existing.DeviceID) != "" {
-						cred.DeviceID = strings.TrimSpace(existing.DeviceID)
-						if strings.TrimSpace(existing.ChannelDeviceID) != "" {
-							cred.ChannelDeviceID = strings.TrimSpace(existing.ChannelDeviceID)
-						} else {
-							cred.ChannelDeviceID = authstore.DeterministicChannelDeviceID(cred.DeviceID)
-						}
-					}
-					if strings.TrimSpace(existing.DeviceName) != "" {
-						cred.DeviceName = strings.TrimSpace(existing.DeviceName)
-					}
-				}
-				break
+	if reg != region.RegionCN || cred.EffectiveCNProfile() != region.CNProfileDesktop {
+		return
+	}
+	if existing, ok := p.loadReloginExistingCred(ctx, reg, cred); ok {
+		if strings.TrimSpace(existing.DeviceID) != "" {
+			cred.DeviceID = strings.TrimSpace(existing.DeviceID)
+			if strings.TrimSpace(existing.ChannelDeviceID) != "" {
+				cred.ChannelDeviceID = strings.TrimSpace(existing.ChannelDeviceID)
+			} else {
+				cred.ChannelDeviceID = authstore.DeterministicChannelDeviceID(cred.DeviceID)
 			}
 		}
-	}
-	if isCNDesktop {
-		cred.EnsureDeviceID(cfg.CNDeviceName)
-		if strings.TrimSpace(cred.DeviceID) == "" {
-			cred.DeviceID = region.NewUUIDv4()
-			cred.ChannelDeviceID = authstore.DeterministicChannelDeviceID(cred.DeviceID)
+		if strings.TrimSpace(existing.DeviceName) != "" {
+			cred.DeviceName = strings.TrimSpace(existing.DeviceName)
 		}
 	}
+	cred.EnsureDeviceID(p.config().CNDeviceName)
+	if strings.TrimSpace(cred.DeviceID) == "" {
+		cred.DeviceID = region.NewUUIDv4()
+		cred.ChannelDeviceID = authstore.DeterministicChannelDeviceID(cred.DeviceID)
+	}
+}
+
+// applyReloginExistingDisableState reads fresh persisted state after post-login
+// hooks (under ReloginTracker.LockAccount). When the existing file was
+// auto-disabled by scheduler_auth, it sets cred.ClearAutoDisabled = true while
+// preserving manual user disables. Returns the existing credential's
+// GenerationKey() so ReloginTracker can mark it explicitly superseded.
+func (p *Provider) applyReloginExistingDisableState(ctx context.Context, reg region.Region, cred *authstore.Credential) string {
+	if cred == nil {
+		return ""
+	}
+	existing, ok := p.loadReloginExistingCred(ctx, reg, cred)
+	if !ok || existing == nil {
+		return ""
+	}
+	if existing.IsAutoDisabled() {
+		cred.ClearAutoDisabled = true
+	}
+	return existing.GenerationKey()
 }
 
 func (p *Provider) runPostLoginHooks(ctx context.Context, reg region.Region, cfg config.Config, ep region.Endpoints, cred authstore.Credential) error {

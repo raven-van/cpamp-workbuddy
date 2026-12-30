@@ -8,13 +8,61 @@ import (
 	"github.com/raven-van/cpamp-workbuddy/internal/region"
 )
 
-const reloginTrackerMaxEntries = 2048
+const (
+	reloginTrackerMaxEntries    = 2048
+	reloginTrackerMaxSuperseded = 8
+)
 
 // ReloginRecord captures the latest completed OAuth re-login generation for a
-// (region, uid) pair.
+// (region, uid) pair along with a bounded set of generation keys explicitly
+// superseded by newer re-logins.
 type ReloginRecord struct {
-	GenerationKey string
-	RecordedAt    time.Time
+	GenerationKey   string
+	RecordedAt      time.Time
+	Superseded      map[string]struct{}
+	supersededOrder []string
+}
+
+func (r *ReloginRecord) addSuperseded(genKey string) {
+	if genKey == "" {
+		return
+	}
+	if r.Superseded == nil {
+		r.Superseded = make(map[string]struct{}, reloginTrackerMaxSuperseded)
+	}
+	if _, exists := r.Superseded[genKey]; exists {
+		for i, k := range r.supersededOrder {
+			if k == genKey {
+				r.supersededOrder = append(r.supersededOrder[:i], r.supersededOrder[i+1:]...)
+				break
+			}
+		}
+		r.supersededOrder = append(r.supersededOrder, genKey)
+		return
+	}
+	r.Superseded[genKey] = struct{}{}
+	r.supersededOrder = append(r.supersededOrder, genKey)
+	for len(r.Superseded) > reloginTrackerMaxSuperseded && len(r.supersededOrder) > 0 {
+		oldest := r.supersededOrder[0]
+		r.supersededOrder = r.supersededOrder[1:]
+		delete(r.Superseded, oldest)
+	}
+}
+
+func (r *ReloginRecord) removeSuperseded(genKey string) {
+	if genKey == "" || len(r.Superseded) == 0 {
+		return
+	}
+	if _, exists := r.Superseded[genKey]; !exists {
+		return
+	}
+	delete(r.Superseded, genKey)
+	for i, k := range r.supersededOrder {
+		if k == genKey {
+			r.supersededOrder = append(r.supersededOrder[:i], r.supersededOrder[i+1:]...)
+			break
+		}
+	}
 }
 
 // ReloginTracker coordinates completed OAuth re-logins against asynchronous
@@ -75,12 +123,20 @@ func (t *ReloginTracker) LockAccount(reg region.Region, uid string) func() {
 // Record stores the newly completed re-login composite AT/RT generation key
 // and timestamp for (reg, uid).
 func (t *ReloginTracker) Record(reg region.Region, uid, genKey string, at time.Time) {
+	t.RecordWithPrevious(reg, uid, "", genKey, at)
+}
+
+// RecordWithPrevious stores the newly completed re-login generation key
+// newGenKey at timestamp at for (reg, uid), marking both prevGenKey and any
+// prior tracked generation key as explicitly superseded.
+func (t *ReloginTracker) RecordWithPrevious(reg region.Region, uid, prevGenKey, newGenKey string, at time.Time) {
 	if t == nil {
 		return
 	}
 	key := reloginTrackerKey(reg, uid)
-	gk := strings.ToLower(strings.TrimSpace(genKey))
-	if key == "" || gk == "" {
+	newGK := strings.ToLower(strings.TrimSpace(newGenKey))
+	prevGK := strings.ToLower(strings.TrimSpace(prevGenKey))
+	if key == "" || newGK == "" {
 		return
 	}
 	if at.IsZero() {
@@ -92,10 +148,11 @@ func (t *ReloginTracker) Record(reg region.Region, uid, genKey string, at time.T
 	if t.records == nil {
 		t.records = make(map[string]ReloginRecord)
 	}
-	if existing, ok := t.records[key]; ok && existing.RecordedAt.After(at) {
+	rec, exists := t.records[key]
+	if exists && rec.RecordedAt.After(at) {
 		return
 	}
-	if _, exists := t.records[key]; !exists && len(t.records) >= reloginTrackerMaxEntries {
+	if !exists && len(t.records) >= reloginTrackerMaxEntries {
 		var oldestKey string
 		var oldestAt time.Time
 		first := true
@@ -110,15 +167,25 @@ func (t *ReloginTracker) Record(reg region.Region, uid, genKey string, at time.T
 			delete(t.records, oldestKey)
 		}
 	}
-	t.records[key] = ReloginRecord{
-		GenerationKey: gk,
-		RecordedAt:    at,
+	if rec.GenerationKey != "" && rec.GenerationKey != newGK {
+		rec.addSuperseded(rec.GenerationKey)
 	}
+	if prevGK != "" && prevGK != newGK {
+		rec.addSuperseded(prevGK)
+	}
+	rec.removeSuperseded(newGK)
+	rec.GenerationKey = newGK
+	rec.RecordedAt = at
+	t.records[key] = rec
 }
 
-// HasNewerRelogin reports whether a different AT/RT token generation was
-// recorded for (reg, uid) at or after observedAt (or unconditionally when
-// observedAt is zero).
+// HasNewerRelogin reports whether staleGenKey has been superseded by a newer
+// re-login for (reg, uid):
+//   - Returns false when no record exists or staleGenKey matches the latest
+//     recorded generation (so the latest generation's own revocation persists).
+//   - Returns true unconditionally when staleGenKey is in the explicitly
+//     superseded set (even if observedAt > RecordedAt).
+//   - Otherwise returns true when observedAt is zero or not after RecordedAt.
 func (t *ReloginTracker) HasNewerRelogin(reg region.Region, uid, staleGenKey string, observedAt time.Time) bool {
 	if t == nil {
 		return false
@@ -130,13 +197,18 @@ func (t *ReloginTracker) HasNewerRelogin(reg region.Region, uid, staleGenKey str
 	staleGK := strings.ToLower(strings.TrimSpace(staleGenKey))
 
 	t.mu.RLock()
+	defer t.mu.RUnlock()
 	rec, ok := t.records[key]
-	t.mu.RUnlock()
 	if !ok || rec.GenerationKey == "" {
 		return false
 	}
 	if staleGK != "" && rec.GenerationKey == staleGK {
 		return false
+	}
+	if staleGK != "" {
+		if _, superseded := rec.Superseded[staleGK]; superseded {
+			return true
+		}
 	}
 	if !observedAt.IsZero() && observedAt.After(rec.RecordedAt) {
 		return false

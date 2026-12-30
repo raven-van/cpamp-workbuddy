@@ -528,8 +528,9 @@ func TestProviderATOnlyRevocationInMemoryAndReloginRootPreference(t *testing.T) 
 		t.Fatal("replaced AT must not inherit previous AT's revocation")
 	}
 
-	// 2. applyReloginExistingState prefers exact root match over subdirectory match
-	//    even when the subdirectory entry appears first in AuthList.
+	// 2. loadReloginExistingCred / applyReloginExistingDevice /
+	//    applyReloginExistingDisableState prefer exact root match over
+	//    subdirectory match even when the subdirectory entry appears first.
 	target := authstore.Credential{
 		Type:         region.ProviderCN,
 		Realm:        string(region.RegionCN),
@@ -539,11 +540,15 @@ func TestProviderATOnlyRevocationInMemoryAndReloginRootPreference(t *testing.T) 
 		CNProfile:    region.CNProfileDesktop,
 	}
 	subdirCred := target.Clone()
+	subdirCred.AccessToken = "at-subdir"
+	subdirCred.RefreshToken = "rt-subdir"
 	subdirCred.DeviceID = "subdir-device-id"
 	subdirCred.Disabled = false
 	subdirRaw, _ := authstore.Marshal(subdirCred)
 
 	rootCred := target.Clone()
+	rootCred.AccessToken = "at-root"
+	rootCred.RefreshToken = "rt-root"
 	rootCred.DeviceID = "root-device-id"
 	rootCred.Disabled = true
 	rootCred.DisabledBy = authstore.DisabledBySchedulerAuth
@@ -560,9 +565,13 @@ func TestProviderATOnlyRevocationInMemoryAndReloginRootPreference(t *testing.T) 
 		},
 	})
 
-	p.applyReloginExistingState(context.Background(), region.RegionCN, cfg, &target)
+	p.applyReloginExistingDevice(context.Background(), region.RegionCN, &target)
+	prevGenKey := p.applyReloginExistingDisableState(context.Background(), region.RegionCN, &target)
 	if target.DeviceID != "root-device-id" || !target.ClearAutoDisabled {
 		t.Fatalf("expected root file preference (device_id=root-device-id, ClearAutoDisabled=true), got %+v", target)
+	}
+	if prevGenKey != rootCred.GenerationKey() {
+		t.Fatalf("prevGenKey = %q, want rootCred.GenerationKey() %q", prevGenKey, rootCred.GenerationKey())
 	}
 
 	// 3. ReportSession / HeartbeatSession / ProbeSessionStatus populate deterministic
@@ -640,7 +649,14 @@ func TestPollLoginManualDisableDuringPostLoginHookPreserved(t *testing.T) {
 		},
 	}
 
-	// During ReportSession hook (network I/O), simulate the user manually disabling the account on disk.
+	// During ReportSession hook (network I/O), capture the device identity sent
+	// to upstream and simulate the user manually disabling the account on disk.
+	var (
+		reportMu         sync.Mutex
+		reportHeaderDev  string
+		reportBodyDev    string
+		reportSawRequest bool
+	)
 	httpMock := &sessionStubHTTP{
 		doFn: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 			switch {
@@ -651,6 +667,15 @@ func TestPollLoginManualDisableDuringPostLoginHookPreserved(t *testing.T) {
 			case strings.HasSuffix(req.URL, "/v2/plugin/account"):
 				return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{"uid":"` + uid + `","domain":"www.workbuddy.cn"}}`)}, nil
 			case strings.HasSuffix(req.URL, "/v2/plugin/auth/sessions/report"):
+				var payload map[string]any
+				_ = json.Unmarshal(req.Body, &payload)
+				devBody, _ := payload["deviceId"].(string)
+				reportMu.Lock()
+				reportSawRequest = true
+				reportHeaderDev = req.Headers.Get("X-Device-Id")
+				reportBodyDev = devBody
+				reportMu.Unlock()
+
 				manualCred := initialCred.Clone()
 				manualCred.Disabled = true
 				manualCred.DisabledBy = authstore.DisabledByUser
@@ -683,17 +708,126 @@ func TestPollLoginManualDisableDuringPostLoginHookPreserved(t *testing.T) {
 		t.Fatalf("PollLogin failed: status=%q err=%v", poll.Status, err)
 	}
 
-	// applyReloginExistingState ran AFTER ReportSession, saw the manual disable,
-	// so Auth.Metadata MUST NOT emit "disabled": false (nor clear disabled_by).
+	// applyReloginExistingDevice ran BEFORE ReportSession, so ReportSession
+	// carried the preserved device_id in both header and JSON body.
+	reportMu.Lock()
+	sawReport, gotHeaderDev, gotBodyDev := reportSawRequest, reportHeaderDev, reportBodyDev
+	reportMu.Unlock()
+	if !sawReport {
+		t.Fatal("expected POST /v2/plugin/auth/sessions/report to be called")
+	}
+	if gotHeaderDev != "stable-dev-id" || gotBodyDev != "stable-dev-id" {
+		t.Fatalf("ReportSession device identity mismatch: X-Device-Id=%q body.deviceId=%q, want stable-dev-id", gotHeaderDev, gotBodyDev)
+	}
+
+	// applyReloginExistingDisableState ran AFTER ReportSession, saw the manual
+	// disable, so Auth.Metadata MUST NOT emit "disabled": false (nor clear disabled_by).
 	if _, hasDisabled := poll.Auth.Metadata["disabled"]; hasDisabled {
 		t.Fatalf("manual disable during hook must NOT emit disabled key in Auth.Metadata: %+v", poll.Auth.Metadata)
 	}
 	if _, hasDisabledBy := poll.Auth.Metadata["disabled_by"]; hasDisabledBy {
 		t.Fatalf("manual disable during hook must NOT emit disabled_by key in Auth.Metadata: %+v", poll.Auth.Metadata)
 	}
-	// Existing device identity must still be preserved.
+	// Existing device identity must still be preserved in persisted AuthData.
 	if poll.Auth.Metadata["device_id"] != "stable-dev-id" {
 		t.Fatalf("expected preserved device_id=stable-dev-id, got %v", poll.Auth.Metadata["device_id"])
+	}
+}
+
+func TestPollLoginReloginPreservesDeviceIdentityInReportSessionAndAuthData(t *testing.T) {
+	cfg := config.Default()
+	cfg.CNProfile = region.CNProfileDesktop
+	cfg.CNSessionLifecycleEnabled = true
+	cfg.PostLoginCheckin = false
+
+	uid := "uid-stable-dev-relogin"
+	fileName := (authstore.Credential{Type: region.ProviderCN, Realm: string(region.RegionCN), UID: uid}).FileName()
+	existingCred := authstore.Credential{
+		Type:            region.ProviderCN,
+		Realm:           string(region.RegionCN),
+		UID:             uid,
+		AccessToken:     "at-old",
+		RefreshToken:    "rt-old",
+		CNProfile:       region.CNProfileDesktop,
+		DeviceID:        "stable-dev-id",
+		ChannelDeviceID: "stable-ch-dev-id",
+		DeviceName:      "Stable-Mac",
+	}
+	existingRaw, _ := authstore.Marshal(existingCred)
+
+	var (
+		mu             sync.Mutex
+		reportHeaderID string
+		reportBodyID   string
+		reportCalled   bool
+	)
+	httpMock := &sessionStubHTTP{
+		doFn: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			switch {
+			case strings.Contains(req.URL, "/v2/plugin/auth/state"):
+				return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{"state":"st-dev-relogin","authUrl":"https://www.workbuddy.cn/login?state=st-dev-relogin"}}`)}, nil
+			case strings.Contains(req.URL, "/v2/plugin/auth/token"):
+				return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{"accessToken":"at-new","refreshToken":"rt-new","expiresIn":3600,"domain":"www.workbuddy.cn","uid":"` + uid + `"}}`)}, nil
+			case strings.HasSuffix(req.URL, "/v2/plugin/account"):
+				return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{"uid":"` + uid + `","domain":"www.workbuddy.cn"}}`)}, nil
+			case strings.HasSuffix(req.URL, "/v2/plugin/auth/sessions/report"):
+				var body map[string]any
+				_ = json.Unmarshal(req.Body, &body)
+				bodyDevID, _ := body["deviceId"].(string)
+				mu.Lock()
+				reportCalled = true
+				reportHeaderID = req.Headers.Get("X-Device-Id")
+				reportBodyID = bodyDevID
+				mu.Unlock()
+				return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{}}`)}, nil
+			default:
+				return pluginapi.HTTPResponse{StatusCode: http.StatusNotFound}, nil
+			}
+		},
+	}
+
+	p := New(httpMock, nil, func() config.Config { return cfg })
+	p.SetAuthHost(&sessionStubAuthHost{
+		entries: []pluginapi.HostAuthFileEntry{{
+			ID:        fileName,
+			AuthIndex: fileName,
+			Name:      fileName,
+			Provider:  region.ProviderCN,
+		}},
+		files: map[string]json.RawMessage{
+			fileName: existingRaw,
+		},
+	})
+
+	start, err := p.StartLogin(context.Background(), pluginapi.AuthLoginStartRequest{Provider: region.ProviderCN})
+	if err != nil {
+		t.Fatalf("StartLogin error: %v", err)
+	}
+	poll, err := p.PollLogin(context.Background(), pluginapi.AuthLoginPollRequest{
+		Provider: region.ProviderCN,
+		State:    start.State,
+	})
+	if err != nil || poll.Status != pluginapi.AuthLoginStatusSuccess {
+		t.Fatalf("PollLogin failed: status=%q err=%v", poll.Status, err)
+	}
+
+	mu.Lock()
+	called, hdrID, bodyID := reportCalled, reportHeaderID, reportBodyID
+	mu.Unlock()
+	if !called {
+		t.Fatal("expected POST /v2/plugin/auth/sessions/report to be called")
+	}
+	if hdrID != "stable-dev-id" || bodyID != "stable-dev-id" {
+		t.Fatalf("ReportSession device identity mismatch: X-Device-Id=%q body.deviceId=%q, want stable-dev-id", hdrID, bodyID)
+	}
+	if poll.Auth.Metadata["device_id"] != "stable-dev-id" {
+		t.Fatalf("AuthData metadata device_id = %v, want stable-dev-id", poll.Auth.Metadata["device_id"])
+	}
+	if poll.Auth.Metadata["channel_device_id"] != "stable-ch-dev-id" {
+		t.Fatalf("AuthData metadata channel_device_id = %v, want stable-ch-dev-id", poll.Auth.Metadata["channel_device_id"])
+	}
+	if poll.Auth.Metadata["device_name"] != "Stable-Mac" {
+		t.Fatalf("AuthData metadata device_name = %v, want Stable-Mac", poll.Auth.Metadata["device_name"])
 	}
 }
 

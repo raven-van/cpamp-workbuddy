@@ -380,7 +380,7 @@ func (s *Scheduler) getHostAuthDir() string {
 }
 
 // authGenerationFingerprint returns the canonical generation key isolating
-// in-memory auth failure and revocation state ("rt:<sha256>" when RefreshToken
+// in-memory auth failure and revocation state (bare "<sha256>" when RefreshToken
 // is present, otherwise "at:<sha256>" for AT-only credentials).
 func authGenerationFingerprint(cred authstore.Credential) string {
 	return cred.SessionRevocationFingerprint()

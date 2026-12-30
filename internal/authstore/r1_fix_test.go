@@ -203,3 +203,65 @@ func TestReloginTrackerOrderingAndLockAccount(t *testing.T) {
 		t.Fatal("second LockAccount did not acquire after first unlocked")
 	}
 }
+
+func TestReloginTrackerSupersededSetAndEviction(t *testing.T) {
+	tr := NewReloginTracker()
+	t1 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	tAfter := t1.Add(10 * time.Second)
+
+	g0 := Credential{AccessToken: "at-0", RefreshToken: "rt-0"}.GenerationKey()
+	g1 := Credential{AccessToken: "at-1", RefreshToken: "rt-1"}.GenerationKey()
+
+	tr.RecordWithPrevious(region.RegionCN, "u-sup", g0, g1, t1)
+
+	// Explicitly superseded G0 is blocked unconditionally even when observedAt > RecordedAt.
+	if !tr.HasNewerRelogin(region.RegionCN, "u-sup", g0, tAfter) {
+		t.Fatal("superseded G0 must report HasNewerRelogin=true even when observedAt > RecordedAt")
+	}
+	// Current generation G1 is never blocked.
+	if tr.HasNewerRelogin(region.RegionCN, "u-sup", g1, tAfter) {
+		t.Fatal("current generation G1 must report HasNewerRelogin=false")
+	}
+
+	// Re-logging with G0 removes it from Superseded and supersedes G1.
+	t2 := t1.Add(time.Second)
+	tr.RecordWithPrevious(region.RegionCN, "u-sup", g1, g0, t2)
+	if tr.HasNewerRelogin(region.RegionCN, "u-sup", g0, tAfter) {
+		t.Fatal("re-activated G0 must report HasNewerRelogin=false")
+	}
+	if !tr.HasNewerRelogin(region.RegionCN, "u-sup", g1, tAfter) {
+		t.Fatal("newly superseded G1 must report HasNewerRelogin=true unconditionally")
+	}
+
+	// Superseded set is bounded to 8 entries, evicting the oldest superseded key.
+	trBound := NewReloginTracker()
+	gens := make([]string, 11)
+	for i := range gens {
+		gens[i] = Credential{
+			AccessToken:  "at-b-" + string(rune('a'+i)),
+			RefreshToken: "rt-b-" + string(rune('a'+i)),
+		}.GenerationKey()
+	}
+	curT := t1
+	for i := 1; i < len(gens); i++ {
+		curT = curT.Add(time.Second)
+		trBound.RecordWithPrevious(region.RegionCN, "u-bound", gens[i-1], gens[i], curT)
+	}
+	// Active generation is gens[10]; superseded set should retain gens[2..9] (8 entries),
+	// having evicted gens[0] and gens[1].
+	later := curT.Add(time.Minute)
+	if trBound.HasNewerRelogin(region.RegionCN, "u-bound", gens[0], later) {
+		t.Fatal("oldest evicted generation gens[0] should no longer be in Superseded")
+	}
+	if trBound.HasNewerRelogin(region.RegionCN, "u-bound", gens[1], later) {
+		t.Fatal("evicted generation gens[1] should no longer be in Superseded")
+	}
+	for i := 2; i <= 9; i++ {
+		if !trBound.HasNewerRelogin(region.RegionCN, "u-bound", gens[i], later) {
+			t.Fatalf("retained superseded generation gens[%d] must still report HasNewerRelogin=true", i)
+		}
+	}
+	if trBound.HasNewerRelogin(region.RegionCN, "u-bound", gens[10], later) {
+		t.Fatal("active generation gens[10] must report HasNewerRelogin=false")
+	}
+}
