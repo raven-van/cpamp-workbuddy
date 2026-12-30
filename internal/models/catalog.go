@@ -725,8 +725,15 @@ func parseV3Config(body []byte) ([]remoteModel, error) {
 	if len(raw) == 0 {
 		raw = cfg.Data.Models
 	}
+	disabledIDs := make(map[string]struct{})
 	primary := make([]remoteModel, 0, len(raw))
 	for _, item := range raw {
+		if item.Disabled {
+			if id := strings.ToLower(strings.TrimSpace(firstNonEmpty(item.ID, item.ModelID, item.Model, item.Name))); id != "" {
+				disabledIDs[id] = struct{}{}
+			}
+			continue
+		}
 		m, ok := toRemoteModel(item)
 		if !ok {
 			continue
@@ -743,6 +750,9 @@ func parseV3Config(body []byte) ([]remoteModel, error) {
 	}
 	extras := make([]remoteModel, 0, len(extraIDs))
 	for _, id := range extraIDs {
+		if _, disabled := disabledIDs[strings.ToLower(strings.TrimSpace(id))]; disabled {
+			continue
+		}
 		m := remoteModel{
 			ID:         id,
 			InputImage: knownInputImage(id),
@@ -1110,37 +1120,37 @@ func knownInputImage(id string) bool {
 var knownLimits = map[string]modelLimits{
 	"deepseek-v4.1-flash":    {1048576, 393216},
 	"deepseek-v4.1-flash-sg": {1000000, 128000},
-	"deepseek-v4-flash":   {1048576, 393216},
-	"deepseek-v4-pro":     {1048576, 393216},
-	"glm-5.3":             {1048576, 131072},
-	"glm-5.3-flash":       {1048576, 131072},
-	"glm-5.2":             {1048576, 131072},
-	"glm-5.1":             {204800, 131072},
-	"glm-5v-turbo":        {204800, 131072},
-	"kimi-k3":             {1048576, 131072},
-	"kimi-k2.8-preview":   {1048576, 131072},
-	"kimi-k2.7":           {262144, 65536},
-	"kimi-k2.6":           {262144, 262144},
-	"kimi-k2.5":           {167936, 262144},
-	"minimax-m3":          {524288, 524288},
-	"hy4-preview":         {1048576, 65536},
-	"hy4-preview-x":       {1048576, 65536},
-	"hy4-preview-f":       {1048576, 65536},
-	"hy3":                 {196608, 65536},
-	"hy3-preview":         {262144, 65536},
-	"gpt-6-astra":         {1050000, 131072},
-	"gpt-5.6-sol":         {1050000, 131072},
-	"gpt-5.6-terra":       {1050000, 131072},
-	"gpt-5.6-luna":        {1050000, 131072},
-	"gpt-5.5":             {1050000, 131072},
-	"gpt-5.4":             {1050000, 131072},
-	"gpt-5.3-codex":       {409600, 131072},
-	"gemini-3.5-flash":    {1048576, 65536},
-	"default-model":       {262144, 65536},
-	"fast-model":          {262144, 65536},
-	"balanced-model":      {262144, 65536},
-	"primary-model":       {262144, 65536},
-	"deep-model":          {262144, 65536},
+	"deepseek-v4-flash":      {1048576, 393216},
+	"deepseek-v4-pro":        {1048576, 393216},
+	"glm-5.3":                {1048576, 131072},
+	"glm-5.3-flash":          {1048576, 131072},
+	"glm-5.2":                {1048576, 131072},
+	"glm-5.1":                {204800, 131072},
+	"glm-5v-turbo":           {204800, 131072},
+	"kimi-k3":                {1048576, 131072},
+	"kimi-k2.8-preview":      {1048576, 131072},
+	"kimi-k2.7":              {262144, 65536},
+	"kimi-k2.6":              {262144, 262144},
+	"kimi-k2.5":              {167936, 262144},
+	"minimax-m3":             {524288, 524288},
+	"hy4-preview":            {1048576, 65536},
+	"hy4-preview-x":          {1048576, 65536},
+	"hy4-preview-f":          {1048576, 65536},
+	"hy3":                    {196608, 65536},
+	"hy3-preview":            {262144, 65536},
+	"gpt-6-astra":            {1050000, 131072},
+	"gpt-5.6-sol":            {1050000, 131072},
+	"gpt-5.6-terra":          {1050000, 131072},
+	"gpt-5.6-luna":           {1050000, 131072},
+	"gpt-5.5":                {1050000, 131072},
+	"gpt-5.4":                {1050000, 131072},
+	"gpt-5.3-codex":          {409600, 131072},
+	"gemini-3.5-flash":       {1048576, 65536},
+	"default-model":          {262144, 65536},
+	"fast-model":             {262144, 65536},
+	"balanced-model":         {262144, 65536},
+	"primary-model":          {262144, 65536},
+	"deep-model":             {262144, 65536},
 }
 
 func knownContextLength(id string) int64 {
@@ -1180,23 +1190,23 @@ var staticEffortSpecs = map[region.Region]map[string]effortSpec{
 	region.RegionGlobal: {
 		"deepseek-v4.1-flash":    {[]string{"high", "max"}, "high"},
 		"deepseek-v4.1-flash-sg": {[]string{"high", "max"}, "high"},
-		"gpt-6-astra":         {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
-		"gpt-5.6-sol":         {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
-		"gpt-5.6-terra":       {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
-		"gpt-5.6-luna":        {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
-		"gpt-5.5":             {[]string{"low", "medium", "high", "xhigh"}, "high"},
-		"gpt-5.4":             {[]string{"low", "medium", "high", "xhigh"}, "high"},
-		"gpt-5.3-codex":       {[]string{"medium"}, "medium"},
-		"gemini-3.5-flash":    {[]string{"medium"}, "medium"},
-		"hy4-preview-f":       {[]string{"high"}, "high"},
-		"hy3":                 {[]string{"low", "high"}, "high"},
-		"glm-5.3":             {[]string{"low", "high", "max"}, "high"},
-		"glm-5.2":             {[]string{"high", "xhigh"}, "high"},
-		"kimi-k3":             {[]string{"medium"}, "medium"},
-		"kimi-k2.6":           {[]string{"medium"}, "medium"},
-		"fast-model":          {[]string{"medium"}, "medium"},
-		"balanced-model":      {[]string{"medium"}, "medium"},
-		"primary-model":       {[]string{"high"}, "high"},
+		"gpt-6-astra":            {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
+		"gpt-5.6-sol":            {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
+		"gpt-5.6-terra":          {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
+		"gpt-5.6-luna":           {[]string{"low", "medium", "high", "xhigh", "max"}, "high"},
+		"gpt-5.5":                {[]string{"low", "medium", "high", "xhigh"}, "high"},
+		"gpt-5.4":                {[]string{"low", "medium", "high", "xhigh"}, "high"},
+		"gpt-5.3-codex":          {[]string{"medium"}, "medium"},
+		"gemini-3.5-flash":       {[]string{"medium"}, "medium"},
+		"hy4-preview-f":          {[]string{"high"}, "high"},
+		"hy3":                    {[]string{"low", "high"}, "high"},
+		"glm-5.3":                {[]string{"low", "high", "max"}, "high"},
+		"glm-5.2":                {[]string{"high", "xhigh"}, "high"},
+		"kimi-k3":                {[]string{"medium"}, "medium"},
+		"kimi-k2.6":              {[]string{"medium"}, "medium"},
+		"fast-model":             {[]string{"medium"}, "medium"},
+		"balanced-model":         {[]string{"medium"}, "medium"},
+		"primary-model":          {[]string{"high"}, "high"},
 	},
 }
 

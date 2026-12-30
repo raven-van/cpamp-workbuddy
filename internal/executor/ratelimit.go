@@ -22,9 +22,42 @@ const (
 	cnRateLimitMaxAccounts    = 1024
 )
 
+type cnRateReservation struct {
+	id          uint64
+	scheduledAt time.Time
+	gap         time.Duration
+}
+
 type cnAccountRateState struct {
-	nextAllowed time.Time
-	lastSeen    time.Time
+	committedNext time.Time
+	lastSeen      time.Time
+	queue         []*cnRateReservation
+}
+
+func (st *cnAccountRateState) tailLocked(now time.Time) time.Time {
+	cursor := st.committedNext
+	for _, r := range st.queue {
+		if cursor.Before(r.scheduledAt) {
+			cursor = r.scheduledAt
+		}
+		if cursor.Before(now) {
+			cursor = now
+		}
+		cursor = cursor.Add(r.gap)
+	}
+	return cursor
+}
+
+func (st *cnAccountRateState) removeReservationLocked(id uint64) bool {
+	for i, r := range st.queue {
+		if r.id == id {
+			copy(st.queue[i:], st.queue[i+1:])
+			st.queue[len(st.queue)-1] = nil
+			st.queue = st.queue[:len(st.queue)-1]
+			return true
+		}
+	}
+	return false
 }
 
 // CNRateLimiter enforces a per-account soft RPM pacing limit strictly for
@@ -34,6 +67,7 @@ type CNRateLimiter struct {
 	mu             sync.Mutex
 	maxRPM         int
 	maxWaitSeconds int
+	nextResID      uint64
 	clock          func() time.Time
 	// jitterFn returns a signed factor in [-1.0, +1.0], scaled by ±15%.
 	jitterFn func() float64
@@ -89,8 +123,16 @@ func (l *CNRateLimiter) Reconfigure(maxRPM, maxWaitSeconds int) {
 		maxGap := time.Duration(float64(time.Minute/time.Duration(maxRPM)) * (1 + cnRateLimitJitterFraction))
 		capAt := now.Add(maxGap)
 		for _, st := range l.accounts {
-			if st != nil && st.nextAllowed.After(capAt) {
-				st.nextAllowed = capAt
+			if st == nil {
+				continue
+			}
+			if st.committedNext.After(capAt) {
+				st.committedNext = capAt
+			}
+			for _, r := range st.queue {
+				if r.gap > maxGap {
+					r.gap = maxGap
+				}
 			}
 		}
 	}
@@ -181,9 +223,10 @@ func (l *CNRateLimiter) Wait(ctx context.Context, reg region.Region, uid string)
 		l.accounts[key] = st
 	}
 
+	tail := st.tailLocked(now)
 	var wait time.Duration
-	if !st.nextAllowed.IsZero() && st.nextAllowed.After(now) {
-		wait = st.nextAllowed.Sub(now)
+	if !tail.IsZero() && tail.After(now) {
+		wait = tail.Sub(now)
 	}
 
 	maxWait := time.Duration(l.maxWaitSeconds) * time.Second
@@ -203,31 +246,57 @@ func (l *CNRateLimiter) Wait(ctx context.Context, reg region.Region, uid string)
 		}
 	}
 
-	prevNext := st.nextAllowed
-	prevSeen := st.lastSeen
 	scheduledAt := now.Add(wait)
 	gap := l.jitteredIntervalLocked(l.maxRPM)
-	reservedNext := scheduledAt.Add(gap)
-	st.nextAllowed = reservedNext
+	if wait == 0 {
+		next := scheduledAt.Add(gap)
+		if next.After(st.committedNext) {
+			st.committedNext = next
+		}
+		st.lastSeen = scheduledAt
+		l.mu.Unlock()
+		return nil
+	}
+
+	l.nextResID++
+	res := &cnRateReservation{
+		id:          l.nextResID,
+		scheduledAt: scheduledAt,
+		gap:         gap,
+	}
+	st.queue = append(st.queue, res)
 	st.lastSeen = scheduledAt
 	sleepFn := l.sleepFn
 	l.mu.Unlock()
 
-	if wait > 0 {
-		if sleepFn == nil {
-			sleepFn = sleepWithContext
+	if sleepFn == nil {
+		sleepFn = sleepWithContext
+	}
+	if err := sleepFn(ctx, wait); err != nil {
+		l.mu.Lock()
+		if cur := l.accounts[key]; cur == st {
+			cur.removeReservationLocked(res.id)
 		}
-		if err := sleepFn(ctx, wait); err != nil {
-			// Roll back the tail reservation if no subsequent caller advanced it.
-			l.mu.Lock()
-			if cur := l.accounts[key]; cur == st && cur.nextAllowed.Equal(reservedNext) {
-				cur.nextAllowed = prevNext
-				cur.lastSeen = prevSeen
-			}
-			l.mu.Unlock()
-			return err
+		l.mu.Unlock()
+		return err
+	}
+
+	l.mu.Lock()
+	if cur := l.accounts[key]; cur == st {
+		cur.removeReservationLocked(res.id)
+		start := l.nowLocked()
+		if res.scheduledAt.After(start) {
+			start = res.scheduledAt
+		}
+		next := start.Add(res.gap)
+		if next.After(cur.committedNext) {
+			cur.committedNext = next
+		}
+		if start.After(cur.lastSeen) {
+			cur.lastSeen = start
 		}
 	}
+	l.mu.Unlock()
 	return nil
 }
 
@@ -265,7 +334,11 @@ func (l *CNRateLimiter) jitteredIntervalLocked(maxRPM int) time.Duration {
 
 func (l *CNRateLimiter) pruneIdleLocked(now time.Time) {
 	for k, st := range l.accounts {
-		if st == nil || (!st.nextAllowed.After(now) && !st.lastSeen.IsZero() && now.Sub(st.lastSeen) >= cnRateLimitIdleTTL) {
+		if st == nil {
+			delete(l.accounts, k)
+			continue
+		}
+		if len(st.queue) == 0 && !st.committedNext.After(now) && !st.lastSeen.IsZero() && now.Sub(st.lastSeen) >= cnRateLimitIdleTTL {
 			delete(l.accounts, k)
 		}
 	}
@@ -274,6 +347,9 @@ func (l *CNRateLimiter) pruneIdleLocked(now time.Time) {
 		var oldestTime time.Time
 		first := true
 		for k, st := range l.accounts {
+			if st != nil && len(st.queue) > 0 {
+				continue
+			}
 			var ts time.Time
 			if st != nil {
 				ts = st.lastSeen

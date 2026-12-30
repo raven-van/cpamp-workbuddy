@@ -90,6 +90,9 @@ type Provider struct {
 	authHostMu sync.RWMutex
 	authHost   hostclient.AuthHost
 
+	reloginMu      sync.RWMutex
+	reloginTracker *authstore.ReloginTracker
+
 	observerMu         sync.RWMutex
 	revocationObserver func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int)
 }
@@ -135,6 +138,27 @@ func (p *Provider) getAuthHost() hostclient.AuthHost {
 	return h
 }
 
+// SetReloginTracker attaches a shared tracker recording completed OAuth
+// re-logins so asynchronous revocation persistence never overwrites newer tokens.
+func (p *Provider) SetReloginTracker(t *authstore.ReloginTracker) {
+	if p == nil {
+		return
+	}
+	p.reloginMu.Lock()
+	p.reloginTracker = t
+	p.reloginMu.Unlock()
+}
+
+func (p *Provider) getReloginTracker() *authstore.ReloginTracker {
+	if p == nil {
+		return nil
+	}
+	p.reloginMu.RLock()
+	t := p.reloginTracker
+	p.reloginMu.RUnlock()
+	return t
+}
+
 // SetRevocationObserver registers a callback invoked when refreshOnce confirms
 // Auth401SessionRevoked so revocation metadata can be persisted to disk.
 func (p *Provider) SetRevocationObserver(fn func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int)) {
@@ -158,18 +182,19 @@ func (p *Provider) notifyRevocation(ctx context.Context, authID string, cred aut
 	}
 }
 
-// MarkSessionRevoked immediately marks cred's current refresh token revoked in
-// in-process generation state so concurrent requests short-circuit right away.
+// MarkSessionRevoked immediately marks cred's current token generation (RT when
+// present, otherwise AT) revoked in in-process generation state so concurrent
+// requests short-circuit right away.
 func (p *Provider) MarkSessionRevoked(cred authstore.Credential) {
 	if p == nil {
 		return
 	}
-	rtFP := authstore.TokenFingerprint(cred.RefreshToken)
-	if rtFP == "" {
+	fp := cred.SessionRevocationFingerprint()
+	if fp == "" {
 		return
 	}
 	key := refreshAccountKey(cred.RegionEnum(), cred)
-	p.markGenRevoked(key, rtFP, p.now())
+	p.markGenRevoked(key, fp, p.now())
 }
 
 type rtGenEntry struct {
@@ -200,6 +225,7 @@ type loginSession struct {
 type SessionStatusResult struct {
 	Active         bool
 	Revoked        bool
+	TokenRejected  bool
 	HTTPStatus     int
 	UpstreamCode   string
 	Classification authstore.Auth401Classification
@@ -217,9 +243,10 @@ func New(httpClient hostclient.HTTPClient, logger hostclient.Logger, cfgFn func(
 	}
 }
 
-// IsSessionRevoked reports whether cred's current refresh token is marked as
-// confirmed session-revoked either on the credential itself or in the bounded
-// in-process generation state. Read-only; never performs network or disk I/O.
+// IsSessionRevoked reports whether cred's current token generation (RT when
+// present, otherwise AT) is marked as confirmed session-revoked either on the
+// credential itself or in the bounded in-process generation state. Read-only;
+// never performs network or disk I/O.
 func (p *Provider) IsSessionRevoked(cred authstore.Credential) bool {
 	if cred.IsRevokedForCurrentRT() {
 		return true
@@ -227,8 +254,8 @@ func (p *Provider) IsSessionRevoked(cred authstore.Credential) bool {
 	if p == nil {
 		return false
 	}
-	rtFP := authstore.TokenFingerprint(cred.RefreshToken)
-	if rtFP == "" {
+	fp := cred.SessionRevocationFingerprint()
+	if fp == "" {
 		return false
 	}
 	key := refreshAccountKey(cred.RegionEnum(), cred)
@@ -238,7 +265,7 @@ func (p *Provider) IsSessionRevoked(cred authstore.Credential) bool {
 	if st == nil {
 		return false
 	}
-	e := st.entries[rtFP]
+	e := st.entries[fp]
 	return e != nil && e.revoked
 }
 
@@ -809,13 +836,22 @@ func (p *Provider) PollLogin(ctx context.Context, req pluginapi.AuthLoginPollReq
 	}
 
 	p.applyReloginExistingState(ctx, reg, cfg, &cred)
-	p.runPostLoginHooks(ctx, reg, cfg, ep, cred)
+	if hookErr := p.runPostLoginHooks(ctx, reg, cfg, ep, cred); hookErr != nil {
+		p.deleteSession(req.State)
+		return pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: "workbuddy login session was revoked by upstream during session registration",
+		}, nil
+	}
 
 	p.deleteSession(req.State)
 
 	authData, err := cred.ToAuthData("", now)
 	if err != nil {
 		return pluginapi.AuthLoginPollResponse{}, fmt.Errorf("poll workbuddy login: build auth data: %w", err)
+	}
+	if tracker := p.getReloginTracker(); tracker != nil {
+		tracker.Record(reg, cred.UID, cred.SessionRevocationFingerprint(), p.now())
 	}
 	return pluginapi.AuthLoginPollResponse{
 		Status: pluginapi.AuthLoginStatusSuccess,
@@ -1036,15 +1072,27 @@ func (p *Provider) applyReloginExistingState(ctx context.Context, reg region.Reg
 		if entries, err := ah.AuthList(ctx); err == nil {
 			targetFile := cred.FileName()
 			provider := reg.ProviderID()
+			var rootCandidates, subdirCandidates []pluginapi.HostAuthFileEntry
 			for _, entry := range entries {
-				nameMatch := filepath.Base(strings.TrimSpace(entry.Name)) == targetFile ||
-					filepath.Base(strings.TrimSpace(entry.ID)) == targetFile
+				rawName := strings.TrimSpace(entry.Name)
+				rawID := strings.TrimSpace(entry.ID)
+				nameMatch := filepath.Base(rawName) == targetFile ||
+					filepath.Base(rawID) == targetFile
 				if !nameMatch {
 					continue
 				}
 				if pName := strings.ToLower(strings.TrimSpace(firstNonEmpty(entry.Provider, entry.Type))); pName != "" && pName != provider && pName != "workbuddy" {
 					continue
 				}
+				hasPathSep := strings.ContainsAny(rawName, `/\`) || strings.ContainsAny(rawID, `/\`)
+				if !hasPathSep && (rawName == targetFile || rawID == targetFile) {
+					rootCandidates = append(rootCandidates, entry)
+				} else {
+					subdirCandidates = append(subdirCandidates, entry)
+				}
+			}
+			ordered := append(rootCandidates, subdirCandidates...)
+			for _, entry := range ordered {
 				authIndex := firstNonEmpty(entry.AuthIndex, entry.ID, entry.Name)
 				if authIndex == "" {
 					continue
@@ -1086,12 +1134,21 @@ func (p *Provider) applyReloginExistingState(ctx context.Context, reg region.Reg
 	}
 }
 
-func (p *Provider) runPostLoginHooks(ctx context.Context, reg region.Region, cfg config.Config, ep region.Endpoints, cred authstore.Credential) {
+func (p *Provider) runPostLoginHooks(ctx context.Context, reg region.Region, cfg config.Config, ep region.Endpoints, cred authstore.Credential) error {
 	acct := cred.AccountContext()
 	opts := cfg.HeaderOptions()
 
 	if reg == region.RegionCN && cred.EffectiveCNProfile() == region.CNProfileDesktop && cfg.CNSessionLifecycleEnabled {
-		if _, err := p.ReportSession(ctx, cred); err != nil {
+		res, err := p.ReportSession(ctx, cred)
+		if res.Revoked || res.Classification.Kind == authstore.Auth401SessionRevoked {
+			p.log(ctx, "warn", "workbuddy post-login session report confirmed session revocation; aborting login", map[string]any{
+				"uid_masked":    cred.MaskedUID(),
+				"http_status":   res.HTTPStatus,
+				"upstream_code": res.UpstreamCode,
+			})
+			return ErrSessionDead
+		}
+		if err != nil {
 			p.log(ctx, "warn", "workbuddy post-login session report failed", map[string]any{
 				"uid_masked": cred.MaskedUID(),
 				"error":      err.Error(),
@@ -1106,6 +1163,7 @@ func (p *Provider) runPostLoginHooks(ctx context.Context, reg region.Region, cfg
 	if reg == region.RegionGlobal {
 		p.runGlobalPostLoginHooks(ctx, cfg, ep, cred, opts)
 	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1140,10 +1198,10 @@ func isCNDesktopCred(cred authstore.Credential) bool {
 
 func classifySessionResponse(resp pluginapi.HTTPResponse) (SessionStatusResult, error) {
 	body := bytes.TrimSpace(resp.Body)
-	env, decoded := decodeEnvelope(body)
+	strictCode, hasStrictCode := authstore.ParseStrictJSONCode(body)
 	upstreamCode := ""
-	if decoded && env.Code != 0 {
-		upstreamCode = strconv.Itoa(env.Code)
+	if hasStrictCode && strictCode != 0 {
+		upstreamCode = strconv.Itoa(strictCode)
 	}
 	res := SessionStatusResult{
 		HTTPStatus:   resp.StatusCode,
@@ -1155,23 +1213,25 @@ func classifySessionResponse(resp pluginapi.HTTPResponse) (SessionStatusResult, 
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return res, newRateLimitError(resp.Headers)
 	}
-	allowRevocation := resp.StatusCode == http.StatusUnauthorized ||
-		resp.StatusCode == http.StatusForbidden ||
-		(decoded && env.Code != 0)
-	if allowRevocation {
-		cls := authstore.ClassifyAuth401(resp.StatusCode, resp.Headers, body, upstreamCode)
-		res.Classification = cls
-		if cls.Kind == authstore.Auth401SessionRevoked {
-			res.Revoked = true
-			return res, ErrSessionDead
-		}
+	cls := authstore.ClassifyAuth401(resp.StatusCode, resp.Headers, body, upstreamCode)
+	if cls.UpstreamCode != "" && res.UpstreamCode == "" {
+		res.UpstreamCode = cls.UpstreamCode
+	}
+	res.Classification = cls
+	if cls.Kind == authstore.Auth401SessionRevoked {
+		res.Revoked = true
+		return res, ErrSessionDead
+	}
+	if cls.Kind == authstore.Auth401TokenRejected {
+		res.TokenRejected = true
+		return res, fmt.Errorf("upstream status %d", resp.StatusCode)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if !decoded || env.Code == 0 {
-			res.Active = true
-			return res, nil
+		if hasStrictCode && strictCode != 0 {
+			return res, fmt.Errorf("upstream code %d", strictCode)
 		}
-		return res, fmt.Errorf("upstream code %d", env.Code)
+		res.Active = true
+		return res, nil
 	}
 	return res, fmt.Errorf("upstream status %d", resp.StatusCode)
 }
@@ -1183,6 +1243,7 @@ func (p *Provider) ReportSession(ctx context.Context, cred authstore.Credential)
 		return SessionStatusResult{}, nil
 	}
 	cfg := p.config()
+	cred.EnsureDeviceID(cfg.CNDeviceName)
 	ep := cfg.EndpointsForProfile(region.RegionCN, region.CNProfileDesktop)
 	headers := region.DesktopSessionHeaders(cfg.HeaderOptions(), cred.AccountContext())
 	payload := sessionPayloadForCred(cfg, cred)
@@ -1200,6 +1261,7 @@ func (p *Provider) HeartbeatSession(ctx context.Context, cred authstore.Credenti
 		return SessionStatusResult{}, nil
 	}
 	cfg := p.config()
+	cred.EnsureDeviceID(cfg.CNDeviceName)
 	ep := cfg.EndpointsForProfile(region.RegionCN, region.CNProfileDesktop)
 	headers := region.DesktopSessionHeaders(cfg.HeaderOptions(), cred.AccountContext())
 	payload := sessionPayloadForCred(cfg, cred)
@@ -1224,6 +1286,7 @@ func (p *Provider) ProbeSessionStatus(ctx context.Context, cred authstore.Creden
 	defer cancel()
 
 	cfg := p.config()
+	cred.EnsureDeviceID(cfg.CNDeviceName)
 	ep := cfg.EndpointsForProfile(region.RegionCN, region.CNProfileDesktop)
 	headers := region.DesktopSessionHeaders(cfg.HeaderOptions(), cred.AccountContext())
 	resp, err := p.do(probeCtx, http.MethodGet, ep.ChatBase+region.AuthSessionStatusPath, headers, nil)
@@ -1570,6 +1633,12 @@ func refreshAccountKey(reg region.Region, cred authstore.Credential) string {
 	if uid := strings.TrimSpace(cred.UID); uid != "" {
 		return string(reg) + ":" + uid
 	}
+	if fp := cred.SessionRevocationFingerprint(); fp != "" {
+		if len(fp) > 20 {
+			fp = fp[:20]
+		}
+		return string(reg) + ":" + fp
+	}
 	sum := sha256.Sum256([]byte(strings.TrimSpace(cred.RefreshToken)))
 	return string(reg) + ":rt:" + hex.EncodeToString(sum[:])[:16]
 }
@@ -1761,7 +1830,7 @@ func (p *Provider) refreshCredential(ctx context.Context, authID string, cred au
 	}
 	reg := cred.RegionEnum()
 	key := refreshAccountKey(reg, cred)
-	rtFP := authstore.TokenFingerprint(rt)
+	rtFP := cred.SessionRevocationFingerprint()
 	flightKey := key + ":" + rtFP
 
 	if cached, err, hit := p.checkGenState(key, rtFP, p.now(), force); hit {

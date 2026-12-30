@@ -69,6 +69,7 @@ type CNRevocationBreaker struct {
 	open           bool
 	openedAt       time.Time
 	resumeAt       time.Time
+	lastResetAt    time.Time
 	triggeredCount int
 }
 
@@ -126,10 +127,32 @@ func (b *CNRevocationBreaker) Reconfigure(cfg CNBreakerConfig) {
 	}
 }
 
-// RecordRevocation records a confirmed Auth401SessionRevoked for (reg, uid).
+func (b *CNRevocationBreaker) now() time.Time {
+	if b == nil {
+		return time.Now()
+	}
+	b.mu.Lock()
+	now := b.nowLocked()
+	b.mu.Unlock()
+	return now
+}
+
+// RecordRevocation records a confirmed Auth401SessionRevoked for (reg, uid)
+// observed at the breaker's current clock time.
 // Only RegionCN with a non-empty UID is tracked; RegionGlobal is ignored.
 // Returns true if the breaker is open after recording the event.
 func (b *CNRevocationBreaker) RecordRevocation(reg region.Region, uid string) bool {
+	if b == nil || reg != region.RegionCN {
+		return false
+	}
+	return b.RecordRevocationAt(reg, uid, b.now())
+}
+
+// RecordRevocationAt records a confirmed Auth401SessionRevoked for (reg, uid)
+// observed at observedAt. Events observed at or before the last manual Reset()
+// are ignored so stale asynchronous completions cannot re-open a manually reset
+// breaker.
+func (b *CNRevocationBreaker) RecordRevocationAt(reg region.Region, uid string, observedAt time.Time) bool {
 	if b == nil || reg != region.RegionCN {
 		return false
 	}
@@ -145,12 +168,25 @@ func (b *CNRevocationBreaker) RecordRevocation(reg region.Region, uid string) bo
 	}
 	now := b.nowLocked()
 	b.expireIfDueLocked(now)
+	if observedAt.IsZero() {
+		observedAt = now
+	}
+	if !b.lastResetAt.IsZero() && !observedAt.After(b.lastResetAt) {
+		return b.open
+	}
 	b.pruneWindowLocked(now)
+	if now.Sub(observedAt) >= b.cfg.Window {
+		return b.open
+	}
 
 	if b.events == nil {
 		b.events = make(map[string]time.Time)
 	}
-	b.events[uid] = now
+	ts := observedAt
+	if ts.After(now) {
+		ts = now
+	}
+	b.events[uid] = ts
 
 	if b.open {
 		if len(b.events) > b.triggeredCount {
@@ -200,6 +236,27 @@ func (b *CNRevocationBreaker) IsOpen(reg region.Region) bool {
 	return b.Check(reg) != nil
 }
 
+// RemainingPause returns the remaining open duration for reg, or 0 when closed.
+func (b *CNRevocationBreaker) RemainingPause(reg region.Region) time.Duration {
+	if b == nil || reg != region.RegionCN {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.cfg.Enabled || !b.open {
+		return 0
+	}
+	now := b.nowLocked()
+	if b.expireIfDueLocked(now) {
+		return 0
+	}
+	rem := b.resumeAt.Sub(now)
+	if rem <= 0 {
+		return 0
+	}
+	return rem
+}
+
 // Snapshot returns the current breaker state suitable for management status APIs.
 func (b *CNRevocationBreaker) Snapshot() CNBreakerSnapshot {
 	if b == nil {
@@ -234,13 +291,14 @@ func (b *CNRevocationBreaker) Snapshot() CNBreakerSnapshot {
 }
 
 // Reset manually closes the breaker and clears recorded revocation events,
-// returning the resulting closed snapshot.
+// recording lastResetAt so older async revocations cannot re-open it.
 func (b *CNRevocationBreaker) Reset() CNBreakerSnapshot {
 	if b == nil {
 		return CNBreakerSnapshot{}
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.lastResetAt = b.nowLocked()
 	b.resetLocked()
 	return CNBreakerSnapshot{
 		Open:              false,

@@ -698,6 +698,8 @@ func (s *Scheduler) canSafelyPersistAccount(ctx context.Context, acct loadedAcco
 	return !s.isSubdirectoryAuthFile(acct, resp)
 }
 
+var errAbortedByNewerRelogin = errors.New("credential save aborted: newer re-login recorded")
+
 // mutateCredential serializes credential read-modify-write updates per account.
 // It reloads the latest persisted credential JSON, applies mutate to that copy,
 // and persists the result ONLY when mutate returns changed=true, so concurrent
@@ -708,6 +710,15 @@ func (s *Scheduler) canSafelyPersistAccount(ctx context.Context, acct loadedAcco
 func (s *Scheduler) mutateCredential(
 	ctx context.Context,
 	acct loadedAccount,
+	mutate func(latest *authstore.Credential) bool,
+) (authstore.Credential, error) {
+	return s.mutateCredentialWithReloginGuard(ctx, acct, time.Time{}, mutate)
+}
+
+func (s *Scheduler) mutateCredentialWithReloginGuard(
+	ctx context.Context,
+	acct loadedAccount,
+	reloginGuardObservedAt time.Time,
 	mutate func(latest *authstore.Credential) bool,
 ) (authstore.Credential, error) {
 	if s.authHost == nil {
@@ -750,6 +761,24 @@ func (s *Scheduler) mutateCredential(
 	}
 	if !changed {
 		return latest, nil
+	}
+	// Note: CPA's host.auth.save is a non-CAS full-file write. Reloading via
+	// AuthGet and checking the shared in-process ReloginTracker immediately
+	// before host.auth.save prevents delayed revocation persistence from
+	// overwriting a re-login completed in this process; out-of-process edits
+	// remain bounded by the host's non-CAS save API.
+	if !reloginGuardObservedAt.IsZero() || latest.IsRevokedForCurrentRT() {
+		obsAt := reloginGuardObservedAt
+		if obsAt.IsZero() && latest.SessionRevokedAt > 0 {
+			obsAt = time.Unix(latest.SessionRevokedAt, 0)
+		}
+		if s.hasNewerRelogin(latest.RegionEnum(), latest.UID, latest.SessionRevocationFingerprint(), obsAt) {
+			s.log(ctx, "info", "scheduler aborted stale revocation save: newer re-login recorded", map[string]any{
+				"account":    acct.Key,
+				"uid_masked": latest.MaskedUID(),
+			})
+			return latest, errAbortedByNewerRelogin
+		}
 	}
 	saveName := firstNonEmpty(resp.Name, acct.FileName)
 	if err := s.persistCredential(ctx, saveName, latest); err != nil {
@@ -818,7 +847,7 @@ func (s *Scheduler) handleAuthFailure(
 	cause error,
 ) (authstore.Credential, bool, error) {
 	code, status := extractSafeAuthMeta(kind, cause)
-	return s.handleAuthFailureMeta(ctx, cfg, acct, cred, kind, code, status)
+	return s.handleAuthFailureMeta(ctx, cfg, acct, cred, kind, code, status, true)
 }
 
 func extractSafeAuthMeta(kind RefreshErrorKind, cause error) (upstreamCode string, httpStatus int) {
@@ -863,9 +892,8 @@ func (s *Scheduler) RecordExternalAuthFailure(
 	cfg := s.snapshotConfig()
 	acct, found := s.resolveExternalAccount(ctx, authID, cred)
 	if !found {
-		if kind == RefreshErrorSessionDead {
-			s.recordCNBreakerRevocation(cred.RegionEnum(), cred.UID)
-		}
+		// External revocations from Executor / OAuth already recorded into the CN
+		// breaker synchronously; do not record a second time here.
 		s.recordMemoryAuthFailure(
 			accountKey(cred, authID),
 			authGenerationFingerprint(cred),
@@ -875,7 +903,7 @@ func (s *Scheduler) RecordExternalAuthFailure(
 		)
 		return
 	}
-	_, _, _ = s.handleAuthFailureMeta(ctx, cfg, acct, cred, kind, cls.UpstreamCode, httpStatus)
+	_, _, _ = s.handleAuthFailureMeta(ctx, cfg, acct, cred, kind, cls.UpstreamCode, httpStatus, false)
 }
 
 func (s *Scheduler) resolveExternalAccount(ctx context.Context, authID string, cred authstore.Credential) (loadedAccount, bool) {
@@ -949,8 +977,8 @@ func (s *Scheduler) resolveExternalAccount(ctx context.Context, authID string, c
 			}
 		}
 	}
-	// Pass 2: credential identity fallback (UID, key, or RT fingerprint).
-	rtFP := authstore.TokenFingerprint(cred.RefreshToken)
+	// Pass 2: credential identity fallback (UID, key, or token generation fingerprint).
+	genFP := cred.SessionRevocationFingerprint()
 	for _, a := range accounts {
 		if a.Provider != credProvider {
 			continue
@@ -961,7 +989,7 @@ func (s *Scheduler) resolveExternalAccount(ctx context.Context, authID string, c
 		if a.Key == keyHint {
 			return a, true
 		}
-		if rtFP != "" && authstore.TokenFingerprint(a.Cred.RefreshToken) == rtFP {
+		if genFP != "" && a.Cred.SessionRevocationFingerprint() == genFP {
 			return a, true
 		}
 	}
@@ -976,6 +1004,7 @@ func (s *Scheduler) handleAuthFailureMeta(
 	kind RefreshErrorKind,
 	upstreamCode string,
 	httpStatus int,
+	recordBreaker bool,
 ) (authstore.Credential, bool, error) {
 	now := s.now()
 	isConfirmedRevocation := kind == RefreshErrorSessionDead
@@ -1023,7 +1052,11 @@ func (s *Scheduler) handleAuthFailureMeta(
 	autoDisabled := false
 	poolEmptyProtected := false
 	sameGeneration := false
-	updated, saveErr := s.mutateCredential(ctx, acct, func(latest *authstore.Credential) bool {
+	reloginGuardAt := time.Time{}
+	if isConfirmedRevocation {
+		reloginGuardAt = now
+	}
+	updated, saveErr := s.mutateCredentialWithReloginGuard(ctx, acct, reloginGuardAt, func(latest *authstore.Credential) bool {
 		// Strict generation isolation: if another writer (e.g. CPA host or re-login)
 		// already replaced AT or RT, never penalize, revoke, disable, or save over it.
 		if strings.TrimSpace(latest.AccessToken) != strings.TrimSpace(cred.AccessToken) ||
@@ -1031,9 +1064,14 @@ func (s *Scheduler) handleAuthFailureMeta(
 			return false
 		}
 		sameGeneration = true
+		// Skip redundant disk writes when this generation is already persisted as
+		// confirmed revoked and no additional disable transition is required.
+		if isConfirmedRevocation && latest.IsRevokedForCurrentRT() && (!autoDisableRevoked || latest.Disabled) {
+			return false
+		}
 		latest.ConsecutiveAuthFailures++
 		if isConfirmedRevocation {
-			// Always persist confirmed revocation metadata bound to the current RT.
+			// Always persist confirmed revocation metadata bound to the current generation.
 			latest.MarkSessionRevoked(now)
 		}
 		// Never overwrite a manual user disable with scheduler auto-disable provenance,
@@ -1079,6 +1117,9 @@ func (s *Scheduler) handleAuthFailureMeta(
 		autoDisabled = true
 		return true
 	})
+	if errors.Is(saveErr, errAbortedByNewerRelogin) {
+		return updated, false, nil
+	}
 	if errors.Is(saveErr, ErrSubdirectoryAuthReadOnly) {
 		if strings.TrimSpace(updated.AccessToken) == strings.TrimSpace(cred.AccessToken) &&
 			strings.TrimSpace(updated.RefreshToken) == strings.TrimSpace(cred.RefreshToken) {
@@ -1086,18 +1127,18 @@ func (s *Scheduler) handleAuthFailureMeta(
 		}
 	}
 	if sameGeneration {
-		if isConfirmedRevocation {
-			s.recordCNBreakerRevocation(acct.Region, cred.UID)
+		if recordBreaker && isConfirmedRevocation {
+			s.recordCNBreakerRevocationAt(acct.Region, cred.UID, now)
 		}
 		baseDisk := max(0, updated.ConsecutiveAuthFailures-1)
 		if errors.Is(saveErr, ErrSubdirectoryAuthReadOnly) {
 			baseDisk = updated.ConsecutiveAuthFailures
 		}
 		s.recordMemoryAuthFailure(acct.Key, authGenerationFingerprint(updated), baseDisk, kind, now)
-	} else if isConfirmedRevocation && saveErr != nil {
+	} else if recordBreaker && isConfirmedRevocation && saveErr != nil {
 		// Even if persistence failed due to a host I/O error (not a newer token generation),
 		// upstream confirmed revocation for this CN UID.
-		s.recordCNBreakerRevocation(acct.Region, cred.UID)
+		s.recordCNBreakerRevocationAt(acct.Region, cred.UID, now)
 	}
 	if saveErr != nil {
 		autoDisabled = false
@@ -1158,7 +1199,7 @@ func (s *Scheduler) classifyTaskAuthResponse(
 		// Bare edge HTML 401 without revocation evidence: do not penalize or auto-disable.
 		return "failed", fmt.Sprintf("%s upstream edge gateway rejected request (status=%d)", label, resp.StatusCode), true
 	case authstore.Auth401SessionRevoked:
-		_, autoDisabled, saveErr := s.handleAuthFailureMeta(ctx, cfg, acct, acct.Cred, RefreshErrorSessionDead, cls.UpstreamCode, resp.StatusCode)
+		_, autoDisabled, saveErr := s.handleAuthFailureMeta(ctx, cfg, acct, acct.Cred, RefreshErrorSessionDead, cls.UpstreamCode, resp.StatusCode, true)
 		if saveErr != nil {
 			return "failed", fmt.Sprintf("%s session revoked (code=%s status=%d; persist failed)", label, codeLabel, resp.StatusCode), true
 		}
@@ -1167,7 +1208,7 @@ func (s *Scheduler) classifyTaskAuthResponse(
 		}
 		return "auth_failed", fmt.Sprintf("%s session revoked (code=%s status=%d)", label, codeLabel, resp.StatusCode), true
 	default:
-		_, autoDisabled, saveErr := s.handleAuthFailureMeta(ctx, cfg, acct, acct.Cred, RefreshErrorAuthRejected, cls.UpstreamCode, resp.StatusCode)
+		_, autoDisabled, saveErr := s.handleAuthFailureMeta(ctx, cfg, acct, acct.Cred, RefreshErrorAuthRejected, cls.UpstreamCode, resp.StatusCode, true)
 		if saveErr != nil {
 			return "failed", fmt.Sprintf("%s auth rejected (code=%s status=%d; persist failed)", label, codeLabel, resp.StatusCode), true
 		}
@@ -1603,15 +1644,19 @@ func (s *Scheduler) runKeepaliveAccount(
 			if s.classifyRefreshError(refreshErr) == RefreshErrorSessionDead {
 				now := s.now()
 				s.recordMemoryAuthFailure(acct.Key, authGenerationFingerprint(acct.Cred), acct.Cred.ConsecutiveAuthFailures, RefreshErrorSessionDead, now)
-				if cfg.AutoDisableOnAuthRejected {
-					_, _ = s.mutateCredential(ctx, acct, func(latest *authstore.Credential) bool {
-						if strings.TrimSpace(latest.AccessToken) != strings.TrimSpace(acct.Cred.AccessToken) ||
-							strings.TrimSpace(latest.RefreshToken) != strings.TrimSpace(acct.Cred.RefreshToken) {
-							return false
-						}
-						latest.MarkSessionRevoked(now)
-						return true
-					})
+				_, saveErr := s.mutateCredentialWithReloginGuard(ctx, acct, now, func(latest *authstore.Credential) bool {
+					if strings.TrimSpace(latest.AccessToken) != strings.TrimSpace(acct.Cred.AccessToken) ||
+						strings.TrimSpace(latest.RefreshToken) != strings.TrimSpace(acct.Cred.RefreshToken) {
+						return false
+					}
+					if latest.IsRevokedForCurrentRT() {
+						return false
+					}
+					latest.MarkSessionRevoked(now)
+					return true
+				})
+				if !errors.Is(saveErr, errAbortedByNewerRelogin) {
+					s.recordCNBreakerRevocationAt(acct.Region, acct.Cred.UID, now)
 				}
 			}
 			res.Status = "skipped_disabled_probe_failed"

@@ -265,8 +265,8 @@ func Parse(rawJSON []byte, hintProvider string) (Credential, bool, error) {
 
 	revokedRTFP := strings.ToLower(strings.TrimSpace(stringField(obj, "revoked_rt_fp")))
 	sessionRevokedAt := normalizeUnixSeconds(int64Field(obj, "session_revoked_at"))
-	if revokedRTFP != "" && refreshToken != "" && TokenFingerprint(refreshToken) != revokedRTFP {
-		// Refresh token changed (e.g. manual replace or re-login); clear stale revocation marker.
+	if revokedRTFP != "" && (refreshToken != "" || accessToken != "") && !revokedFingerprintMatches(revokedRTFP, refreshToken, accessToken) {
+		// Active token generation changed (e.g. manual replace or re-login); clear stale revocation marker.
 		revokedRTFP = ""
 		sessionRevokedAt = 0
 	}
@@ -357,7 +357,7 @@ func (c Credential) canonicalize() Credential {
 	if out.Disabled {
 		out.ClearAutoDisabled = false
 	}
-	if out.RevokedRTFingerprint != "" && out.RefreshToken != "" && TokenFingerprint(out.RefreshToken) != out.RevokedRTFingerprint {
+	if out.RevokedRTFingerprint != "" && (out.RefreshToken != "" || out.AccessToken != "") && !revokedFingerprintMatches(out.RevokedRTFingerprint, out.RefreshToken, out.AccessToken) {
 		out.RevokedRTFingerprint = ""
 		out.SessionRevokedAt = 0
 	}
@@ -536,19 +536,51 @@ func TokenFingerprint12(token string) string {
 	return fp
 }
 
-// IsRevokedForCurrentRT reports whether c carries a confirmed session-revoked
-// marker matching its current RefreshToken fingerprint.
-func (c Credential) IsRevokedForCurrentRT() bool {
-	fp := TokenFingerprint(c.RefreshToken)
-	return fp != "" && c.RevokedRTFingerprint != "" && strings.EqualFold(c.RevokedRTFingerprint, fp)
+// SessionRevocationFingerprint returns the revocation marker fingerprint bound
+// to the credential's active token generation:
+//   - "rt:" + sha256Hex(RefreshToken) when RefreshToken is non-empty
+//   - "at:" + sha256Hex(AccessToken) when RefreshToken is empty and AccessToken is non-empty
+//   - "" when neither token is set
+func (c Credential) SessionRevocationFingerprint() string {
+	if rtFP := TokenFingerprint(c.RefreshToken); rtFP != "" {
+		return "rt:" + rtFP
+	}
+	if atFP := TokenFingerprint(c.AccessToken); atFP != "" {
+		return "at:" + atFP
+	}
+	return ""
 }
 
-// MarkSessionRevoked records a confirmed session revocation bound to the current RT.
+func revokedFingerprintMatches(revokedFP, refreshToken, accessToken string) bool {
+	revokedFP = strings.ToLower(strings.TrimSpace(revokedFP))
+	if revokedFP == "" {
+		return false
+	}
+	if rtFP := TokenFingerprint(refreshToken); rtFP != "" {
+		// Accept both prefixed "rt:<hex>" and legacy bare "<hex>" RT fingerprints.
+		return revokedFP == "rt:"+rtFP || revokedFP == rtFP
+	}
+	if atFP := TokenFingerprint(accessToken); atFP != "" {
+		return revokedFP == "at:"+atFP
+	}
+	return false
+}
+
+// IsRevokedForCurrentRT reports whether c carries a confirmed session-revoked
+// marker matching its current token generation (RefreshToken when present, or
+// AccessToken for AT-only credentials). Legacy bare hex RT fingerprints remain
+// recognized for backward compatibility.
+func (c Credential) IsRevokedForCurrentRT() bool {
+	return revokedFingerprintMatches(c.RevokedRTFingerprint, c.RefreshToken, c.AccessToken)
+}
+
+// MarkSessionRevoked records a confirmed session revocation bound to the current
+// token generation (RT when present, otherwise AT).
 func (c *Credential) MarkSessionRevoked(now time.Time) {
 	if c == nil {
 		return
 	}
-	fp := TokenFingerprint(c.RefreshToken)
+	fp := c.SessionRevocationFingerprint()
 	if fp == "" {
 		return
 	}

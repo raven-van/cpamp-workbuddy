@@ -349,3 +349,221 @@ func TestSessionEndpointsAndReadOnlyProbe(t *testing.T) {
 		t.Fatalf("Global / CN legacy made %d unexpected session HTTP calls", len(seen)-countBefore)
 	}
 }
+
+func TestClassifySessionResponseStrictCodesAndTokenRejected(t *testing.T) {
+	cases := []struct {
+		name              string
+		resp              pluginapi.HTTPResponse
+		wantActive        bool
+		wantRevoked       bool
+		wantTokenRejected bool
+		wantErrDead       bool
+	}{
+		{
+			name:        "http200_nested_error_code_12153",
+			resp:        pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"error":{"code":12153,"message":"session revoked"}}`)},
+			wantRevoked: true,
+			wantErrDead: true,
+		},
+		{
+			name:        "http200_string_code_12153",
+			resp:        pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":"12153","msg":"Offline user session not found"}`)},
+			wantRevoked: true,
+			wantErrDead: true,
+		},
+		{
+			name:        "http200_data_code_12153",
+			resp:        pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"data":{"code":12153}}`)},
+			wantRevoked: true,
+			wantErrDead: true,
+		},
+		{
+			name:              "http401_token_rejected_not_revoked",
+			resp:              pluginapi.HTTPResponse{StatusCode: http.StatusUnauthorized, Body: []byte(`{"code":401,"msg":"access token expired"}`)},
+			wantTokenRejected: true,
+		},
+		{
+			name:       "http200_code_0_active",
+			resp:       pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{"active":true}}`)},
+			wantActive: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := classifySessionResponse(tc.resp)
+			if res.Active != tc.wantActive || res.Revoked != tc.wantRevoked || res.TokenRejected != tc.wantTokenRejected {
+				t.Fatalf("classifySessionResponse = %+v (err=%v), want active=%v revoked=%v tokenRejected=%v",
+					res, err, tc.wantActive, tc.wantRevoked, tc.wantTokenRejected)
+			}
+			if tc.wantErrDead && !errors.Is(err, ErrSessionDead) {
+				t.Fatalf("expected ErrSessionDead, got %v", err)
+			}
+			if tc.wantActive && err != nil {
+				t.Fatalf("expected nil error for active, got %v", err)
+			}
+		})
+	}
+}
+
+func TestPollLoginAbortsOnSessionReportRevokedAndAllows404Or500(t *testing.T) {
+	cfg := config.Default()
+	cfg.CNProfile = region.CNProfileDesktop
+	cfg.PostLoginCheckin = true
+	cfg.CNSessionLifecycleEnabled = true
+
+	runCase := func(t *testing.T, reportResp pluginapi.HTTPResponse) (pluginapi.AuthLoginPollResponse, bool) {
+		t.Helper()
+		var checkinCalled bool
+		httpMock := &sessionStubHTTP{
+			doFn: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				switch {
+				case strings.Contains(req.URL, "/v2/plugin/auth/state"):
+					return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{"state":"st-abort","authUrl":"https://www.workbuddy.cn/login?state=st-abort"}}`)}, nil
+				case strings.Contains(req.URL, "/v2/plugin/auth/token"):
+					return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{"accessToken":"at-new","refreshToken":"rt-new","expiresIn":3600,"domain":"www.workbuddy.cn","uid":"uid-abort-1"}}`)}, nil
+				case strings.HasSuffix(req.URL, "/v2/plugin/account"):
+					return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{"uid":"uid-abort-1","domain":"www.workbuddy.cn"}}`)}, nil
+				case strings.HasSuffix(req.URL, "/v2/plugin/auth/sessions/report"):
+					return reportResp, nil
+				case strings.Contains(req.URL, "daily-checkin"):
+					checkinCalled = true
+					return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{}}`)}, nil
+				default:
+					return pluginapi.HTTPResponse{StatusCode: http.StatusNotFound}, nil
+				}
+			},
+		}
+		p := New(httpMock, nil, func() config.Config { return cfg })
+		start, err := p.StartLogin(context.Background(), pluginapi.AuthLoginStartRequest{Provider: region.ProviderCN})
+		if err != nil {
+			t.Fatalf("StartLogin error: %v", err)
+		}
+		poll, err := p.PollLogin(context.Background(), pluginapi.AuthLoginPollRequest{
+			Provider: region.ProviderCN,
+			State:    start.State,
+		})
+		if err != nil {
+			t.Fatalf("PollLogin unexpected rpc error: %v", err)
+		}
+		return poll, checkinCalled
+	}
+
+	// Confirmed 12153 revocation on sessions/report -> abort login, skip check-in, no AuthData published.
+	pollRevoked, checkinRevoked := runCase(t, pluginapi.HTTPResponse{
+		StatusCode: http.StatusOK,
+		Body:       []byte(`{"error":{"code":12153}}`),
+	})
+	if pollRevoked.Status != pluginapi.AuthLoginStatusError || len(pollRevoked.Auth.StorageJSON) != 0 {
+		t.Fatalf("revoked report must abort login without publishing auth: %+v", pollRevoked)
+	}
+	if checkinRevoked {
+		t.Fatal("revoked report must stop post-login hooks before check-in")
+	}
+
+	// 404 and 500 on sessions/report stay non-fatal and proceed to check-in + success.
+	for _, status := range []int{http.StatusNotFound, http.StatusInternalServerError} {
+		pollOK, checkinOK := runCase(t, pluginapi.HTTPResponse{StatusCode: status, Body: []byte(`{"msg":"err"}`)})
+		if pollOK.Status != pluginapi.AuthLoginStatusSuccess || len(pollOK.Auth.StorageJSON) == 0 {
+			t.Fatalf("status %d report must remain non-fatal: %+v", status, pollOK)
+		}
+		if !checkinOK {
+			t.Fatalf("status %d report should still run post-login check-in", status)
+		}
+	}
+}
+
+func TestProviderATOnlyRevocationInMemoryAndReloginRootPreference(t *testing.T) {
+	cfg := config.Default()
+	cfg.CNProfile = region.CNProfileDesktop
+	cfg.CNDeviceName = "Fallback-Mac"
+
+	// 1. AT-only in-memory revocation short-circuit and clearing on AT replacement.
+	p := New(nil, nil, func() config.Config { return cfg })
+	atOnly := authstore.Credential{
+		Type:        region.ProviderCN,
+		Realm:       string(region.RegionCN),
+		UID:         "uid-at-prov",
+		AccessToken: "at-v1",
+	}
+	if p.IsSessionRevoked(atOnly) {
+		t.Fatal("fresh AT-only cred must not be revoked")
+	}
+	p.MarkSessionRevoked(atOnly)
+	if !p.IsSessionRevoked(atOnly) {
+		t.Fatal("marked AT-only cred must be revoked in Provider")
+	}
+	atReplaced := atOnly.Clone()
+	atReplaced.AccessToken = "at-v2"
+	if p.IsSessionRevoked(atReplaced) {
+		t.Fatal("replaced AT must not inherit previous AT's revocation")
+	}
+
+	// 2. applyReloginExistingState prefers exact root match over subdirectory match
+	//    even when the subdirectory entry appears first in AuthList.
+	target := authstore.Credential{
+		Type:         region.ProviderCN,
+		Realm:        string(region.RegionCN),
+		UID:          "uid-root-pref",
+		AccessToken:  "at-new",
+		RefreshToken: "rt-new",
+		CNProfile:    region.CNProfileDesktop,
+	}
+	subdirCred := target.Clone()
+	subdirCred.DeviceID = "subdir-device-id"
+	subdirCred.Disabled = false
+	subdirRaw, _ := authstore.Marshal(subdirCred)
+
+	rootCred := target.Clone()
+	rootCred.DeviceID = "root-device-id"
+	rootCred.Disabled = true
+	rootCred.DisabledBy = authstore.DisabledBySchedulerAuth
+	rootRaw, _ := authstore.Marshal(rootCred)
+
+	p.SetAuthHost(&sessionStubAuthHost{
+		entries: []pluginapi.HostAuthFileEntry{
+			{ID: "nested/" + target.FileName(), AuthIndex: "idx-sub", Name: "nested/" + target.FileName(), Provider: region.ProviderCN},
+			{ID: target.FileName(), AuthIndex: "idx-root", Name: target.FileName(), Provider: region.ProviderCN},
+		},
+		files: map[string]json.RawMessage{
+			"idx-sub":  subdirRaw,
+			"idx-root": rootRaw,
+		},
+	})
+
+	p.applyReloginExistingState(context.Background(), region.RegionCN, cfg, &target)
+	if target.DeviceID != "root-device-id" || !target.ClearAutoDisabled {
+		t.Fatalf("expected root file preference (device_id=root-device-id, ClearAutoDisabled=true), got %+v", target)
+	}
+
+	// 3. ReportSession / HeartbeatSession / ProbeSessionStatus populate deterministic
+	//    X-Device-Id on local copies when cred.DeviceID is empty.
+	var seenDevIDs []string
+	httpMock := &sessionStubHTTP{
+		doFn: func(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			seenDevIDs = append(seenDevIDs, req.Headers.Get("X-Device-Id"))
+			return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"data":{}}`)}, nil
+		},
+	}
+	pDev := New(httpMock, nil, func() config.Config { return cfg })
+	noDevCred := authstore.Credential{
+		Type:         region.ProviderCN,
+		Realm:        string(region.RegionCN),
+		UID:          "uid-no-dev-id",
+		AccessToken:  "at-1",
+		RefreshToken: "rt-1",
+		CNProfile:    region.CNProfileDesktop,
+	}
+	wantDevID := authstore.DeterministicDeviceID(noDevCred.UID)
+	_, _ = pDev.ReportSession(context.Background(), noDevCred)
+	_, _ = pDev.HeartbeatSession(context.Background(), noDevCred)
+	_, _ = pDev.ProbeSessionStatus(context.Background(), noDevCred)
+	if len(seenDevIDs) != 3 {
+		t.Fatalf("expected 3 session calls, got %d", len(seenDevIDs))
+	}
+	for i, got := range seenDevIDs {
+		if got != wantDevID {
+			t.Fatalf("call %d X-Device-Id = %q, want %q", i, got, wantDevID)
+		}
+	}
+}

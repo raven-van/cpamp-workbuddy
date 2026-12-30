@@ -70,11 +70,11 @@ const (
 	AuthSessionHeartbeatPath = "/v2/plugin/auth/sessions/heartbeat"
 	AuthSessionStatusPath    = "/v2/plugin/auth/sessions/status"
 	ReportPath               = "/v2/report"
-	EnterpriseUsagePath  = "/v2/billing/meter/get-enterprise-user-usage"
-	GlobalTrialPath      = "/billing/ide/trial"
-	GlobalRegisterPath   = "/auth/realms/copilot/overseas/user/register"
-	GlobalCountryPath    = "/billing/area/get-country-code"
-	GlobalAccountPath    = "/console/login/account"
+	EnterpriseUsagePath      = "/v2/billing/meter/get-enterprise-user-usage"
+	GlobalTrialPath          = "/billing/ide/trial"
+	GlobalRegisterPath       = "/auth/realms/copilot/overseas/user/register"
+	GlobalCountryPath        = "/billing/area/get-country-code"
+	GlobalAccountPath        = "/console/login/account"
 )
 
 // Endpoints holds resolved base URLs and origin headers for one region.

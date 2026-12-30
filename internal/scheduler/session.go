@@ -227,14 +227,14 @@ func (s *Scheduler) runSessionLoop(loopCtx context.Context, done chan struct{}) 
 			return
 		}
 
-		s.RunSessionLifecycleTick(loopCtx)
+		aborted := s.RunSessionLifecycleTick(loopCtx)
 
 		if loopCtx.Err() != nil {
 			return
 		}
-		wait := s.nextSessionLoopWait(s.now())
+		wait := s.nextSessionLoopWait(s.now(), aborted)
 		if wait <= 0 {
-			wait = 10 * time.Millisecond
+			wait = s.effectiveSessionPollInterval()
 		}
 		timer := time.NewTimer(wait)
 		select {
@@ -259,9 +259,7 @@ func (s *Scheduler) runSessionLoop(loopCtx context.Context, done chan struct{}) 
 	}
 }
 
-func (s *Scheduler) nextSessionLoopWait(now time.Time) time.Duration {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Scheduler) effectiveSessionPollIntervalLocked() time.Duration {
 	poll := s.sessionPollInterval
 	if poll <= 0 {
 		poll = defaultSessionPollInterval
@@ -273,14 +271,44 @@ func (s *Scheduler) nextSessionLoopWait(now time.Time) time.Duration {
 	if poll > base {
 		poll = base
 	}
+	return poll
+}
+
+func (s *Scheduler) effectiveSessionPollInterval() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.effectiveSessionPollIntervalLocked()
+}
+
+func (s *Scheduler) nextSessionLoopWait(now time.Time, aborted bool) time.Duration {
+	poll := s.effectiveSessionPollInterval()
+	if s.isCNBreakerOpen() {
+		wait := poll
+		if rem := s.cnBreakerRemaining(); rem > 0 && rem < wait {
+			wait = rem
+		}
+		if wait < time.Second {
+			wait = time.Second
+		}
+		return wait
+	}
+	if aborted {
+		return poll
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	poll = s.effectiveSessionPollIntervalLocked()
 	wait := poll
 	for _, st := range s.sessionStates {
 		if st == nil || st.nextHeartbeatAt.IsZero() {
 			continue
 		}
 		d := st.nextHeartbeatAt.Sub(now)
-		if d < 0 {
-			return 0
+		if d <= 0 {
+			// Residual overdue entry could not advance during this tick; back off
+			// to sessionPollInterval rather than spinning.
+			return poll
 		}
 		if d < wait {
 			wait = d
@@ -338,9 +366,12 @@ func (s *Scheduler) randInt(n int) int {
 // RunSessionLifecycleTick executes one bounded pass of the CN desktop 5.13.x
 // online session lifecycle (startup ReportSession + periodic HeartbeatSession).
 // Global and non-desktop CN accounts are strictly ignored.
-func (s *Scheduler) RunSessionLifecycleTick(ctx context.Context) {
+// Returns aborted=true when the tick exits early (for example open CN breaker,
+// enumeration error, or context cancellation) so runSessionLoop backs off
+// instead of spinning on residual overdue entries.
+func (s *Scheduler) RunSessionLifecycleTick(ctx context.Context) (aborted bool) {
 	if s == nil {
-		return
+		return true
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -355,10 +386,10 @@ func (s *Scheduler) RunSessionLifecycleTick(ctx context.Context) {
 	s.mu.Unlock()
 
 	if stopped || !cfg.CNSessionLifecycleEnabled || client == nil {
-		return
+		return true
 	}
 	if s.isCNBreakerOpen() {
-		return
+		return true
 	}
 
 	accounts, err := s.enumerateAccounts(ctx)
@@ -366,7 +397,7 @@ func (s *Scheduler) RunSessionLifecycleTick(ctx context.Context) {
 		if ctx.Err() == nil {
 			s.log(ctx, "warn", "session lifecycle failed to enumerate accounts", map[string]any{"error": err.Error()})
 		}
-		return
+		return true
 	}
 
 	activeKeys := make(map[string]struct{}, len(accounts))
@@ -398,10 +429,10 @@ func (s *Scheduler) RunSessionLifecycleTick(ctx context.Context) {
 	reportsSent := 0
 	for _, acct := range eligible {
 		if ctx.Err() != nil {
-			return
+			return true
 		}
 		if s.isCNBreakerOpen() {
-			return
+			return true
 		}
 
 		// Ensure deterministic device_id fallback when an existing CN desktop
@@ -443,10 +474,10 @@ func (s *Scheduler) RunSessionLifecycleTick(ctx context.Context) {
 		if needReport {
 			if reportsSent > 0 && stagger > 0 {
 				if err := s.sleep(ctx, stagger); err != nil {
-					return
+					return true
 				}
 				if s.isCNBreakerOpen() {
-					return
+					return true
 				}
 			}
 			reportsSent++
@@ -458,6 +489,7 @@ func (s *Scheduler) RunSessionLifecycleTick(ctx context.Context) {
 		outcome, callErr := client.HeartbeatSession(ctx, cred)
 		s.handleSessionOutcome(ctx, cfg, acct, cred, genFP, "heartbeat", outcome, callErr, baseInterval)
 	}
+	return false
 }
 
 func (s *Scheduler) handleSessionOutcome(
@@ -484,7 +516,7 @@ func (s *Scheduler) handleSessionOutcome(
 		if code == "" {
 			code = "12153"
 		}
-		_, _, _ = s.handleAuthFailureMeta(ctx, cfg, acct, cred, RefreshErrorSessionDead, code, status)
+		_, _, _ = s.handleAuthFailureMeta(ctx, cfg, acct, cred, RefreshErrorSessionDead, code, status, true)
 		s.mu.Lock()
 		delete(s.sessionStates, acct.Key)
 		s.mu.Unlock()

@@ -145,6 +145,7 @@ type Runtime struct {
 	cfg   config.Config
 
 	host              *hostclient.Client
+	reloginTracker    *authstore.ReloginTracker
 	oauth             *oauth.Provider
 	models            *models.Catalog
 	executor          *executor.Executor
@@ -162,13 +163,15 @@ func New(hostClient *hostclient.Client) *Runtime {
 		hostClient = hostclient.New(nil)
 	}
 	rt := &Runtime{
-		cfg:  config.Default(),
-		host: hostClient,
+		cfg:            config.Default(),
+		host:           hostClient,
+		reloginTracker: authstore.NewReloginTracker(),
 	}
 	cfgFn := rt.Config
 
 	rt.oauth = oauth.New(hostClient, hostClient, cfgFn)
 	rt.oauth.SetAuthHost(hostClient)
+	rt.oauth.SetReloginTracker(rt.reloginTracker)
 	rt.models = models.New(hostClient, hostClient, cfgFn)
 	rt.executor = executor.New(hostClient, hostClient, modelResolverAdapter{catalog: rt.models}, hostClient, cfgFn)
 	rt.quota = quota.New(hostClient, hostClient, cfgFn)
@@ -182,6 +185,7 @@ func New(hostClient *hostclient.Client) *Runtime {
 	)
 	rt.scheduler.SetRefreshErrorClassifier(scheduler.RefreshErrorClassifierFunc(classifyOAuthRefreshError))
 	rt.scheduler.SetCNRevocationBreaker(rt.executor.Breaker())
+	rt.scheduler.SetReloginTracker(rt.reloginTracker)
 	rt.scheduler.SetSessionLifecycleClient(sessionLifecycleAdapter{oauth: rt.oauth})
 	rt.executor.SetSessionStatusProbe(sessionStatusProbeAdapter{oauth: rt.oauth})
 	rt.oauth.SetRevocationObserver(func(ctx context.Context, authID string, cred authstore.Credential, cls authstore.Auth401Classification, httpStatus int) {
@@ -257,6 +261,41 @@ func (r *Runtime) observeHostAuthDir(dir string) {
 	if trimmed := strings.TrimSpace(dir); trimmed != "" {
 		r.scheduler.SetHostAuthDir(trimmed)
 	}
+}
+
+// contextWithHostCancel derives a cancelable RPC context bound to callbackID
+// and spawns a single watcher calling CPA v8.1.41's host.context.wait so client
+// disconnects propagate immediately into blocking operations such as
+// CNRateLimiter.Wait. Older hosts without host.context.wait exit cleanly.
+func (r *Runtime) contextWithHostCancel(parent context.Context, callbackID string) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	callbackID = strings.TrimSpace(callbackID)
+	base := hostclient.WithCallbackID(parent, callbackID)
+	ctx, cancel := context.WithCancel(base)
+	if callbackID == "" || r == nil || r.host == nil || r.host.ContextWaitUnsupported() {
+		return ctx, cancel
+	}
+	go func() {
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			resp, supported, err := r.host.ContextWait(ctx, callbackID, 0)
+			if !supported || err != nil {
+				return
+			}
+			if resp.Done {
+				cancel()
+				return
+			}
+			if !resp.TimedOut {
+				return
+			}
+		}
+	}()
+	return ctx, cancel
 }
 
 // HandleCall dispatches a single CPA v8 RPC method and always returns a JSON pluginabi.Envelope.
@@ -380,13 +419,17 @@ func (r *Runtime) dispatch(ctx context.Context, method string, raw []byte) (any,
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
-		return r.executor.Execute(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.ExecutorRequest)
+		callCtx, cancel := r.contextWithHostCancel(ctx, req.HostCallbackID)
+		defer cancel()
+		return r.executor.Execute(callCtx, req.ExecutorRequest)
 	case pluginabi.MethodExecutorExecuteStream:
 		var req rpcExecutorRequest
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
-		res, err := r.executor.ExecuteStreamWithID(hostclient.WithCallbackID(ctx, req.HostCallbackID), req.ExecutorRequest, req.StreamID)
+		callCtx, cancel := r.contextWithHostCancel(ctx, req.HostCallbackID)
+		defer cancel()
+		res, err := r.executor.ExecuteStreamWithID(callCtx, req.ExecutorRequest, req.StreamID)
 		if err != nil {
 			return nil, err
 		}
@@ -736,6 +779,7 @@ func (a sessionStatusProbeAdapter) ProbeSessionStatus(ctx context.Context, cred 
 	return executor.SessionProbeResult{
 		Active:         res.Active,
 		Revoked:        res.Revoked,
+		TokenRejected:  res.TokenRejected,
 		HTTPStatus:     res.HTTPStatus,
 		UpstreamCode:   res.UpstreamCode,
 		Classification: res.Classification,

@@ -269,21 +269,21 @@ func TestRegisterManagementCustomPluginID(t *testing.T) {
 	}
 
 	wantRoutes := map[string]bool{
-		"GET /workbuddy-custom/status":                           false,
-		"GET /workbuddy-custom/accounts":                         false,
-		"GET /workbuddy-custom/history":                          false,
-		"POST /workbuddy-custom/tasks/checkin":                   false,
-		"POST /workbuddy-custom/tasks/keepalive":                 false,
-		"POST /workbuddy-custom/tasks/activity":                  false,
-		"POST /workbuddy-custom/tasks/travel":                    false,
-		"POST /workbuddy-custom/tasks/experimental":              false,
-		"GET /workbuddy-custom/account/snapshot":                 false,
-		"POST /workbuddy-custom/account/skip-tasks":              false,
-		"POST /workbuddy-custom/account/task":                    false,
-		"POST /workbuddy-custom/account/growth/refresh":               false,
-		"POST /workbuddy-custom/breaker/reset":                        false,
-		"POST /v0/management/plugins/workbuddy-custom/breaker/reset":  false,
-		"GET /v0/management/cpamp-ext/workbuddy-custom/manifest":      false,
+		"GET /workbuddy-custom/status":                               false,
+		"GET /workbuddy-custom/accounts":                             false,
+		"GET /workbuddy-custom/history":                              false,
+		"POST /workbuddy-custom/tasks/checkin":                       false,
+		"POST /workbuddy-custom/tasks/keepalive":                     false,
+		"POST /workbuddy-custom/tasks/activity":                      false,
+		"POST /workbuddy-custom/tasks/travel":                        false,
+		"POST /workbuddy-custom/tasks/experimental":                  false,
+		"GET /workbuddy-custom/account/snapshot":                     false,
+		"POST /workbuddy-custom/account/skip-tasks":                  false,
+		"POST /workbuddy-custom/account/task":                        false,
+		"POST /workbuddy-custom/account/growth/refresh":              false,
+		"POST /workbuddy-custom/breaker/reset":                       false,
+		"POST /v0/management/plugins/workbuddy-custom/breaker/reset": false,
+		"GET /v0/management/cpamp-ext/workbuddy-custom/manifest":     false,
 	}
 	if len(resp.Routes) != len(wantRoutes) {
 		t.Fatalf("Routes count = %d, want %d", len(resp.Routes), len(wantRoutes))

@@ -70,7 +70,7 @@ Core invariants:
 | CLI UA (`ua_style=cli` & `/v3/config`) | `WorkBuddy/<ver> WorkBuddy/<ver> CLI/<cliVer>` | `WorkBuddy/<ver> WorkBuddy AI/<ver> CLI/<cliVer>` |
 | Enterprise / Domain Chat Headers | `X-Enterprise-Id` (or `X-No-Enterprise-Id: 1`), `X-Domain` (or `X-No-Department-Info: 1`) | Always `X-No-Enterprise-Id: 1`, `X-Domain: www.workbuddy.ai` |
 | Billing Resource Path | `/v2/billing/meter/get-user-resource` | `/billing/meter/get-user-resource` (fallback `/v2/...`) |
-| Dynamic Models | `/v3/config` + `/console/enterprises/personal/models` (CLI allowlist) | `/v3/config` + `/v2/enterprises/personal/models` (fallback `/console/...`) |
+| Dynamic Models | `/v3/config` + `/console/enterprises/personal/models` (CLI allowlist) | `/v3/config` + `/console/enterprises/personal/models` |
 | Auth File Name | `workbuddy-cn-<uid>.json` | `workbuddy-global-<uid>.json` |
 
 ### Model Naming & Compatibility with CPA Native Controls

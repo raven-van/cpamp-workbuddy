@@ -187,12 +187,24 @@ func TestRuntimeRevocationPersistenceManagementObservabilityAndSecretRedaction(t
 		t.Fatalf("refreshCalls = %d, want 1", refreshCalls.Load())
 	}
 
-	// Default Option A: ZERO host.auth.save calls!
-	host.mu.Lock()
-	savedCount := len(host.savedFiles)
-	host.mu.Unlock()
-	if savedCount != 0 {
-		t.Fatalf("default mode RefreshAuth must make 0 host.auth.save calls, got %d", savedCount)
+	// Confirmed 12153 asynchronously persists revocation metadata bound to RT1.
+	deadline := time.Now().Add(2 * time.Second)
+	var savedPayload json.RawMessage
+	for time.Now().Before(deadline) {
+		host.mu.Lock()
+		savedPayload = host.savedFiles[desktopCred.FileName()]
+		host.mu.Unlock()
+		if len(savedPayload) > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(savedPayload) == 0 {
+		t.Fatalf("confirmed 12153 RefreshAuth must persist revocation metadata")
+	}
+	persisted, _, parseErr := authstore.Parse(savedPayload, region.ProviderCN)
+	if parseErr != nil || !persisted.IsRevokedForCurrentRT() {
+		t.Fatalf("persisted RefreshAuth revocation metadata invalid: cred=%+v err=%v", persisted, parseErr)
 	}
 
 	// Second automatic RefreshAuth with same RT1 short-circuits with 0 upstream calls.

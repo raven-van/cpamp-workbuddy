@@ -795,18 +795,25 @@ func StreamTruncatedError(msg string) *pluginabi.Error {
 	}
 }
 
-// isConnectionResetError reports whether err indicates an upstream TCP RST,
-// broken pipe, or unexpected EOF commonly triggered by edge gateway body limits.
-func isConnectionResetError(err error) bool {
+// isLargePayloadResetError reports whether a pre-response transport error
+// indicates an upstream TCP RST, broken pipe, unexpected EOF, or plain EOF
+// commonly triggered by edge gateway body limits. Used strictly on pre-response
+// transport errors (never mid-stream).
+func isLargePayloadResetError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, io.ErrUnexpectedEOF) ||
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, syscall.EPIPE) {
 		return true
 	}
-	low := strings.ToLower(err.Error())
+	trimmed := strings.TrimSpace(err.Error())
+	if trimmed == "EOF" || strings.HasSuffix(trimmed, ": EOF") {
+		return true
+	}
+	low := strings.ToLower(trimmed)
 	return strings.Contains(low, "connection reset by peer") ||
 		strings.Contains(low, "econnreset") ||
 		strings.Contains(low, "broken pipe") ||

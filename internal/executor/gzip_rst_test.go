@@ -450,4 +450,159 @@ func TestLargePayloadRSTStopsAtOneAttemptAndProbesSessionStatus(t *testing.T) {
 			t.Fatalf("small payload RST must not call session probe, got %d", probe.calls.Load())
 		}
 	})
+
+	t.Run("plain_eof_probe_active_returns_413_at_1_attempt", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.CNMaxRPM = 0
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"io_EOF", io.EOF},
+			{"plain_EOF_string", errors.New("EOF")},
+			{"wrapped_url_EOF", errors.New(`Post "https://copilot.tencent.com/v2/chat/completions": EOF`)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var attempts atomic.Int32
+				httpMock := &fakeHTTP{
+					do: func(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+						attempts.Add(1)
+						return pluginapi.HTTPResponse{}, tc.err
+					},
+				}
+				probe := &stubSessionProbe{
+					fn: func(ctx context.Context, cred authstore.Credential) (SessionProbeResult, error) {
+						return SessionProbeResult{Active: true, HTTPStatus: http.StatusOK}, nil
+					},
+				}
+				exec := New(httpMock, &fakeBridge{}, res, nil, func() config.Config { return cfg })
+				exec.SetSessionStatusProbe(probe)
+
+				_, err := exec.Execute(context.Background(), pluginapi.ExecutorRequest{
+					AuthProvider: region.ProviderCN,
+					AuthID:       "auth-eof-active",
+					Model:        "deepseek-v4.1-flash",
+					Payload:      hugePayload,
+					StorageJSON:  deskRaw,
+				})
+				var abiErr *pluginabi.Error
+				if !errors.As(err, &abiErr) {
+					t.Fatalf("expected *pluginabi.Error, got %T (%v)", err, err)
+				}
+				if attempts.Load() != 1 {
+					t.Fatalf("attempts = %d, want 1", attempts.Load())
+				}
+				if abiErr.HTTPStatus != http.StatusRequestEntityTooLarge || abiErr.Code != pluginabi.ErrorCodeRequestScoped || abiErr.CredentialScoped {
+					t.Fatalf("unexpected error for active probe: %+v", abiErr)
+				}
+			})
+		}
+	})
+
+	t.Run("probe_token_rejected_returns_401_authentication_error", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.CNMaxRPM = 0
+		var attempts atomic.Int32
+		httpMock := &fakeHTTP{
+			do: func(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				attempts.Add(1)
+				return pluginapi.HTTPResponse{}, io.EOF
+			},
+		}
+		probe := &stubSessionProbe{
+			fn: func(ctx context.Context, cred authstore.Credential) (SessionProbeResult, error) {
+				return SessionProbeResult{
+					TokenRejected: true,
+					HTTPStatus:    http.StatusUnauthorized,
+					Classification: authstore.Auth401Classification{
+						Kind: authstore.Auth401TokenRejected,
+					},
+				}, errors.New("upstream status 401")
+			},
+		}
+		exec := New(httpMock, &fakeBridge{}, res, nil, func() config.Config { return cfg })
+		exec.SetSessionStatusProbe(probe)
+
+		_, err := exec.Execute(context.Background(), pluginapi.ExecutorRequest{
+			AuthProvider: region.ProviderCN,
+			AuthID:       "auth-eof-401",
+			Model:        "deepseek-v4.1-flash",
+			Payload:      hugePayload,
+			StorageJSON:  deskRaw,
+		})
+		var abiErr *pluginabi.Error
+		if !errors.As(err, &abiErr) {
+			t.Fatalf("expected *pluginabi.Error, got %T (%v)", err, err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts = %d, want 1", attempts.Load())
+		}
+		if abiErr.HTTPStatus != http.StatusUnauthorized || abiErr.Code != "authentication_error" || !abiErr.CredentialScoped {
+			t.Fatalf("unexpected TokenRejected error: %+v", abiErr)
+		}
+	})
+
+	t.Run("probe_unknown_404_500_timeout_or_nil_returns_502_non_retryable", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.CNMaxRPM = 0
+		cases := []struct {
+			name  string
+			probe SessionStatusProbe
+		}{
+			{
+				name: "probe_404",
+				probe: &stubSessionProbe{fn: func(context.Context, authstore.Credential) (SessionProbeResult, error) {
+					return SessionProbeResult{HTTPStatus: http.StatusNotFound}, errors.New("upstream status 404")
+				}},
+			},
+			{
+				name: "probe_500",
+				probe: &stubSessionProbe{fn: func(context.Context, authstore.Credential) (SessionProbeResult, error) {
+					return SessionProbeResult{HTTPStatus: http.StatusInternalServerError}, errors.New("upstream status 500")
+				}},
+			},
+			{
+				name: "probe_timeout",
+				probe: &stubSessionProbe{fn: func(context.Context, authstore.Credential) (SessionProbeResult, error) {
+					return SessionProbeResult{}, context.DeadlineExceeded
+				}},
+			},
+			{
+				name:  "nil_prober",
+				probe: nil,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var attempts atomic.Int32
+				httpMock := &fakeHTTP{
+					do: func(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+						attempts.Add(1)
+						return pluginapi.HTTPResponse{}, io.EOF
+					},
+				}
+				exec := New(httpMock, &fakeBridge{}, res, nil, func() config.Config { return cfg })
+				exec.SetSessionStatusProbe(tc.probe)
+
+				_, err := exec.Execute(context.Background(), pluginapi.ExecutorRequest{
+					AuthProvider: region.ProviderCN,
+					AuthID:       "auth-eof-unknown",
+					Model:        "deepseek-v4.1-flash",
+					Payload:      hugePayload,
+					StorageJSON:  deskRaw,
+				})
+				var abiErr *pluginabi.Error
+				if !errors.As(err, &abiErr) {
+					t.Fatalf("expected *pluginabi.Error, got %T (%v)", err, err)
+				}
+				if attempts.Load() != 1 {
+					t.Fatalf("attempts = %d, want 1 (must not retry large payload)", attempts.Load())
+				}
+				if abiErr.HTTPStatus != http.StatusBadGateway || abiErr.Code != "upstream_error" || abiErr.Retryable || abiErr.CredentialScoped {
+					t.Fatalf("unexpected unknown-probe error: %+v", abiErr)
+				}
+			})
+		}
+	})
 }

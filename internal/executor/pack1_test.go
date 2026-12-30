@@ -118,12 +118,12 @@ func TestExecutorAuthErrorObserverClassification(t *testing.T) {
 	}
 
 	cases := []struct {
-		name           string
-		headers        http.Header
-		body           string
-		wantCode       string
-		wantObserved   bool
-		wantObsKind    authstore.Auth401Kind
+		name         string
+		headers      http.Header
+		body         string
+		wantCode     string
+		wantObserved bool
+		wantObsKind  authstore.Auth401Kind
 	}{
 		{
 			name:         "session_revoked_12153",

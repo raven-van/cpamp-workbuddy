@@ -74,6 +74,14 @@ type CNRevocationBreaker interface {
 	RecordRevocation(reg region.Region, uid string) bool
 }
 
+type cnBreakerRemainingProvider interface {
+	RemainingPause(reg region.Region) time.Duration
+}
+
+type cnBreakerTimestampedRecorder interface {
+	RecordRevocationAt(reg region.Region, uid string, observedAt time.Time) bool
+}
+
 type cachedAccountMeta struct {
 	provider     string
 	uid          string
@@ -184,6 +192,10 @@ type Scheduler struct {
 	hostAuthDir            string
 	unsupportedResetLogged bool
 	cnBreaker              CNRevocationBreaker
+	reloginTracker         *authstore.ReloginTracker
+	// inflightExternalAuth deduplicates concurrent RecordExternalAuthFailureAsync
+	// dispatches keyed by accountKey + ":" + authErrorKind.
+	inflightExternalAuth map[string]struct{}
 
 	// Independent CN desktop 5.13.x online session lifecycle loop state.
 	sessionClient            SessionLifecycleClient
@@ -213,42 +225,43 @@ func New(
 	copy(delays, defaultCheckinRetryDelays)
 
 	return &Scheduler{
-		authHost:            authHost,
-		httpClient:          httpClient,
-		refresher:           refresher,
-		balances:            balances,
-		logger:              logger,
-		cfg:                 cloneConfig(cfg),
-		clock:               time.Now,
-		sleepFn:             SleepWithContext,
-		checkinRetryDelays:  delays,
-		accountBaseGap:      0,
-		randIntn:            cryptoRandIntn,
-		errClassifier:       RefreshErrorClassifierFunc(ClassifyRefreshError),
-		taskBaseCtx:         taskCtx,
-		taskBaseCancel:      taskCancel,
-		reconfigCh:          make(chan struct{}, 1),
-		runningTasks:        make(map[TaskKind]bool),
-		runningAccountTasks: make(map[string]bool),
-		lastFired:           make(map[TaskKind]map[string]struct{}),
-		lastRuns:            make(map[TaskKind]RunRecord),
-		history:             make([]RunRecord, 0, 32),
-		balanceCache:        make(map[string]BalanceSnapshot),
-		balanceAttemptAt:    make(map[string]time.Time),
-		accountMeta:         make(map[string]*accountRuntimeMeta),
-		acctLocks:           make(map[string]*sync.Mutex),
-		rewardClaimed:       make(map[string]string),
-		adoptTriedToday:     make(map[string]string),
-		autoDisabledProbeAt: make(map[string]time.Time),
-		quotaExhausted:      make(map[string]time.Time),
-		quotaExhaustedByKey: make(map[string]time.Time),
-		quotaResetAttempt:   make(map[string]int),
-		quotaResetLastAt:    make(map[string]time.Time),
-		keyToAuthIndex:      make(map[string]string),
-		keyDisabled:         make(map[string]bool),
-		authIDToIndex:       make(map[string]string),
+		authHost:                 authHost,
+		httpClient:               httpClient,
+		refresher:                refresher,
+		balances:                 balances,
+		logger:                   logger,
+		cfg:                      cloneConfig(cfg),
+		clock:                    time.Now,
+		sleepFn:                  SleepWithContext,
+		checkinRetryDelays:       delays,
+		accountBaseGap:           0,
+		randIntn:                 cryptoRandIntn,
+		errClassifier:            RefreshErrorClassifierFunc(ClassifyRefreshError),
+		taskBaseCtx:              taskCtx,
+		taskBaseCancel:           taskCancel,
+		reconfigCh:               make(chan struct{}, 1),
+		runningTasks:             make(map[TaskKind]bool),
+		runningAccountTasks:      make(map[string]bool),
+		lastFired:                make(map[TaskKind]map[string]struct{}),
+		lastRuns:                 make(map[TaskKind]RunRecord),
+		history:                  make([]RunRecord, 0, 32),
+		balanceCache:             make(map[string]BalanceSnapshot),
+		balanceAttemptAt:         make(map[string]time.Time),
+		accountMeta:              make(map[string]*accountRuntimeMeta),
+		acctLocks:                make(map[string]*sync.Mutex),
+		rewardClaimed:            make(map[string]string),
+		adoptTriedToday:          make(map[string]string),
+		autoDisabledProbeAt:      make(map[string]time.Time),
+		quotaExhausted:           make(map[string]time.Time),
+		quotaExhaustedByKey:      make(map[string]time.Time),
+		quotaResetAttempt:        make(map[string]int),
+		quotaResetLastAt:         make(map[string]time.Time),
+		keyToAuthIndex:           make(map[string]string),
+		keyDisabled:              make(map[string]bool),
+		authIDToIndex:            make(map[string]string),
 		authMetaByIndex:          make(map[string]cachedAccountMeta),
 		memAuthState:             make(map[string]*accountMemAuthBucket),
+		inflightExternalAuth:     make(map[string]struct{}),
 		sessionReconfigCh:        make(chan struct{}, 1),
 		sessionHeartbeatInterval: defaultSessionHeartbeatInterval,
 		sessionStartupDelay:      defaultSessionStartupDelay,
@@ -278,16 +291,55 @@ func (s *Scheduler) isCNBreakerOpen() bool {
 	return b != nil && b.IsOpen(region.RegionCN)
 }
 
-func (s *Scheduler) recordCNBreakerRevocation(reg region.Region, uid string) {
+func (s *Scheduler) cnBreakerRemaining() time.Duration {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	b := s.cnBreaker
+	s.mu.Unlock()
+	if rp, ok := b.(cnBreakerRemainingProvider); ok && rp != nil {
+		return rp.RemainingPause(region.RegionCN)
+	}
+	return 0
+}
+
+func (s *Scheduler) recordCNBreakerRevocationAt(reg region.Region, uid string, observedAt time.Time) {
 	if s == nil || reg != region.RegionCN {
 		return
 	}
 	s.mu.Lock()
 	b := s.cnBreaker
 	s.mu.Unlock()
-	if b != nil {
-		b.RecordRevocation(reg, uid)
+	if b == nil {
+		return
 	}
+	if tr, ok := b.(cnBreakerTimestampedRecorder); ok && tr != nil {
+		tr.RecordRevocationAt(reg, uid, observedAt)
+		return
+	}
+	b.RecordRevocation(reg, uid)
+}
+
+// SetReloginTracker attaches a shared tracker recording completed OAuth
+// re-logins so delayed revocation persistence never overwrites newer tokens.
+func (s *Scheduler) SetReloginTracker(t *authstore.ReloginTracker) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.reloginTracker = t
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) hasNewerRelogin(reg region.Region, uid, oldFP string, observedAt time.Time) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	t := s.reloginTracker
+	s.mu.Unlock()
+	return t != nil && t.HasNewerRelogin(reg, uid, oldFP, observedAt)
 }
 
 // SetHostAuthDir records the resolved CPA AuthDir for opt-in write-path validation.
@@ -314,18 +366,11 @@ func (s *Scheduler) getHostAuthDir() string {
 	return dir
 }
 
-// authGenerationFingerprint returns the exact generation key isolating in-memory
-// auth failure and revocation state. Credentials with a refresh token use its
-// SHA-256 hex fingerprint; AT-only credentials without a refresh token use
-// "at:" + AT fingerprint so re-logging in with an RT never inherits stale state.
+// authGenerationFingerprint returns the canonical generation key isolating
+// in-memory auth failure and revocation state ("rt:<sha256>" when RefreshToken
+// is present, otherwise "at:<sha256>" for AT-only credentials).
 func authGenerationFingerprint(cred authstore.Credential) string {
-	if rtFP := authstore.TokenFingerprint(cred.RefreshToken); rtFP != "" {
-		return rtFP
-	}
-	if atFP := authstore.TokenFingerprint(cred.AccessToken); atFP != "" {
-		return "at:" + atFP
-	}
-	return ""
+	return cred.SessionRevocationFingerprint()
 }
 
 func (s *Scheduler) nowLocked() time.Time {
@@ -553,11 +598,20 @@ func (s *Scheduler) RecordExternalAuthFailureAsync(
 	if cls.Kind != authstore.Auth401SessionRevoked && cls.Kind != authstore.Auth401TokenRejected {
 		return
 	}
+	dedupKey := accountKey(cred, authID) + ":" + string(cls.Kind)
 	s.mu.Lock()
 	if s.shutDown {
 		s.mu.Unlock()
 		return
 	}
+	if s.inflightExternalAuth == nil {
+		s.inflightExternalAuth = make(map[string]struct{})
+	}
+	if _, active := s.inflightExternalAuth[dedupKey]; active {
+		s.mu.Unlock()
+		return
+	}
+	s.inflightExternalAuth[dedupKey] = struct{}{}
 	baseCtx := s.taskBaseCtx
 	s.beginActiveTaskLocked()
 	s.mu.Unlock()
@@ -565,6 +619,7 @@ func (s *Scheduler) RecordExternalAuthFailureAsync(
 	go func() {
 		defer func() {
 			s.mu.Lock()
+			delete(s.inflightExternalAuth, dedupKey)
 			s.endActiveTaskLocked()
 			s.mu.Unlock()
 		}()
